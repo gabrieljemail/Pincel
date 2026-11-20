@@ -70,8 +70,32 @@ impl Key {
     /// Anything that isn't a known key is `Unknown`.
     pub fn from_u8(value: u8) -> Key {
         const LETTERS: [Key; 26] = [
-            Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G, Key::H, Key::I, Key::J, Key::K, Key::L, Key::M,
-            Key::N, Key::O, Key::P, Key::Q, Key::R, Key::S, Key::T, Key::U, Key::V, Key::W, Key::X, Key::Y, Key::Z,
+            Key::A,
+            Key::B,
+            Key::C,
+            Key::D,
+            Key::E,
+            Key::F,
+            Key::G,
+            Key::H,
+            Key::I,
+            Key::J,
+            Key::K,
+            Key::L,
+            Key::M,
+            Key::N,
+            Key::O,
+            Key::P,
+            Key::Q,
+            Key::R,
+            Key::S,
+            Key::T,
+            Key::U,
+            Key::V,
+            Key::W,
+            Key::X,
+            Key::Y,
+            Key::Z,
         ];
         match value {
             1 => Key::Backspace,
@@ -137,7 +161,15 @@ pub struct Mouse {
 
 impl Default for Mouse {
     fn default() -> Mouse {
-        Mouse { x: f32::NAN, y: f32::NAN, buttons: 0, pressed: 0, released: 0, scroll_x: 0.0, scroll_y: 0.0 }
+        Mouse {
+            x: f32::NAN,
+            y: f32::NAN,
+            buttons: 0,
+            pressed: 0,
+            released: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        }
     }
 }
 
@@ -165,7 +197,9 @@ pub struct Keyboard {
 impl Keyboard {
     /// Whether `key` went down (or repeated) this frame.
     pub fn pressed(&self, key: Key) -> bool {
-        self.events.iter().any(|e| e.key == key && e.action != KeyAction::Release)
+        self.events
+            .iter()
+            .any(|e| e.key == key && e.action != KeyAction::Release)
     }
 
     pub fn shift(&self) -> bool {
@@ -201,7 +235,11 @@ impl Input {
     }
 
     pub fn set_keyboard(&mut self, events: Vec<KeyEvent>, text: String, modifiers: u8) {
-        self.keyboard = Keyboard { events, text, modifiers };
+        self.keyboard = Keyboard {
+            events,
+            text,
+            modifiers,
+        };
     }
 }
 
@@ -215,6 +253,8 @@ pub struct Interaction {
     pub pressed: bool,
     /// The left button was released this frame, over the element where the press began.
     pub clicked: bool,
+    pub rmb_clicked: bool,
+    pub mmb_clicked: bool,
     /// The same for every button: a mask of `BUTTON_*`. `pressed` is the left bit of the first, and `clicked` of the second.
     pub pressed_buttons: u8,
     pub clicked_buttons: u8,
@@ -248,22 +288,45 @@ mod tests {
     fn mouse_edges_come_from_the_previous_frame() {
         let mut input = Input::default();
         input.set_mouse(1.0, 1.0, BUTTON_LEFT, 0.0, 0.0);
-        assert_eq!((input.mouse.pressed, input.mouse.released), (BUTTON_LEFT, 0));
+        assert_eq!(
+            (input.mouse.pressed, input.mouse.released),
+            (BUTTON_LEFT, 0)
+        );
         input.set_mouse(1.0, 1.0, BUTTON_LEFT, 0.0, 0.0);
-        assert_eq!((input.mouse.pressed, input.mouse.released), (0, 0), "held, not pressed again");
+        assert_eq!(
+            (input.mouse.pressed, input.mouse.released),
+            (0, 0),
+            "held, not pressed again"
+        );
         input.set_mouse(1.0, 1.0, 0, 0.0, 0.0);
-        assert_eq!((input.mouse.pressed, input.mouse.released), (0, BUTTON_LEFT));
+        assert_eq!(
+            (input.mouse.pressed, input.mouse.released),
+            (0, BUTTON_LEFT)
+        );
     }
 
     #[test]
     fn mouse_is_nowhere_until_told_otherwise() {
         let input = Input::default();
-        assert!(!input.mouse.over(Rect { x: -1000, y: -1000, w: 5000, h: 5000 }));
+        assert!(!input.mouse.over(Rect {
+            x: -1000,
+            y: -1000,
+            w: 5000,
+            h: 5000
+        }));
     }
 
     #[test]
     fn keys_round_trip_through_their_numbers() {
-        for key in [Key::Backspace, Key::Enter, Key::PageDown, Key::Space, Key::A, Key::M, Key::Z] {
+        for key in [
+            Key::Backspace,
+            Key::Enter,
+            Key::PageDown,
+            Key::Space,
+            Key::A,
+            Key::M,
+            Key::Z,
+        ] {
             assert_eq!(Key::from_u8(key as u8), key);
         }
         assert_eq!(Key::A as u8, 32);
@@ -276,8 +339,14 @@ mod tests {
     fn key_press_helper_ignores_releases() {
         let mut keyboard = Keyboard::default();
         keyboard.events = vec![
-            KeyEvent { key: Key::Enter, action: KeyAction::Release },
-            KeyEvent { key: Key::Tab, action: KeyAction::Repeat },
+            KeyEvent {
+                key: Key::Enter,
+                action: KeyAction::Release,
+            },
+            KeyEvent {
+                key: Key::Tab,
+                action: KeyAction::Repeat,
+            },
         ];
         assert!(!keyboard.pressed(Key::Enter));
         assert!(keyboard.pressed(Key::Tab));

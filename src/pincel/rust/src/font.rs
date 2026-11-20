@@ -124,6 +124,14 @@ fn read_library() -> RwLockReadGuard<'static, Vec<FamilyEntry>> {
 /// built-in families. The files are checked, and the family isn't added if any can't be read. The check only looks at
 /// the file's structure, so it is quick; the glyph data is read the first time the face is used. (A file that passes
 /// the check but is broken further in is drawn with the built-in sans-serif face instead.)
+/// Goes up whenever a family is registered or a fallback changes, which can change how existing text looks without
+/// changing any draw command, so a canvas that only repaints what differs knows to repaint everything.
+pub fn library_revision() -> u64 {
+    LIBRARY_REVISION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static LIBRARY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn register_family(name: &str, faces: [Option<Vec<u8>>; 4]) -> Result<FontFamily, String> {
     if name.trim().is_empty() {
         return Err("a font family needs a name".to_string());
@@ -144,6 +152,7 @@ pub fn register_family(name: &str, faces: [Option<Vec<u8>>; 4]) -> Result<FontFa
     }
     let id = u16::try_from(library.len()).map_err(|_| "too many font families".to_string())?;
     library.push(FamilyEntry { name: name.to_string(), faces, fallback: None });
+    LIBRARY_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(FontFamily(id))
 }
 
@@ -172,6 +181,7 @@ pub fn set_fallback(family: FontFamily, fallback: Option<FontFamily>) -> bool {
         return false;
     }
     library[usize::from(family.0)].fallback = fallback;
+    LIBRARY_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
 }
 
@@ -214,6 +224,14 @@ pub struct Atlas {
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
+    /// Goes up whenever pixels are written, so a GPU copy knows when it has to be uploaded again.
+    version: u64,
+    /// The union of the glyph bitmaps written since the last `take_dirty`, for hosts that upload only what changed.
+    dirty_x: u32,
+    dirty_y: u32,
+    dirty_width: u32,
+    dirty_height: u32,
+    has_dirty: bool,
 }
 
 impl Atlas {
@@ -228,7 +246,27 @@ impl Atlas {
             cursor_x: 0,
             cursor_y: 0,
             row_height: 0,
+            version: 0,
+            dirty_x: 0,
+            dirty_y: 0,
+            dirty_width: 0,
+            dirty_height: 0,
+            has_dirty: false,
         }
+    }
+
+    /// The atlas's content version. It changes when glyph pixels are written or the atlas grows.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The pixels written since the last `take_dirty`, or `None` when nothing was.
+    pub fn take_dirty(&mut self) -> Option<(u32, u32, u32, u32)> {
+        if !self.has_dirty {
+            return None;
+        }
+        self.has_dirty = false;
+        Some((self.dirty_x, self.dirty_y, self.dirty_width, self.dirty_height))
     }
 
     /// Copies a `width` x `height` bitmap in and returns its top-left corner.
@@ -251,6 +289,24 @@ impl Atlas {
             let src = (row * width) as usize;
             let dst = ((y + row) * self.width + x) as usize;
             self.data[dst..dst + width as usize].copy_from_slice(&bitmap[src..src + width as usize]);
+        }
+        self.version += 1;
+        if width > 0 && height > 0 {
+            let (x1, y1) = (x + width, y + height);
+            if self.has_dirty {
+                let (dx1, dy1) = (self.dirty_x + self.dirty_width, self.dirty_y + self.dirty_height);
+                let (nx, ny) = (self.dirty_x.min(x), self.dirty_y.min(y));
+                self.dirty_x = nx;
+                self.dirty_y = ny;
+                self.dirty_width = dx1.max(x1) - nx;
+                self.dirty_height = dy1.max(y1) - ny;
+            } else {
+                self.has_dirty = true;
+                self.dirty_x = x;
+                self.dirty_y = y;
+                self.dirty_width = width;
+                self.dirty_height = height;
+            }
         }
         self.cursor_x += width + Self::PADDING;
         self.row_height = self.row_height.max(height);

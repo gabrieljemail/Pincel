@@ -1,6 +1,23 @@
 #include <Pincel/Element.hpp>
+#ifdef PINCEL_RENDERER
+#include <algorithm>
+#endif
 
 namespace Pincel {
+
+#ifdef PINCEL_RENDERER
+namespace {
+
+struct ClickHandler {
+	PincelElement element;
+	std::uint8_t button;
+	std::function<void()> callback;
+};
+
+std::vector<ClickHandler> clickHandlers;
+
+} // namespace
+#endif
 
 // Color has the same layout as PincelColor (checked here), so it is passed straight through.
 static_assert(sizeof(Color) == sizeof(PincelColor) && alignof(Color) == alignof(PincelColor));
@@ -15,6 +32,16 @@ bool Element::IsValid() const { return pincel_element_exists(id); }
 
 Element Element::AddStack(Orientation orientation) {
 	return Element(pincel_element_add_stack(id, orientation == Orientation::Vertical));
+}
+
+Element Element::AddButton(Orientation orientation) {
+	return Element(pincel_element_add_button(id, orientation == Orientation::Vertical));
+}
+
+Element Element::AddButton(const std::string& label) {
+	Element button = AddButton();
+	button.AddText(label);
+	return button;
 }
 
 Element Element::AddText(const std::string& text) {
@@ -141,6 +168,26 @@ Element& Element::SetGap(std::uint16_t gap) {
 	return *this;
 }
 
+Element& Element::SetHoverBackground(Color color) {
+	pincel_element_set_hover_background(id, ToC(color), true);
+	return *this;
+}
+
+Element& Element::SetPressedBackground(Color color) {
+	pincel_element_set_pressed_background(id, ToC(color), true);
+	return *this;
+}
+
+Element& Element::ClearHoverBackground() {
+	pincel_element_set_hover_background(id, PincelColor{}, false);
+	return *this;
+}
+
+Element& Element::ClearPressedBackground() {
+	pincel_element_set_pressed_background(id, PincelColor{}, false);
+	return *this;
+}
+
 Element& Element::SetBorder(std::uint16_t size, Color color) {
 	pincel_element_set_border(id, size, ToC(color));
 	return *this;
@@ -220,6 +267,10 @@ bool Element::InputSubmitted() const { return pincel_element_input_submitted(id)
 bool Element::IsFocused() const { return pincel_element_is_focused(id); }
 void Element::Focus() { pincel_element_focus(id); }
 void Element::Blur() { pincel_element_blur(id); }
+bool Element::IsPressed() { return pincel_element_is_pressed(id); }
+bool Element::WasClicked() { return pincel_element_was_clicked(id); }
+bool Element::IsButtonClicked(std::uint8_t button) { return pincel_element_is_button_clicked(id, button); }
+bool Element::WasButtonClicked(std::uint8_t button) { return pincel_element_was_button_clicked(id, button); }
 
 bool Element::SetImage(const std::uint8_t* rgba, std::uint32_t width, std::uint32_t height) {
 	return pincel_element_set_image(id, rgba, width, height);
@@ -240,6 +291,37 @@ bool Element::IsPressed(std::uint8_t button) const { return (pincel_element_pres
 bool Element::WasClicked(std::uint8_t button) const { return (pincel_element_clicked_buttons(id) & button) != 0; }
 std::uint8_t Element::PressedButtons() const { return pincel_element_pressed_buttons(id); }
 std::uint8_t Element::ClickedButtons() const { return pincel_element_clicked_buttons(id); }
+
+#ifdef PINCEL_RENDERER
+Element& Element::OnClick(std::function<void()> handler, std::uint8_t button) {
+	if (!IsValid() ||
+		(button != MouseButton::Left && button != MouseButton::Right && button != MouseButton::Middle)) {
+		return *this;
+	}
+
+	auto it = std::find_if(clickHandlers.begin(), clickHandlers.end(), [&](const ClickHandler& item) {
+		return item.element == id && item.button == button;
+	});
+	if (!handler) {
+		if (it != clickHandlers.end()) clickHandlers.erase(it);
+	} else if (it != clickHandlers.end()) {
+		it->callback = std::move(handler);
+	} else {
+		clickHandlers.push_back({id, button, std::move(handler)});
+	}
+	return *this;
+}
+
+void Element::DispatchClickHandlers() {
+	std::erase_if(clickHandlers, [](const ClickHandler& item) { return !pincel_element_exists(item.element); });
+
+	std::vector<std::function<void()>> callbacks;
+	for (const ClickHandler& item : clickHandlers) {
+		if (pincel_element_clicked_buttons(item.element) & item.button) callbacks.push_back(item.callback);
+	}
+	for (const auto& callback : callbacks) callback();
+}
+#endif
 
 // ---- Rich text
 

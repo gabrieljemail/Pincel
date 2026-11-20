@@ -4,6 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#ifdef PINCEL_RENDERER
+#include <functional>
+#endif
 #include <limits>
 #include <optional>
 #include <string>
@@ -15,6 +18,10 @@
 #include <Pincel/Style.hpp>
 
 namespace Pincel {
+
+#ifdef PINCEL_RENDERER
+class Window;
+#endif
 
 /// A handle to an element in a Canvas's tree. The tree (in Rust) owns the element, so a handle is cheap to copy.
 ///
@@ -39,6 +46,15 @@ public:
 
 	/// Adds a Stack as a child of this element and returns it.
 	Element AddStack(Orientation orientation = Orientation::Vertical);
+
+	/// Adds a Button, a clickable container, and returns it. It looks like a button already (rounded, and lighter
+	/// under the cursor and darker while pressed, with a short fade), and holds whatever you add to it, usually Text.
+	/// A row by default, so an image and a label sit side by side. Know it was clicked with WasClicked(). Restyle it
+	/// like any element, and with SetHoverBackground() and SetPressedBackground().
+	Element AddButton(Orientation orientation = Orientation::Horizontal);
+
+	/// Adds a Button with a Text label inside, and returns the button.
+	Element AddButton(const std::string& label);
 
 	/// Adds Text as a child and returns it. The text is UTF-8 and wraps at word boundaries to the width available.
 	Element AddText(const std::string& text);
@@ -143,6 +159,13 @@ public:
 	Element& SetGap(std::uint16_t gap);
 	Element& SetBorder(std::uint16_t size, Color color);
 	Element& SetBackground(Color color);
+	/// The background while the cursor is over the element, and while the left button is down on it (which uses the
+	/// hover color when there is no pressed one). They fade if the element has a transition. Buttons have both already.
+	Element& SetHoverBackground(Color color);
+	Element& SetPressedBackground(Color color);
+	/// Goes back to the plain background while hovered (or while pressed, the hover color).
+	Element& ClearHoverBackground();
+	Element& ClearPressedBackground();
 	/// Rounds the corners of the border box, and of an image's content box inside it. Clamped to half the shorter side.
 	Element& SetCornerRadius(std::uint16_t radius);
 
@@ -217,6 +240,15 @@ public:
 	/// chat box) is in that frame's KeyboardInput, the Input ignores it instead of typing it.
 	void Focus();
 	void Blur();
+	bool IsPressed();
+	bool WasClicked();
+	bool IsButtonClicked(std::uint8_t button = MouseButton::Left);
+	bool WasButtonClicked(std::uint8_t button = MouseButton::Left);
+	/// Registers a callback for clicks on this element. `button` can be Left, Right or Middle. A later call replaces
+	/// this button's handler; an empty callback removes it. Handlers run on the Render() thread after drawing.
+#ifdef PINCEL_RENDERER
+	Element& OnClick(std::function<void()> handler, std::uint8_t button = MouseButton::Left);
+#endif
 
 	// ---- Images.
 
@@ -249,6 +281,11 @@ public:
 	std::uint8_t ClickedButtons() const;
 
 private:
+#ifdef PINCEL_RENDERER
+	friend class Window;
+	static void DispatchClickHandlers();
+#endif
+
 	PincelElement id;
 };
 

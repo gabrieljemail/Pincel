@@ -263,6 +263,11 @@ pub struct Style {
 
     // Colors.
     pub background: Color,
+    /// What the background is instead while the cursor is over the element, or while the left button is down on it
+    /// (which takes the hover color when there is no pressed one). `None` leaves the background alone. They fade
+    /// like any other color change if the element has a transition.
+    pub hover_background: Option<Color>,
+    pub pressed_background: Option<Color>,
     pub border_color: Color,
     pub shadow_color: Color,
 
@@ -340,6 +345,8 @@ impl Default for Style {
 
             // Containers are see-through by default, so the canvas background shows.
             background: Color::TRANSPARENT,
+            hover_background: None,
+            pressed_background: None,
             border_color: Color::BLACK,
             shadow_color: Color::BLACK,
 

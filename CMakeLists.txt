@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-# GLFW path: C:\Apps\Libraries\GLFW\include
+# GLFW: fetched and built from source (3.4) when the renderer needs it; no install needed.
 # Compiler path: C:\Apps\Clang+LLVM\bin\clang++.exe
 # Languages: C++20, Rust
 
@@ -82,6 +82,36 @@ endif()
 set(PINCEL_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/pincel/cpp")
 file(GLOB_RECURSE PINCEL_CPP_SOURCES CONFIGURE_DEPENDS "${PINCEL_CPP_DIR}/src/*.cpp")
 
+# The managed renderer (Pincel::Window, Pincel::CreateWindow) lives in src/renderer and is left out when this is OFF.
+# The texture API (Canvas::Draw) is always there.
+option(PINCEL_BUILD_RENDERER "Build the optional managed OpenGL 3.3 Compatibility renderer" ON)
+if(NOT PINCEL_BUILD_RENDERER)
+    list(FILTER PINCEL_CPP_SOURCES EXCLUDE REGEX "/src/renderer/")
+endif()
+
+# GLFW opens the window and the GL context. It is built from source as a static library with the same CRT as everything
+# else, and linked into Pincel privately: nobody who uses Pincel includes it or ships another DLL.
+if(PINCEL_BUILD_RENDERER)
+    include(FetchContent)
+    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+    set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON) # So it can go into libpincel.so.
+    FetchContent_Declare(glfw
+        GIT_REPOSITORY https://github.com/glfw/glfw.git
+        GIT_TAG 3.4
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(glfw)
+
+    # glad is the generated OpenGL function loader (glad 0.1.x, GL 4.6 core): glad.h and KHR/ sit beside glad.c. It is
+    # its own target so that Pincel's renderer and the example each link it the same way. Call gladLoadGLLoader() once
+    # a context is current. (A shared pincel.dll carries its own copy, with its own function pointers.)
+    add_library(pincel_glad STATIC src/glad/glad.c)
+    target_include_directories(pincel_glad PUBLIC src/glad)
+endif()
+
 if(PINCEL_BUILD_SHARED)
     add_library(pincel SHARED ${PINCEL_CPP_SOURCES})
     target_compile_definitions(pincel PRIVATE PINCEL_BUILDING PUBLIC PINCEL_SHARED)
@@ -121,7 +151,13 @@ add_library(Pincel::Pincel ALIAS pincel)
 
 target_include_directories(pincel PUBLIC "${PINCEL_CPP_DIR}/include")
 target_compile_features(pincel PUBLIC cxx_std_20)
+if(PINCEL_BUILD_RENDERER)
+    target_compile_definitions(pincel PUBLIC PINCEL_RENDERER)
+endif()
 target_link_libraries(pincel PRIVATE pincel_rust)
+if(PINCEL_BUILD_RENDERER)
+    target_link_libraries(pincel PRIVATE glfw pincel_glad)
+endif()
 set_target_properties(pincel PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/build"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/build"
@@ -130,26 +166,23 @@ set_target_properties(pincel PROPERTIES
 # =============================================================================
 # 3. Example application (src/example)
 # =============================================================================
-if(PINCEL_BUILD_EXAMPLE)
+if(PINCEL_BUILD_EXAMPLE AND NOT PINCEL_BUILD_RENDERER)
+    message(WARNING "The example uses the managed renderer, so it is not built with PINCEL_BUILD_RENDERER=OFF.")
+elseif(PINCEL_BUILD_EXAMPLE)
     file(GLOB_RECURSE PINCEL_EXAMPLE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/example/*.cpp")
-    # glad.c is the generated OpenGL 4.6 core loader (glad 0.1.x); glad.h and KHR/ sit beside it.
-    add_executable(PincelExample ${PINCEL_EXAMPLE_SOURCES} src/example/glad.c)
+    add_executable(PincelExample ${PINCEL_EXAMPLE_SOURCES})
     target_include_directories(PincelExample PRIVATE src/example)
     target_link_libraries(PincelExample PRIVATE Pincel::Pincel)
     set_target_properties(PincelExample PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/build")
+endif()
 
-    # GLFW is a prebuilt binary distribution; glfw3.lib links the dynamic CRT, matching this project.
-    set(GLFW_ROOT "C:/Apps/Libraries/GLFW" CACHE PATH "GLFW root directory")
-    find_library(GLFW_LIBRARY glfw3
-        PATHS "${GLFW_ROOT}/lib-vc2026" "${GLFW_ROOT}/lib-vc2022" "${GLFW_ROOT}/lib-vc2019"
-        NO_DEFAULT_PATH)
-    if(NOT GLFW_LIBRARY OR NOT EXISTS "${GLFW_ROOT}/include/GLFW/glfw3.h")
-        message(FATAL_ERROR "GLFW not found under ${GLFW_ROOT}. Set -DGLFW_ROOT=<path>.")
-    endif()
-    target_include_directories(PincelExample PRIVATE "${GLFW_ROOT}/include")
-    target_link_libraries(PincelExample PRIVATE "${GLFW_LIBRARY}")
-    if(WIN32)
-        target_link_libraries(PincelExample PRIVATE opengl32 gdi32 user32 shell32)
-    endif()
+# =============================================================================
+# 4. Benchmark (src/bench): headless timing of layout and rasterizing, no window or GPU needed
+# =============================================================================
+option(PINCEL_BUILD_BENCH "Build the headless benchmark in src/bench" ON)
+if(PINCEL_BUILD_BENCH)
+    add_executable(PincelBench src/bench/bench.cpp)
+    target_link_libraries(PincelBench PRIVATE Pincel::Pincel)
+    set_target_properties(PincelBench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/build")
 endif()

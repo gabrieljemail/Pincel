@@ -109,3 +109,19 @@ To use it, you have two options:
 It is recommended to use the linking approach.
 
 If you need help getting started, just clone this repo, which uses the bundling approach and creates an example desktop application with GLFW, OpenGL 4.6, and Pincel.
+
+
+## Using Pincel from Rust
+The core is a normal Rust crate (`pincel_core`, in `src/pincel/rust`), so a Rust program can build its UI directly, without the C++ API or a DLL:
+```toml
+[dependencies]
+pincel_core = { path = "../Pincel/src/pincel/rust", default-features = false }
+
+# Pincel rasterizes every pixel on the CPU, which is unusably slow unoptimized. The profile settings in Pincel's own
+# Cargo.toml don't apply to a dependency, so ask for them in your workspace.
+[profile.dev.package.pincel_core]
+opt-level = 3
+```
+`default-features = false` turns off the `ffi` feature, the C ABI that `pincel.dll` and the C++ API are built on, so those `pincel_*` symbols don't end up in your own binary or DLL. See `src/pincel/rust/examples/hello.rs` (`cargo run --example hello --no-default-features`) for a UI built in Rust and rasterized to a PNG.
+
+One rule: don't hand a `Canvas` between your Rust copy of Pincel and a `pincel.dll`. Each copy has its own element registry, fonts and flags, so pointers and ids from one mean nothing to the other. Pass pixels or draw commands across instead.

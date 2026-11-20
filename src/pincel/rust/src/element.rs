@@ -1,16 +1,17 @@
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::anim::ColorAnim;
+use crate::anim::{ColorAnim, Transition};
 use crate::dirty::invalidate;
 use crate::draw_cmd::Rect;
 use crate::input::{Interaction, UpdateCtx, BUTTON_LEFT};
 use crate::registry;
-use crate::style::{Color, FontStyle, Style, TextStyle};
+use crate::style::{Align, Color, Easing, FontStyle, Spacing, Style, TextStyle};
 use crate::text_input::{InputKind, InputState};
 
 static NEXT_UID: AtomicU32 = AtomicU32::new(1);
+static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Orientation {
@@ -19,18 +20,33 @@ pub enum Orientation {
 }
 
 /// RGBA8 pixels with straight (not premultiplied) alpha, tightly packed, row 0 at the top.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    /// Identifies these pixels for a GPU texture cache. It changes whenever an `Image` is made, even for the same
+    /// pixels, so a host can tell a new upload from a reused one without comparing the pixels itself.
+    pub id: u64,
+}
+
+impl PartialEq for Image {
+    /// Two images with the same pixels are the same image, whatever their ids.
+    fn eq(&self, other: &Image) -> bool {
+        self.width == other.width && self.height == other.height && self.data == other.data
+    }
 }
 
 impl Image {
     /// Returns `None` if `data` isn't exactly `width * height * 4` bytes or the image is empty.
     pub fn from_rgba(width: u32, height: u32, data: Vec<u8>) -> Option<Image> {
         let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-        (width > 0 && height > 0 && data.len() == expected).then_some(Image { width, height, data })
+        (width > 0 && height > 0 && data.len() == expected).then_some(Image {
+            width,
+            height,
+            data,
+            id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+        })
     }
 
     /// Decodes a PNG or JPEG file.
@@ -69,6 +85,10 @@ pub enum ElementKind {
     /// A field the user types into. It is drawn in the element's own box (so give it a background, border and
     /// padding like any other), with the value in the inherited text style, and a caret while it has focus.
     Input(InputState),
+    /// A clickable container: it lays out its children like a Stack, and comes with a look of its own (padding,
+    /// rounded corners, and a background that changes under the cursor and while pressed). Read clicks with
+    /// `interaction.clicked`, like any element. Everything about it can be restyled.
+    Button(Orientation),
 }
 
 impl ElementKind {
@@ -145,6 +165,23 @@ impl Element {
         self.shown.map_or(self.style.background, |s| s.background)
     }
 
+    /// The background the element is heading for: the pressed one while pressed, the hover one while hovered (as of the
+    /// last draw's mouse), and the style's own otherwise.
+    fn target_background(&self) -> Color {
+        let style = &self.style;
+        if self.interaction.pressed {
+            if let Some(color) = style.pressed_background.or(style.hover_background) {
+                return color;
+            }
+        }
+        if self.interaction.hovered {
+            if let Some(color) = style.hover_background {
+                return color;
+            }
+        }
+        style.background
+    }
+
     pub fn border_color(&self) -> Color {
         self.shown.map_or(self.style.border_color, |s| s.border_color)
     }
@@ -163,7 +200,7 @@ impl Element {
     /// on its way somewhere.
     pub fn advance(&mut self, now: f64) -> (bool, bool) {
         let transition = self.style.transition;
-        let background = self.anims.background.update(self.style.background, now, &transition);
+        let background = self.anims.background.update(self.target_background(), now, &transition);
         let border_color = self.anims.border_color.update(self.style.border_color, now, &transition);
         let foreground = match self.style.foreground {
             Some(target) => Some(self.anims.foreground.update(target, now, &transition)),
@@ -210,7 +247,7 @@ impl Element {
     /// [`crate::dirty::set`]), or the canvas will keep showing what it last drew.
     pub fn update(&mut self, ctx: &UpdateCtx) {
         match &mut self.kind {
-            ElementKind::Stack(_) | ElementKind::Text(_) | ElementKind::Rich(_) | ElementKind::Image(_) => {}
+            ElementKind::Stack(_) | ElementKind::Button(_) | ElementKind::Text(_) | ElementKind::Rich(_) | ElementKind::Image(_) => {}
             ElementKind::Input(state) => {
                 let keyboard = &ctx.input.keyboard;
                 let mouse = &ctx.input.mouse;
@@ -361,6 +398,23 @@ impl Element {
 
     pub fn input(kind: InputKind) -> Element {
         Element::new(ElementKind::Input(InputState::new(kind)))
+    }
+
+    /// A button, with the default look: dark, rounded, lighter under the cursor and darker while pressed, with its
+    /// children centered. Any of it can be restyled afterwards.
+    pub fn button(orientation: Orientation) -> Element {
+        let mut el = Element::new(ElementKind::Button(orientation));
+        let color = |r, g, b| Color { r, g, b, a: 1.0 };
+        el.style.padding = Spacing { base: 8, x: Some(14), ..Spacing::default() };
+        el.style.corner_radius = 6;
+        el.style.background = color(0x3a, 0x3a, 0x3a);
+        el.style.hover_background = Some(color(0x4a, 0x4a, 0x4a));
+        el.style.pressed_background = Some(color(0x2b, 0x2b, 0x2b));
+        el.style.align_x = Align::Center;
+        el.style.align_y = Align::Center;
+        el.style.gap = 6;
+        el.style.transition = Transition { duration: 0.1, easing: Easing::Ease };
+        el
     }
 
     pub fn stack(orientation: Orientation) -> Element {

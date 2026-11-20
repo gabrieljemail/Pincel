@@ -16,11 +16,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::anim::Transition;
 use crate::canvas::Canvas;
 use crate::dirty::set;
+use crate::draw_cmd::DrawCmdList;
 use crate::element::{Element, ElementKind, Image, Orientation, TextSpan};
 use crate::font;
 use crate::input::{Key, KeyAction, KeyEvent};
 use crate::registry;
-use crate::style::{Align, Color, Easing, FontFamily, FontStyle, ImageFilter, Overflow, PointerEvents, Position, Spacing, TextShadow};
+use crate::style::{
+    Align, Color, Easing, FontFamily, FontStyle, ImageFilter, Overflow, PointerEvents, Position,
+    Spacing, TextShadow,
+};
 use crate::text_input::InputKind;
 use crate::tree;
 
@@ -28,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 6;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -159,8 +163,20 @@ pub unsafe extern "C" fn pincel_canvas_set_foreground(canvas: *mut Canvas, color
 /// The text shadow that text inherits when nothing between it and the canvas sets one. A fully transparent color
 /// (the default) means no shadow, and then none is drawn.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_canvas_set_text_shadow(canvas: *mut Canvas, color: Color, offset_x: i32, offset_y: i32) {
-    set(&mut (*canvas).text.text_shadow, TextShadow { color, offset_x, offset_y });
+pub unsafe extern "C" fn pincel_canvas_set_text_shadow(
+    canvas: *mut Canvas,
+    color: Color,
+    offset_x: i32,
+    offset_y: i32,
+) {
+    set(
+        &mut (*canvas).text.text_shadow,
+        TextShadow {
+            color,
+            offset_x,
+            offset_y,
+        },
+    );
 }
 
 /// Sets the canvas's clock, in seconds, which transitions run on. It has to only go forward. Without it the canvas
@@ -212,18 +228,35 @@ pub struct PincelKeyboardInput {
 /// Gives the canvas this frame's input. Call once per frame, before `pincel_canvas_draw`.
 /// Either pointer may be null to say nothing changed for that device. The arrays are copied.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_canvas_set_input(canvas: *mut Canvas, mouse: *const PincelMouseInput, keyboard: *const PincelKeyboardInput) {
+pub unsafe extern "C" fn pincel_canvas_set_input(
+    canvas: *mut Canvas,
+    mouse: *const PincelMouseInput,
+    keyboard: *const PincelKeyboardInput,
+) {
     let input = &mut (*canvas).input;
     if let Some(m) = mouse.as_ref() {
         input.set_mouse(m.x, m.y, m.buttons, m.scroll_x, m.scroll_y);
     }
     if let Some(k) = keyboard.as_ref() {
-        let events = if k.events.is_null() { &[][..] } else { std::slice::from_raw_parts(k.events, k.event_count) };
+        let events = if k.events.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(k.events, k.event_count)
+        };
         let events = events
             .iter()
-            .filter_map(|e| Some(KeyEvent { key: Key::from_u8(e.key), action: KeyAction::from_u8(e.action)? }))
+            .filter_map(|e| {
+                Some(KeyEvent {
+                    key: Key::from_u8(e.key),
+                    action: KeyAction::from_u8(e.action)?,
+                })
+            })
             .collect();
-        let codes = if k.text.is_null() { &[][..] } else { std::slice::from_raw_parts(k.text, k.text_count) };
+        let codes = if k.text.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(k.text, k.text_count)
+        };
         // Code points that aren't valid characters (surrogates, out of range) are dropped.
         let text = codes.iter().filter_map(|&c| char::from_u32(c)).collect();
         input.set_keyboard(events, text, k.modifiers);
@@ -271,17 +304,50 @@ pub struct PincelTexture {
     pub height: u32,
     pub data: *const u8,
     pub version: u64,
+    /// The part the draw that made `version` changed; the whole texture when it was redrawn from scratch.
+    pub dirty_x: u32,
+    pub dirty_y: u32,
+    pub dirty_width: u32,
+    pub dirty_height: u32,
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pincel_canvas_draw(canvas: *mut Canvas) -> PincelTexture {
     let canvas = &mut *canvas;
-    let texture = canvas.draw();
+    let (width, height, data) = {
+        let texture = canvas.draw();
+        (texture.width, texture.height, texture.data.as_ptr())
+    };
+    let dirty = canvas.dirty;
     PincelTexture {
-        width: texture.width,
-        height: texture.height,
-        data: texture.data.as_ptr(),
+        width,
+        height,
+        data,
         version: canvas.version,
+        dirty_x: dirty.x.max(0) as u32,
+        dirty_y: dirty.y.max(0) as u32,
+        dirty_width: dirty.w.max(0) as u32,
+        dirty_height: dirty.h.max(0) as u32,
+    }
+}
+
+/// Lays out the canvas and returns ordered commands without rasterizing a texture.
+/// Use this instead of `pincel_canvas_draw` for a frame, not after it: both functions process that frame's input.
+/// The command array and all payload pointers are borrowed and valid until the next draw call or canvas free.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_draw_commands(canvas: *mut Canvas) -> DrawCmdList {
+    let canvas = &mut *canvas;
+    let (width, height, background) = (canvas.width, canvas.height, canvas.background);
+    let (commands, glyphs, font_atlas) = canvas.draw_command_frame();
+    DrawCmdList {
+        width,
+        height,
+        background,
+        commands: commands.as_ptr(),
+        count: commands.len(),
+        glyphs: glyphs.as_ptr(),
+        glyph_count: glyphs.len(),
+        font_atlas,
     }
 }
 
@@ -294,7 +360,28 @@ unsafe fn add(parent: u64, child: Element) -> u64 {
 /// `vertical` is true for a vertical stack. Returns the new child, or 0 if `parent` doesn't exist.
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_add_stack(parent: u64, vertical: bool) -> u64 {
-    add(parent, Element::stack(if vertical { Orientation::Vertical } else { Orientation::Horizontal }))
+    add(
+        parent,
+        Element::stack(if vertical {
+            Orientation::Vertical
+        } else {
+            Orientation::Horizontal
+        }),
+    )
+}
+
+/// Adds a Button, a clickable container with a look of its own. `vertical` is true to stack its children
+/// vertically (the default is a row, for an icon and a label). Returns the new child, or 0 if `parent` doesn't exist.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_add_button(parent: u64, vertical: bool) -> u64 {
+    add(
+        parent,
+        Element::button(if vertical {
+            Orientation::Vertical
+        } else {
+            Orientation::Horizontal
+        }),
+    )
 }
 
 /// Adds a Text child. `text` is a NUL-terminated UTF-8 string, which is copied.
@@ -317,8 +404,16 @@ pub unsafe extern "C" fn pincel_element_add_input(parent: u64, kind: u8) -> u64 
 /// Adds an Image child from RGBA8 pixels (straight alpha, tightly packed rows, row 0 at the top), which are copied.
 /// `rgba` must point to `width * height * 4` bytes. Returns 0, and sets the last error, if the size is 0 or too big.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_add_image(parent: u64, rgba: *const u8, width: u32, height: u32) -> u64 {
-    let Some(len) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) else {
+pub unsafe extern "C" fn pincel_element_add_image(
+    parent: u64,
+    rgba: *const u8,
+    width: u32,
+    height: u32,
+) -> u64 {
+    let Some(len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
         set_last_error("image dimensions are too large");
         return 0;
     };
@@ -326,7 +421,11 @@ pub unsafe extern "C" fn pincel_element_add_image(parent: u64, rgba: *const u8, 
         set_last_error("image needs pixels and a non-zero width and height");
         return 0;
     }
-    match Image::from_rgba(width, height, std::slice::from_raw_parts(rgba, len).to_vec()) {
+    match Image::from_rgba(
+        width,
+        height,
+        std::slice::from_raw_parts(rgba, len).to_vec(),
+    ) {
         Some(image) => add(parent, Element::image(image)),
         None => {
             set_last_error("image buffer doesn't match its dimensions");
@@ -379,7 +478,9 @@ pub unsafe extern "C" fn pincel_element_move_to(el: u64, new_parent: u64, index:
 /// Which child of its parent the element is, from 0. -1 if it doesn't exist or is a canvas's root.
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_index(el: u64) -> i32 {
-    element_ptr(el).and_then(|ptr| tree::index_of(ptr)).map_or(-1, |i| i as i32)
+    element_ptr(el)
+        .and_then(|ptr| tree::index_of(ptr))
+        .map_or(-1, |i| i as i32)
 }
 
 #[no_mangle]
@@ -390,13 +491,17 @@ pub unsafe extern "C" fn pincel_element_child_count(el: u64) -> u32 {
 /// Child number `index`, from 0. 0 if there is none.
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_child_at(el: u64, index: u32) -> u64 {
-    element(el).and_then(|el| el.children.get(index as usize)).map_or(0, |child| id_of(child))
+    element(el)
+        .and_then(|el| el.children.get(index as usize))
+        .map_or(0, |child| id_of(child))
 }
 
 /// The element this one is inside. 0 for a canvas's root or an element that doesn't exist.
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_parent(el: u64) -> u64 {
-    element(el).filter(|el| !el.parent.is_null()).map_or(0, |el| id_of(&*el.parent))
+    element(el)
+        .filter(|el| !el.parent.is_null())
+        .map_or(0, |el| id_of(&*el.parent))
 }
 
 /// Gives the element a name, for `pincel_canvas_find`. Names don't have to be unique.
@@ -437,15 +542,33 @@ pub unsafe extern "C" fn pincel_element_set_size(el: u64, width: u16, height: u1
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_margin(el: u64, base: u16) {
     if let Some(el) = element(el) {
-        set(&mut el.style.margin, Spacing { base, ..Spacing::default() });
+        set(
+            &mut el.style.margin,
+            Spacing {
+                base,
+                ..Spacing::default()
+            },
+        );
     }
 }
 
 /// A margin for each side, in CSS's order.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_set_margin_sides(el: u64, top: u16, right: u16, bottom: u16, left: u16) {
+pub unsafe extern "C" fn pincel_element_set_margin_sides(
+    el: u64,
+    top: u16,
+    right: u16,
+    bottom: u16,
+    left: u16,
+) {
     if let Some(el) = element(el) {
-        set(&mut el.style.margin, Spacing { sides: Some([top, right, bottom, left]), ..Spacing::default() });
+        set(
+            &mut el.style.margin,
+            Spacing {
+                sides: Some([top, right, bottom, left]),
+                ..Spacing::default()
+            },
+        );
     }
 }
 
@@ -453,15 +576,33 @@ pub unsafe extern "C" fn pincel_element_set_margin_sides(el: u64, top: u16, righ
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_padding(el: u64, base: u16) {
     if let Some(el) = element(el) {
-        set(&mut el.style.padding, Spacing { base, ..Spacing::default() });
+        set(
+            &mut el.style.padding,
+            Spacing {
+                base,
+                ..Spacing::default()
+            },
+        );
     }
 }
 
 /// A padding for each side, in CSS's order.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_set_padding_sides(el: u64, top: u16, right: u16, bottom: u16, left: u16) {
+pub unsafe extern "C" fn pincel_element_set_padding_sides(
+    el: u64,
+    top: u16,
+    right: u16,
+    bottom: u16,
+    left: u16,
+) {
     if let Some(el) = element(el) {
-        set(&mut el.style.padding, Spacing { sides: Some([top, right, bottom, left]), ..Spacing::default() });
+        set(
+            &mut el.style.padding,
+            Spacing {
+                sides: Some([top, right, bottom, left]),
+                ..Spacing::default()
+            },
+        );
     }
 }
 
@@ -502,6 +643,26 @@ pub unsafe extern "C" fn pincel_element_set_background(el: u64, color: Color) {
     }
 }
 
+/// The background while the cursor is over the element. `enabled` false goes back to the plain background.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_hover_background(el: u64, color: Color, enabled: bool) {
+    if let Some(el) = element(el) {
+        set(&mut el.style.hover_background, enabled.then_some(color));
+    }
+}
+
+/// The background while the left button is down on the element. `enabled` false goes back to the hover one.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_pressed_background(
+    el: u64,
+    color: Color,
+    enabled: bool,
+) {
+    if let Some(el) = element(el) {
+        set(&mut el.style.pressed_background, enabled.then_some(color));
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_corner_radius(el: u64, radius: u16) {
     if let Some(el) = element(el) {
@@ -521,7 +682,13 @@ pub unsafe extern "C" fn pincel_element_set_transition(el: u64, seconds: f32, ea
             4 => Easing::EaseInOut,
             _ => Easing::Ease,
         };
-        set(&mut el.style.transition, Transition { duration: seconds.max(0.0), easing });
+        set(
+            &mut el.style.transition,
+            Transition {
+                duration: seconds.max(0.0),
+                easing,
+            },
+        );
     }
 }
 
@@ -563,16 +730,35 @@ pub unsafe extern "C" fn pincel_element_set_font_weight(el: u64, weight: u16) {
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_font_style(el: u64, style: u8) {
     if let Some(el) = element(el) {
-        set(&mut el.style.font_style, Some(if style == FontStyle::Italic as u8 { FontStyle::Italic } else { FontStyle::Normal }));
+        set(
+            &mut el.style.font_style,
+            Some(if style == FontStyle::Italic as u8 {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            }),
+        );
     }
 }
 
 /// A shadow behind text: a copy in `color`, `offset_x` and `offset_y` pixels away. A fully transparent `color` means
 /// no shadow, including for text inside this element that would otherwise get one from further up.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_set_text_shadow(el: u64, color: Color, offset_x: i32, offset_y: i32) {
+pub unsafe extern "C" fn pincel_element_set_text_shadow(
+    el: u64,
+    color: Color,
+    offset_x: i32,
+    offset_y: i32,
+) {
     if let Some(el) = element(el) {
-        set(&mut el.style.text_shadow, Some(TextShadow { color, offset_x, offset_y }));
+        set(
+            &mut el.style.text_shadow,
+            Some(TextShadow {
+                color,
+                offset_x,
+                offset_y,
+            }),
+        );
     }
 }
 
@@ -611,9 +797,15 @@ unsafe fn copy_out(text: &str, buffer: *mut c_char, capacity: usize) -> usize {
 /// than 0), and returns how many bytes the whole text is, not counting the NUL. So a result of `capacity` or more means
 /// it was cut short. `buffer` may be NULL to just ask the length. Returns 0 for an element with no text.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_get_text(el: u64, buffer: *mut c_char, capacity: usize) -> usize {
+pub unsafe extern "C" fn pincel_element_get_text(
+    el: u64,
+    buffer: *mut c_char,
+    capacity: usize,
+) -> usize {
     let Some(el) = element(el) else { return 0 };
-    let Some(text) = el.text_value() else { return 0 };
+    let Some(text) = el.text_value() else {
+        return 0;
+    };
     copy_out(&text, buffer, capacity)
 }
 
@@ -647,12 +839,17 @@ fn family_result(result: Result<FontFamily, String>) -> i32 {
 /// be new (ignoring case). Returns -1, and sets the last error, if a file isn't a usable font or the name is taken.
 /// The built-in families are named "Sans" (0) and "Mono" (1).
 #[no_mangle]
-pub unsafe extern "C" fn pincel_font_register(name: *const c_char, faces: *const PincelFontFaces) -> i32 {
+pub unsafe extern "C" fn pincel_font_register(
+    name: *const c_char,
+    faces: *const PincelFontFaces,
+) -> i32 {
     let Some(faces) = faces.as_ref() else {
         set_last_error("no font faces given");
         return -1;
     };
-    let face = |data: *const u8, len: usize| (!data.is_null()).then(|| std::slice::from_raw_parts(data, len).to_vec());
+    let face = |data: *const u8, len: usize| {
+        (!data.is_null()).then(|| std::slice::from_raw_parts(data, len).to_vec())
+    };
     family_result(font::register_family(
         &string(name),
         [
@@ -675,7 +872,10 @@ pub unsafe extern "C" fn pincel_font_register_files(
     bold_italic: *const c_char,
 ) -> i32 {
     let paths = [regular, italic, bold, bold_italic].map(|p| (!p.is_null()).then(|| string(p)));
-    family_result(font::register_family_files(&string(name), paths.each_ref().map(|p| p.as_deref())))
+    family_result(font::register_family_files(
+        &string(name),
+        paths.each_ref().map(|p| p.as_deref()),
+    ))
 }
 
 /// The id of the family with this name (ignoring case), or -1.
@@ -705,14 +905,26 @@ pub extern "C" fn pincel_font_set_fallback(family: u16, fallback: i32) -> bool {
 /// `pincel_element_add_image`, and is copied. Returns false, changing nothing, if the element isn't an Image or the
 /// size is 0.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_set_image(el: u64, rgba: *const u8, width: u32, height: u32) -> bool {
-    let Some(len) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) else {
+pub unsafe extern "C" fn pincel_element_set_image(
+    el: u64,
+    rgba: *const u8,
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
         return false;
     };
     if rgba.is_null() {
         return false;
     }
-    let Some(image) = Image::from_rgba(width, height, std::slice::from_raw_parts(rgba, len).to_vec()) else {
+    let Some(image) = Image::from_rgba(
+        width,
+        height,
+        std::slice::from_raw_parts(rgba, len).to_vec(),
+    ) else {
         return false;
     };
     element(el).is_some_and(|el| el.set_image(image))
@@ -722,7 +934,14 @@ pub unsafe extern "C" fn pincel_element_set_image(el: u64, rgba: *const u8, widt
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_image_filter(el: u64, filter: u8) {
     if let Some(el) = element(el) {
-        set(&mut el.style.image_filter, if filter == 1 { ImageFilter::Nearest } else { ImageFilter::Smooth });
+        set(
+            &mut el.style.image_filter,
+            if filter == 1 {
+                ImageFilter::Nearest
+            } else {
+                ImageFilter::Smooth
+            },
+        );
     }
 }
 
@@ -803,7 +1022,12 @@ pub struct PincelScroll {
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_get_scroll(el: u64) -> PincelScroll {
     let scroll = element(el).map(|el| el.scroll).unwrap_or_default();
-    PincelScroll { x: scroll.x, y: scroll.y, max_x: scroll.max_x, max_y: scroll.max_y }
+    PincelScroll {
+        x: scroll.x,
+        y: scroll.y,
+        max_x: scroll.max_x,
+        max_y: scroll.max_y,
+    }
 }
 
 /// Scrolls a scrolling element to `(x, y)` pixels. Asking for more than the content allows is fine, and goes to the end.
@@ -825,8 +1049,20 @@ pub struct PincelRect {
 /// The element's border box as of the last draw, in canvas pixels with scrolling applied (so it matches the mouse).
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_get_rect(el: u64) -> PincelRect {
-    let rect = element(el).map(|el| el.rect).unwrap_or(crate::draw_cmd::Rect { x: 0, y: 0, w: 0, h: 0 });
-    PincelRect { x: rect.x, y: rect.y, w: rect.w, h: rect.h }
+    let rect = element(el)
+        .map(|el| el.rect)
+        .unwrap_or(crate::draw_cmd::Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        });
+    PincelRect {
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+    }
 }
 
 // ---- Interaction, input fields and focus -----------------------------------------------------
@@ -852,6 +1088,21 @@ pub unsafe extern "C" fn pincel_element_was_clicked(el: u64) -> bool {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pincel_element_is_button_pressed(el: u64, btn: u8) -> bool {
+    element(el).is_some_and(|el| el.interaction.pressed_buttons & btn != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_is_button_clicked(el: u64, btn: u8) -> bool {
+    element(el).is_some_and(|el| el.interaction.pressed_buttons & btn != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_was_button_clicked(el: u64, btn: u8) -> bool {
+    element(el).is_some_and(|el| el.interaction.clicked_buttons & btn != 0)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pincel_element_is_focused(el: u64) -> bool {
     element(el).is_some_and(|el| el.interaction.focused)
 }
@@ -860,7 +1111,11 @@ pub unsafe extern "C" fn pincel_element_is_focused(el: u64) -> bool {
 /// Does nothing if the element isn't an Input.
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_placeholder(el: u64, text: *const c_char) {
-    if let Some(Element { kind: ElementKind::Input(state), .. }) = element(el) {
+    if let Some(Element {
+        kind: ElementKind::Input(state),
+        ..
+    }) = element(el)
+    {
         set(&mut state.placeholder, string(text));
     }
 }
@@ -868,8 +1123,15 @@ pub unsafe extern "C" fn pincel_element_set_placeholder(el: u64, text: *const c_
 /// The most characters an Input takes, or 0 for no limit. Does nothing if the element isn't an Input.
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_max_length(el: u64, max_chars: u32) {
-    if let Some(Element { kind: ElementKind::Input(state), .. }) = element(el) {
-        set(&mut state.max_chars, (max_chars > 0).then_some(max_chars as usize));
+    if let Some(Element {
+        kind: ElementKind::Input(state),
+        ..
+    }) = element(el)
+    {
+        set(
+            &mut state.max_chars,
+            (max_chars > 0).then_some(max_chars as usize),
+        );
     }
 }
 
@@ -909,7 +1171,14 @@ pub unsafe extern "C" fn pincel_element_blur(el: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_pointer_events(el: u64, mode: u8) {
     if let Some(el) = element(el) {
-        set(&mut el.style.pointer_events, if mode == 1 { PointerEvents::None } else { PointerEvents::Auto });
+        set(
+            &mut el.style.pointer_events,
+            if mode == 1 {
+                PointerEvents::None
+            } else {
+                PointerEvents::Auto
+            },
+        );
     }
 }
 
@@ -982,14 +1251,22 @@ unsafe fn spans(spans: *const PincelTextSpan, count: usize) -> Vec<TextSpan> {
 /// Adds rich text: spans that wrap together as one piece of text, each with its own color, weight, italic, underline and
 /// strikethrough. The text is copied.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_add_rich_text(parent: u64, text_spans: *const PincelTextSpan, count: usize) -> u64 {
+pub unsafe extern "C" fn pincel_element_add_rich_text(
+    parent: u64,
+    text_spans: *const PincelTextSpan,
+    count: usize,
+) -> u64 {
     add(parent, Element::rich(spans(text_spans, count)))
 }
 
 /// Replaces the spans of a rich text element. Returns false, changing nothing, if the element isn't one. The same
 /// spans as before cost nothing.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_set_spans(el: u64, text_spans: *const PincelTextSpan, count: usize) -> bool {
+pub unsafe extern "C" fn pincel_element_set_spans(
+    el: u64,
+    text_spans: *const PincelTextSpan,
+    count: usize,
+) -> bool {
     let new_spans = spans(text_spans, count);
     element(el).is_some_and(|el| el.set_spans(new_spans))
 }
@@ -1000,7 +1277,11 @@ pub unsafe extern "C" fn pincel_element_set_spans(el: u64, text_spans: *const Pi
 /// They are clamped to the text. Does nothing for other elements.
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_select(el: u64, start: u32, end: u32) {
-    if let Some(Element { kind: ElementKind::Input(state), .. }) = element(el) {
+    if let Some(Element {
+        kind: ElementKind::Input(state),
+        ..
+    }) = element(el)
+    {
         let before = (state.anchor, state.caret);
         state.select(start as usize, end as usize);
         if (state.anchor, state.caret) != before {
@@ -1011,9 +1292,21 @@ pub unsafe extern "C" fn pincel_element_select(el: u64, start: u32, end: u32) {
 
 /// The selection in an Input as character positions. Returns false, leaving the outputs alone, if nothing is selected.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_get_selection(el: u64, start: *mut u32, end: *mut u32) -> bool {
-    let Some(Element { kind: ElementKind::Input(state), .. }) = element(el) else { return false };
-    let Some((a, b)) = state.selection() else { return false };
+pub unsafe extern "C" fn pincel_element_get_selection(
+    el: u64,
+    start: *mut u32,
+    end: *mut u32,
+) -> bool {
+    let Some(Element {
+        kind: ElementKind::Input(state),
+        ..
+    }) = element(el)
+    else {
+        return false;
+    };
+    let Some((a, b)) = state.selection() else {
+        return false;
+    };
     if !start.is_null() {
         *start = a as u32;
     }
@@ -1025,8 +1318,18 @@ pub unsafe extern "C" fn pincel_element_get_selection(el: u64, start: *mut u32, 
 
 /// Copies the selected text of an Input into `buffer`, the same way `pincel_element_get_text` does.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_get_selected_text(el: u64, buffer: *mut c_char, capacity: usize) -> usize {
-    let Some(Element { kind: ElementKind::Input(state), .. }) = element(el) else { return 0 };
+pub unsafe extern "C" fn pincel_element_get_selected_text(
+    el: u64,
+    buffer: *mut c_char,
+    capacity: usize,
+) -> usize {
+    let Some(Element {
+        kind: ElementKind::Input(state),
+        ..
+    }) = element(el)
+    else {
+        return 0;
+    };
     copy_out(&state.selected_text(), buffer, capacity)
 }
 
@@ -1049,16 +1352,28 @@ pub struct PincelHighlight {
 /// Replaces the colored runs of an Input's value. What they don't cover has the text color, and a later run wins where
 /// they overlap. The same runs as before cost nothing. Does nothing if the element isn't an Input.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_set_highlights(el: u64, items: *const PincelHighlight, count: usize) {
+pub unsafe extern "C" fn pincel_element_set_highlights(
+    el: u64,
+    items: *const PincelHighlight,
+    count: usize,
+) {
     let runs: Vec<crate::text_input::Highlight> = if items.is_null() {
         Vec::new()
     } else {
         std::slice::from_raw_parts(items, count)
             .iter()
-            .map(|h| crate::text_input::Highlight { start: h.start as usize, end: h.end as usize, color: h.color })
+            .map(|h| crate::text_input::Highlight {
+                start: h.start as usize,
+                end: h.end as usize,
+                color: h.color,
+            })
             .collect()
     };
-    if let Some(Element { kind: ElementKind::Input(state), .. }) = element(el) {
+    if let Some(Element {
+        kind: ElementKind::Input(state),
+        ..
+    }) = element(el)
+    {
         set(&mut state.highlights, runs);
     }
 }
@@ -1067,14 +1382,32 @@ pub unsafe extern "C" fn pincel_element_set_highlights(el: u64, items: *const Pi
 /// there, in canvas pixels, and the height of a row. Returns false, leaving the outputs alone, if the element isn't an
 /// Input or hasn't been drawn. An index past the end is the end, and one that is scrolled out of view is where it would be.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_get_input_position(el: u64, index: u32, x: *mut i32, y: *mut i32, height: *mut i32) -> bool {
-    let Some(Element { kind: ElementKind::Input(state), rect, .. }) = element(el) else { return false };
+pub unsafe extern "C" fn pincel_element_get_input_position(
+    el: u64,
+    index: u32,
+    x: *mut i32,
+    y: *mut i32,
+    height: *mut i32,
+) -> bool {
+    let Some(Element {
+        kind: ElementKind::Input(state),
+        rect,
+        ..
+    }) = element(el)
+    else {
+        return false;
+    };
     let g = &state.geometry;
     if g.columns.is_empty() || g.line_height <= 0 {
         return false;
     }
     let index = (index as usize).min(state.len());
-    let row = g.row_starts.iter().rposition(|&start| start <= index).unwrap_or(0).min(g.columns.len() - 1);
+    let row = g
+        .row_starts
+        .iter()
+        .rposition(|&start| start <= index)
+        .unwrap_or(0)
+        .min(g.columns.len() - 1);
     let column = (index - g.row_starts[row]).min(g.columns[row].len() - 1);
     if !x.is_null() {
         *x = rect.x + g.content_dx + g.columns[row][column].round() as i32 - g.scroll_x;
@@ -1093,8 +1426,16 @@ pub unsafe extern "C" fn pincel_element_get_input_position(el: u64, index: u32, 
 /// drawn dimmed in the indent. Does nothing if the element isn't an Input.
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_wrap(el: u64, wrap: bool, marker: *const c_char) {
-    let marker = if marker.is_null() { String::new() } else { string(marker) };
-    if let Some(Element { kind: ElementKind::Input(state), .. }) = element(el) {
+    let marker = if marker.is_null() {
+        String::new()
+    } else {
+        string(marker)
+    };
+    if let Some(Element {
+        kind: ElementKind::Input(state),
+        ..
+    }) = element(el)
+    {
         set(&mut state.wrap, wrap);
         set(&mut state.wrap_marker, marker);
     }
@@ -1111,7 +1452,8 @@ pub unsafe extern "C" fn pincel_canvas_set_clipboard(
     set: Option<crate::clipboard::SetFn>,
     user: *mut std::ffi::c_void,
 ) {
-    let hooks = (get.is_some() || set.is_some()).then_some(crate::clipboard::Hooks { get, set, user });
+    let hooks =
+        (get.is_some() || set.is_some()).then_some(crate::clipboard::Hooks { get, set, user });
     (*canvas).clipboard.set_hooks(hooks);
 }
 
@@ -1135,11 +1477,17 @@ mod tests {
     /// line of code (comments are skipped).
     fn declared_in_header() -> std::collections::BTreeSet<String> {
         let mut names = std::collections::BTreeSet::new();
-        for line in HEADER.lines().map(str::trim).filter(|l| !l.starts_with("//") && !l.starts_with('#')) {
+        for line in HEADER
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && !l.starts_with('#'))
+        {
             let mut rest = line;
             while let Some(at) = rest.find("pincel_") {
                 let tail = &rest[at..];
-                let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(tail.len());
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(tail.len());
                 if tail[end..].trim_start().starts_with('(') {
                     names.insert(tail[..end].to_string());
                 }
@@ -1165,11 +1513,18 @@ mod tests {
     #[test]
     fn the_header_and_the_rust_exports_declare_the_same_functions() {
         let (header, rust) = (declared_in_header(), exported_from_rust());
-        assert!(header.len() > 60, "the parser found the declarations: {}", header.len());
+        assert!(
+            header.len() > 60,
+            "the parser found the declarations: {}",
+            header.len()
+        );
         let only_header: Vec<_> = header.difference(&rust).collect();
         let only_rust: Vec<_> = rust.difference(&header).collect();
         assert!(only_header.is_empty(), "declared in ffi.h but not exported by Rust (the DLL would fail to link): {only_header:?}");
-        assert!(only_rust.is_empty(), "exported by Rust but not declared in ffi.h (mods can't see them): {only_rust:?}");
+        assert!(
+            only_rust.is_empty(),
+            "exported by Rust but not declared in ffi.h (mods can't see them): {only_rust:?}"
+        );
     }
 
     #[test]
@@ -1184,11 +1539,59 @@ mod tests {
     }
 
     #[test]
+    fn draw_commands_are_exported_without_rasterizing_and_borrow_their_payloads() {
+        unsafe {
+            let canvas = pincel_canvas_new();
+            pincel_canvas_set_size(canvas, 120, 40);
+            let root = pincel_canvas_root(canvas);
+            text(root, "first");
+            text(root, "second");
+            let pixel = [255, 0, 0, 255];
+            pincel_element_add_image(root, pixel.as_ptr(), 1, 1);
+            let frame = pincel_canvas_draw_commands(canvas);
+
+            assert_eq!((frame.width, frame.height), (120, 40));
+            assert_eq!((*canvas).paints, 0, "the command path must not rasterize");
+            let commands = std::slice::from_raw_parts(frame.commands, frame.count);
+            let text_commands: Vec<_> = commands
+                .iter()
+                .filter(|command| command.kind == 1)
+                .map(|command| {
+                    let text = command.payload.text_cmd;
+                    let bytes = std::slice::from_raw_parts(text.text, text.text_len);
+                    std::str::from_utf8(bytes).unwrap().to_string()
+                })
+                .collect();
+            assert_eq!(text_commands, ["first", "second"]);
+
+            let glyphs = std::slice::from_raw_parts(frame.glyphs, frame.glyph_count);
+            assert!(!glyphs.is_empty(), "text commands export positioned glyph quads");
+            assert!(glyphs.iter().all(|glyph| glyph.w > 0 && glyph.h > 0));
+            assert!(glyphs.iter().all(|glyph| glyph.atlas_width as i32 == glyph.w && glyph.atlas_height as i32 == glyph.h));
+            assert!(frame.font_atlas.version > 0 && frame.font_atlas.width > 0 && !frame.font_atlas.data.is_null());
+            for command in commands.iter().filter(|command| command.kind == 1) {
+                let text = command.payload.text_cmd;
+                assert!(text.glyph_start + text.glyph_count <= glyphs.len());
+                assert!(text.shadow_glyph_start + text.shadow_glyph_count <= glyphs.len());
+            }
+            let image = commands.iter().find(|command| command.kind == 2).expect("the image command").payload.image_cmd;
+            assert_ne!(image.image_id, 0);
+            assert_eq!((image.image_width, image.image_height), (1, 1));
+
+            pincel_canvas_free(canvas);
+            assert!(!pincel_element_exists(root));
+        }
+    }
+
+    #[test]
     fn init_refuses_headers_from_a_different_version() {
         assert!(pincel_init_checked(ABI_VERSION));
         assert!(pincel_is_initialized());
         assert!(!pincel_init_checked(ABI_VERSION + 1));
-        let why = unsafe { CStr::from_ptr(pincel_last_error()) }.to_str().unwrap().to_string();
+        let why = unsafe { CStr::from_ptr(pincel_last_error()) }
+            .to_str()
+            .unwrap()
+            .to_string();
         assert!(why.contains("Rebuild"), "{why}");
     }
 
@@ -1202,7 +1605,10 @@ mod tests {
             assert!(pincel_element_exists(group) && pincel_element_exists(inner));
 
             assert!(pincel_element_remove(group));
-            assert!(!pincel_element_exists(group) && !pincel_element_exists(inner), "the contents went with it");
+            assert!(
+                !pincel_element_exists(group) && !pincel_element_exists(inner),
+                "the contents went with it"
+            );
 
             // Everything that takes a stale id does nothing, or says there is nothing there.
             pincel_element_set_margin(group, 5);
@@ -1232,8 +1638,14 @@ mod tests {
             let second = pincel_canvas_new();
             let new_root = pincel_canvas_root(second);
             let new_child = pincel_element_add_stack(new_root, true);
-            assert!(new_root != root && new_child != child, "even though the memory may well be the same");
-            assert!(!pincel_element_exists(child), "so the old id still isn't some other element");
+            assert!(
+                new_root != root && new_child != child,
+                "even though the memory may well be the same"
+            );
+            assert!(
+                !pincel_element_exists(child),
+                "so the old id still isn't some other element"
+            );
             pincel_canvas_free(second);
         }
     }
@@ -1263,16 +1675,31 @@ mod tests {
             pincel_element_set_id(group, c("the group").as_ptr());
 
             assert_eq!(pincel_element_child_count(root), 3);
-            assert_eq!((pincel_element_child_at(root, 0), pincel_element_child_at(root, 2)), (a, group));
+            assert_eq!(
+                (
+                    pincel_element_child_at(root, 0),
+                    pincel_element_child_at(root, 2)
+                ),
+                (a, group)
+            );
             assert_eq!(pincel_element_child_at(root, 3), 0);
             assert_eq!(pincel_canvas_find(canvas, c("the group").as_ptr()), group);
             assert_eq!(pincel_canvas_find(canvas, c("nobody").as_ptr()), 0);
 
             assert!(pincel_element_move_to(b, group, 0), "into the group");
-            assert_eq!((pincel_element_parent(b), pincel_element_index(b)), (group, 0));
+            assert_eq!(
+                (pincel_element_parent(b), pincel_element_index(b)),
+                (group, 0)
+            );
             assert_eq!(pincel_element_child_count(root), 2);
-            assert!(!pincel_element_move_to(group, b, 0), "a group can't go inside what is inside it");
-            assert!(pincel_element_move_to(a, root, 99), "to the end of where it already is");
+            assert!(
+                !pincel_element_move_to(group, b, 0),
+                "a group can't go inside what is inside it"
+            );
+            assert!(
+                pincel_element_move_to(a, root, 99),
+                "to the end of where it already is"
+            );
             assert_eq!(pincel_element_index(a), 1);
 
             pincel_element_clear_children(group);
@@ -1287,15 +1714,26 @@ mod tests {
             let canvas = pincel_canvas_new();
             let root = pincel_canvas_root(canvas);
             let el = text(root, "héllo");
-            assert_eq!(pincel_element_get_text(el, std::ptr::null_mut(), 0), 6, "bytes, with é being two");
+            assert_eq!(
+                pincel_element_get_text(el, std::ptr::null_mut(), 0),
+                6,
+                "bytes, with é being two"
+            );
 
             let mut buffer = [0x7f as c_char; 8];
-            assert_eq!(pincel_element_get_text(el, buffer.as_mut_ptr(), buffer.len()), 6);
+            assert_eq!(
+                pincel_element_get_text(el, buffer.as_mut_ptr(), buffer.len()),
+                6
+            );
             assert_eq!(CStr::from_ptr(buffer.as_ptr()).to_str().unwrap(), "héllo");
 
             // Room for 2 bytes and a NUL: "h" fits, and the half of é that would follow it must not be copied.
             let mut small = [0x7f as c_char; 3];
-            assert_eq!(pincel_element_get_text(el, small.as_mut_ptr(), small.len()), 6, "still says how long it really is");
+            assert_eq!(
+                pincel_element_get_text(el, small.as_mut_ptr(), small.len()),
+                6,
+                "still says how long it really is"
+            );
             assert_eq!(CStr::from_ptr(small.as_ptr()).to_str().unwrap(), "h");
             pincel_canvas_free(canvas);
         }
@@ -1323,13 +1761,26 @@ mod tests {
             assert!(id >= 2);
             assert_eq!(pincel_font_find(c("ffi test family").as_ptr()), id);
 
-            assert_eq!(pincel_font_register(c("Ffi Test Family").as_ptr(), &faces), -1, "the name is taken");
-            assert!(CStr::from_ptr(pincel_last_error()).to_str().unwrap().contains("already exists"));
-            assert_eq!(pincel_font_register(c("Ffi Test Nothing").as_ptr(), std::ptr::null()), -1);
+            assert_eq!(
+                pincel_font_register(c("Ffi Test Family").as_ptr(), &faces),
+                -1,
+                "the name is taken"
+            );
+            assert!(CStr::from_ptr(pincel_last_error())
+                .to_str()
+                .unwrap()
+                .contains("already exists"));
+            assert_eq!(
+                pincel_font_register(c("Ffi Test Nothing").as_ptr(), std::ptr::null()),
+                -1
+            );
 
             assert!(pincel_font_set_fallback(id as u16, 0));
             assert!(pincel_font_set_fallback(id as u16, -1), "removing it");
-            assert!(!pincel_font_set_fallback(id as u16, 60_000), "no such family");
+            assert!(
+                !pincel_font_set_fallback(id as u16, 60_000),
+                "no such family"
+            );
         }
     }
 
@@ -1348,7 +1799,11 @@ mod tests {
             }
             pincel_canvas_draw(canvas);
             let scroll = pincel_element_get_scroll(list);
-            assert_eq!((scroll.max_y, pincel_element_get_rect(list).h), (80, 40), "120 of content in 40");
+            assert_eq!(
+                (scroll.max_y, pincel_element_get_rect(list).h),
+                (80, 40),
+                "120 of content in 40"
+            );
 
             pincel_element_set_scroll(list, 0, 1_000);
             pincel_canvas_draw(canvas);
@@ -1356,7 +1811,11 @@ mod tests {
 
             pincel_element_set_visible(list, false);
             pincel_canvas_draw(canvas);
-            assert_eq!(pincel_canvas_content_height(canvas), 0, "hidden, so nothing in the page");
+            assert_eq!(
+                pincel_canvas_content_height(canvas),
+                0,
+                "hidden, so nothing in the page"
+            );
             pincel_canvas_free(canvas);
         }
     }

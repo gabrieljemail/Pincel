@@ -9,7 +9,9 @@ compile_commands.json
 
 # Build outputs
 /build/
+/build-*/
 /cargo/
+/_deps/
 
 # Rust
 target/

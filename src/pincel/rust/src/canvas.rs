@@ -2,14 +2,14 @@ use std::cell::Cell;
 
 use crate::clipboard::Clipboard;
 use crate::dirty;
-use crate::draw_cmd::{DrawCmd, Rect};
+use crate::draw_cmd::{DrawCmd, DrawCmdFfi, DrawCmdFontAtlas, DrawCmdGlyphQuad, Rect};
 use crate::element::{Element, Orientation};
-use crate::font::Fonts;
+use crate::font::{FontKey, Fonts};
 use crate::input::{Input, UpdateCtx, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 use crate::layout::{layout, outer_size, View};
-use crate::raster::Texture;
+use crate::raster::{cmd_bounds, Texture};
 use crate::registry;
-use crate::style::{Color, Overflow, PointerEvents, Position, TextStyle};
+use crate::style::{Color, Overflow, PointerEvents, Position, TextShadow, TextStyle};
 
 /// The mouse buttons that are tracked, in the order of `press_targets`.
 const BUTTONS: [u8; 3] = [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE];
@@ -19,7 +19,8 @@ const DEFAULT_SCROLL_STEP: f32 = 48.0;
 
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
 ///
-/// Each frame, the host gives the canvas its input (the fields of [`Canvas::input`]) and then calls [`Canvas::draw`].
+/// Each frame, the host gives the canvas its input (the fields of [`Canvas::input`]) and calls either
+/// [`Canvas::draw`] or [`Canvas::draw_commands`].
 pub struct Canvas {
     pub background: Color,
     /// The text properties the root inherits, so this is where the default `foreground` comes from.
@@ -74,6 +75,13 @@ pub struct Canvas {
     applied_scroll: i32,
     painted_size: (u32, u32),
     painted_scroll: i32,
+    painted_background: Color,
+    painted_fonts: u64,
+    /// The commands the texture currently shows, to find what a new set changes.
+    painted_cmds: Vec<DrawCmd>,
+    painted_fixed_cmds: Vec<DrawCmd>,
+    /// The part of the texture the last draw changed. All of it when the whole canvas was redrawn.
+    pub dirty: Rect,
 
     texture: Texture,
     fonts: Fonts,
@@ -81,6 +89,12 @@ pub struct Canvas {
     cmds: Vec<DrawCmd>,
     /// Draw commands for `Fixed` elements, drawn over everything else and never scrolled.
     fixed_cmds: Vec<DrawCmd>,
+    /// Ordered, C-compatible views of the commands from the most recent command draw.
+    ffi_cmds: Vec<DrawCmdFfi>,
+    /// Glyph quads for the text commands in `ffi_cmds`, in the same order.
+    ffi_glyphs: Vec<DrawCmdGlyphQuad>,
+    /// The atlas snapshot returned with `ffi_cmds`.
+    ffi_atlas: DrawCmdFontAtlas,
 }
 
 impl Canvas {
@@ -118,10 +132,27 @@ impl Canvas {
             applied_scroll: 0,
             painted_size: (0, 0),
             painted_scroll: 0,
+            painted_background: Color::WHITE,
+            painted_fonts: 0,
+            painted_cmds: Vec::new(),
+            painted_fixed_cmds: Vec::new(),
+            dirty: Rect { x: 0, y: 0, w: 0, h: 0 },
             texture: Texture::default(),
             fonts: Fonts::new(),
             cmds: Vec::new(),
             fixed_cmds: Vec::new(),
+            ffi_cmds: Vec::new(),
+            ffi_glyphs: Vec::new(),
+            ffi_atlas: DrawCmdFontAtlas {
+                width: 0,
+                height: 0,
+                data: std::ptr::null(),
+                version: 0,
+                dirty_x: 0,
+                dirty_y: 0,
+                dirty_width: 0,
+                dirty_height: 0,
+            },
         }
     }
 
@@ -169,13 +200,8 @@ impl Canvas {
         (self.content_height - self.height as i32).max(0) as f32
     }
 
-    /// Brings the canvas up to date, and returns its texture, which is valid until the next call.
-    ///
-    /// Elements always get to see the input and the mouse state is always current, but the expensive parts happen
-    /// only when needed: layout when the tree or the width changed, and rasterizing when the result would look
-    /// different (it was laid out again, scrolled, or resized). A call where nothing changed costs almost nothing,
-    /// and `version` stays the same, so the host can skip uploading.
-    pub fn draw(&mut self) -> &Texture {
+    /// Runs per-frame updates, input, and layout, returning whether layout changed.
+    fn prepare_draw(&mut self) -> bool {
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
         let (colors_changed, moving) = advance_colors(&mut self.root, now);
@@ -199,24 +225,158 @@ impl Canvas {
 
         self.update_elements();
 
-        // An element that changed itself while reacting to input needs the layout redone before it is drawn.
-        if self.layout_if_changed(false) {
+        // What the mouse did to each element this draw (hovered, pressed) decides its color, so take the colors again
+        // now, or a hover would only show on the draw after the one that saw the mouse.
+        let (colors_changed, moving) = advance_colors(&mut self.root, now);
+        self.animating = moving;
+
+        // An element that changed itself while reacting to input, or whose color just moved, needs the layout redone
+        // before it is drawn.
+        if self.layout_if_changed(colors_changed) {
             self.apply_scroll();
             laid_out = true;
         }
 
+        laid_out
+    }
+
+    /// Brings the canvas up to date and returns its ordered commands without rasterizing a texture.
+    /// Pointer fields in the returned commands are valid until the next draw or command draw.
+    pub fn draw_commands(&mut self) -> &[DrawCmdFfi] {
+        self.draw_command_frame().0
+    }
+
+    /// The command frame: commands, their glyph quads, and the atlas those quads point into. All borrowed data is
+    /// valid until the next draw or command draw.
+    pub fn draw_command_frame(&mut self) -> (&[DrawCmdFfi], &[DrawCmdGlyphQuad], DrawCmdFontAtlas) {
+        self.prepare_draw();
+        let scroll = self.applied_scroll;
+        let view_height = self.height as i32;
+        self.ffi_cmds.clear();
+        self.ffi_glyphs.clear();
+        for (command, dy) in self.cmds.iter().map(|cmd| (cmd, -scroll)).chain(self.fixed_cmds.iter().map(|cmd| (cmd, 0))) {
+            let mut ffi = DrawCmdFfi::from_command(command, dy);
+            if let DrawCmd::Text { x, y, text, font, font_size, shadow, .. } = command {
+                let (shadow_start, shadow_count, glyph_start, glyph_count) = text_glyph_ranges(
+                    &mut self.fonts,
+                    &mut self.ffi_glyphs,
+                    *x,
+                    *y + dy,
+                    text,
+                    *font,
+                    *font_size,
+                    *shadow,
+                    view_height,
+                );
+                ffi.payload.text_cmd.shadow_glyph_start = shadow_start;
+                ffi.payload.text_cmd.shadow_glyph_count = shadow_count;
+                ffi.payload.text_cmd.glyph_start = glyph_start;
+                ffi.payload.text_cmd.glyph_count = glyph_count;
+            }
+            self.ffi_cmds.push(ffi);
+        }
+        self.ffi_atlas = self.font_atlas_snapshot();
+        (&self.ffi_cmds, &self.ffi_glyphs, self.ffi_atlas)
+    }
+
+    /// The atlas as the command frame sees it, and clears the dirty region it reports.
+    fn font_atlas_snapshot(&mut self) -> DrawCmdFontAtlas {
+        let atlas = &mut self.fonts.atlas;
+        let (dirty_x, dirty_y, dirty_width, dirty_height) = atlas.take_dirty().unwrap_or((0, 0, 0, 0));
+        DrawCmdFontAtlas {
+            width: atlas.width,
+            height: atlas.height,
+            data: atlas.data.as_ptr(),
+            version: atlas.version(),
+            dirty_x,
+            dirty_y,
+            dirty_width,
+            dirty_height,
+        }
+    }
+
+    /// Brings the canvas up to date, and returns its texture, which is valid until the next call.
+    ///
+    /// Elements always get to see the input and the mouse state is always current, but the expensive parts happen
+    /// only when needed: layout when the tree or the width changed, and rasterizing when the result would look
+    /// different (it was laid out again, scrolled, or resized). A call where nothing changed costs almost nothing,
+    /// and `version` stays the same, so the host can skip uploading.
+    pub fn draw(&mut self) -> &Texture {
+        let laid_out = self.prepare_draw();
         let scroll = self.applied_scroll;
         let size = (self.width, self.height);
-        if laid_out || size != self.painted_size || scroll != self.painted_scroll || self.paints == 0 {
-            self.texture.reset(self.width, self.height, self.background);
-            self.texture.execute(&self.cmds, -scroll, &mut self.fonts);
-            self.texture.execute(&self.fixed_cmds, 0, &mut self.fonts); // Pinned to the canvas, so no scroll.
+        let fonts_revision = crate::font::library_revision();
+        let might_differ = laid_out || size != self.painted_size || scroll != self.painted_scroll || self.paints == 0
+            || self.background != self.painted_background || fonts_revision != self.painted_fonts;
+        if might_differ {
+            let whole = Rect { x: 0, y: 0, w: self.width as i32, h: self.height as i32 };
+            let everything = size != self.painted_size || scroll != self.painted_scroll || self.paints == 0
+                || self.background != self.painted_background || fonts_revision != self.painted_fonts;
+
+            // Only the part that differs from what the texture shows is drawn again, which is most of the cost of a
+            // large canvas (clearing and filling it moves megabytes). A change that touches most of the canvas is
+            // not worth the bookkeeping, and is drawn from scratch.
+            let region = if everything { Some(whole) } else { self.changed_region(scroll) };
+            let region = region.map(|r| if i64::from(r.w) * i64::from(r.h) * 2 > i64::from(whole.w) * i64::from(whole.h) { whole } else { r });
+
+            if let Some(region) = region {
+                if region == whole {
+                    self.texture.reset(self.width, self.height, self.background);
+                } else {
+                    self.texture.reset_region(region, self.background);
+                }
+                self.texture.execute(&self.cmds, -scroll, &mut self.fonts);
+                self.texture.execute(&self.fixed_cmds, 0, &mut self.fonts); // Pinned to the canvas, so no scroll.
+                self.texture.scissor = None;
+                self.dirty = region.intersect(whole);
+                self.paints += 1;
+                self.version += 1;
+            }
             self.painted_size = size;
             self.painted_scroll = scroll;
-            self.paints += 1;
-            self.version += 1;
+            self.painted_background = self.background;
+            self.painted_fonts = fonts_revision;
+            self.painted_cmds.clone_from(&self.cmds);
+            self.painted_fixed_cmds.clone_from(&self.fixed_cmds);
         }
         &self.texture
+    }
+
+    /// The smallest rectangle that has to be drawn again to turn what the texture shows into the current commands, or
+    /// `None` if they look the same. Commands are compared by position in the list, so an insertion shifts everything
+    /// after it and changes the rest of the page, which is what it does on screen too. The area of a command that
+    /// differs, before and after, is what changes; everything that overlaps that area is drawn again, in order, when
+    /// the region is painted, so overlapping elements need no tracking of their own.
+    fn changed_region(&mut self, scroll: i32) -> Option<Rect> {
+        let mut region: Option<Rect> = None;
+        let mut add = |bounds: Rect| {
+            if bounds.w <= 0 || bounds.h <= 0 {
+                return;
+            }
+            region = Some(match region {
+                None => bounds,
+                Some(r) => {
+                    let (x0, y0) = (r.x.min(bounds.x), r.y.min(bounds.y));
+                    let (x1, y1) = ((r.x + r.w).max(bounds.x + bounds.w), (r.y + r.h).max(bounds.y + bounds.h));
+                    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+                }
+            });
+        };
+        for (now, before, dy) in [(&self.cmds, &self.painted_cmds, -scroll), (&self.fixed_cmds, &self.painted_fixed_cmds, 0)] {
+            for i in 0..now.len().max(before.len()) {
+                let (a, b) = (now.get(i), before.get(i));
+                if a == b {
+                    continue;
+                }
+                if let Some(cmd) = a {
+                    add(cmd_bounds(cmd, dy, &mut self.fonts));
+                }
+                if let Some(cmd) = b {
+                    add(cmd_bounds(cmd, dy, &mut self.fonts));
+                }
+            }
+        }
+        region
     }
 
     /// Gives this frame's mouse wheel to the deepest scrolling element under the cursor that can still move that way.
@@ -325,6 +485,75 @@ impl Canvas {
 impl Default for Canvas {
     fn default() -> Canvas {
         Canvas::new()
+    }
+}
+
+/// The glyph ranges for one text command: shadow quads first, then the text's. `(x, y)` is the shifted line origin.
+/// Off-screen lines get empty ranges, matching what the rasterizer would draw.
+#[allow(clippy::too_many_arguments)]
+fn text_glyph_ranges(
+    fonts: &mut Fonts,
+    glyphs: &mut Vec<DrawCmdGlyphQuad>,
+    x: i32,
+    y: i32,
+    text: &str,
+    font: FontKey,
+    font_size: u16,
+    shadow: Option<TextShadow>,
+    view_height: i32,
+) -> (usize, usize, usize, usize) {
+    let metrics = fonts.line_metrics(font, font_size);
+    let reach = shadow.map_or(0, |s| s.offset_y.abs());
+    let top = y - reach;
+    let height = metrics.height + 2 * reach;
+    if top >= view_height || top + height <= 0 {
+        return (0, 0, 0, 0);
+    }
+
+    let baseline = y + metrics.ascent;
+    let (placed, _) = fonts.place(font, font_size, text);
+
+    let mut shadow_start = 0;
+    let mut shadow_count = 0;
+    if let Some(shadow) = shadow.filter(TextShadow::is_visible) {
+        shadow_start = glyphs.len();
+        push_glyph_quads(fonts, glyphs, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, font_size);
+        shadow_count = glyphs.len() - shadow_start;
+    }
+
+    let glyph_start = glyphs.len();
+    push_glyph_quads(fonts, glyphs, &placed, x, baseline, font, font_size);
+    let glyph_count = glyphs.len() - glyph_start;
+    (shadow_start, shadow_count, glyph_start, glyph_count)
+}
+
+/// Appends one quad per placed glyph, using the same snapping and offsets as the software rasterizer.
+fn push_glyph_quads(
+    fonts: &mut Fonts,
+    glyphs: &mut Vec<DrawCmdGlyphQuad>,
+    placed: &[(char, f32)],
+    x: i32,
+    baseline: i32,
+    font: FontKey,
+    font_size: u16,
+) {
+    for &(c, pen) in placed {
+        let glyph = fonts.glyph(font, c, font_size);
+        if glyph.width == 0 || glyph.height == 0 {
+            continue;
+        }
+        let left = (x as f32 + pen).round() as i32 + glyph.left;
+        let top = baseline - glyph.bottom - glyph.height as i32;
+        glyphs.push(DrawCmdGlyphQuad {
+            x: left,
+            y: top,
+            w: glyph.width as i32,
+            h: glyph.height as i32,
+            atlas_x: glyph.x,
+            atlas_y: glyph.y,
+            atlas_width: glyph.width,
+            atlas_height: glyph.height,
+        });
     }
 }
 
@@ -442,6 +671,8 @@ fn interact(el: &mut Element, input: &Input, press_targets: [Option<u32>; 3], re
     el.interaction.clicked_buttons = if hovered { holds_press & released } else { 0 };
     el.interaction.pressed = el.interaction.pressed_buttons & BUTTON_LEFT != 0;
     el.interaction.clicked = el.interaction.clicked_buttons & BUTTON_LEFT != 0;
+    el.interaction.rmb_clicked = el.interaction.clicked_buttons & BUTTON_RIGHT != 0;
+    el.interaction.mmb_clicked = el.interaction.clicked_buttons & BUTTON_MIDDLE != 0;
     el.interaction.focused = focus == Some(el.uid);
     (holds_press, hovered)
 }
@@ -626,6 +857,95 @@ mod tests {
         time("raster cmds", Box::new(|| texture.execute(&cmds, 0, &mut canvas.fonts)));
     }
 
+    /// What the incremental repaint is allowed to be: exactly what drawing everything from scratch gives.
+    fn assert_matches_full_redraw(canvas: &mut Canvas, what: &str) {
+        let incremental = canvas.draw().data.clone();
+        canvas.painted_size = (0, 0); // Forces a repaint of everything.
+        let full = canvas.draw().data.clone();
+        assert!(incremental == full, "{what}: the partial repaint differs from a full one");
+    }
+
+    #[test]
+    fn partial_repaint_always_matches_a_full_one() {
+        let mut canvas = Canvas::new();
+        canvas.width = 220;
+        canvas.height = 160;
+        canvas.background = Color { r: 30, g: 30, b: 30, a: 1.0 };
+        canvas.text.foreground = Color::WHITE;
+        // Overlapping, translucent, rounded, bordered boxes and text, so a wrong region would show.
+        for i in 0..12 {
+            let el = canvas.root.add_child(Element::stack(Orientation::Vertical));
+            el.style.size.x = Some(200 - i * 4);
+            el.style.padding.base = 6;
+            el.style.margin.base = 2;
+            el.style.background = Color { r: (i * 20) as u8, g: 80, b: 160, a: 0.6 };
+            el.style.corner_radius = (i % 4) as u16 * 3;
+            el.style.border_size.base = (i % 3) as u16;
+            el.add_child(Element::text(format!("Row {i} with some text")));
+        }
+        let badge = canvas.root.add_child(Element::stack(Orientation::Vertical));
+        badge.style.position = Position::Fixed;
+        badge.style.inset.top = Some(20);
+        badge.style.inset.left = Some(100);
+        badge.style.size.x = Some(70);
+        badge.style.size.y = Some(40);
+        badge.style.background = Color { r: 255, g: 180, b: 0, a: 0.8 };
+        badge.style.corner_radius = 10;
+        assert_matches_full_redraw(&mut canvas, "first draw");
+
+        let mut seed = 12345u32;
+        let mut next = move |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % n
+        };
+        let (mut partial, mut total) = (0, 0);
+        for step in 0..300 {
+            let rows = canvas.root.children.len() - 1;
+            match next(5) {
+                0 => {
+                    let i = next(rows as u32) as usize;
+                    canvas.root.children[i].style.background = Color { r: next(255) as u8, g: next(255) as u8, b: next(255) as u8, a: 0.2 + next(8) as f32 / 10.0 };
+                }
+                1 => {
+                    let i = next(rows as u32) as usize;
+                    canvas.root.children[i].children[0].set_text(format!("Changed {} {}", step, "x".repeat(next(12) as usize)));
+                }
+                2 => {
+                    let badge = &mut canvas.root.children[rows];
+                    badge.style.inset.top = Some(next(100) as i32);
+                    badge.style.inset.left = Some(next(150) as i32);
+                }
+                3 => {
+                    let i = next(rows as u32) as usize;
+                    canvas.root.children[i].style.corner_radius = next(14) as u16;
+                }
+                _ => canvas.root.children[next(rows as u32) as usize].style.border_size.base = next(4) as u16,
+            }
+            crate::dirty::invalidate();
+            let before = canvas.paints;
+            let area = {
+                canvas.draw();
+                (canvas.dirty.w * canvas.dirty.h) as i64
+            };
+            total += 1;
+            if canvas.paints != before && area < i64::from(canvas.width) * i64::from(canvas.height) {
+                partial += 1;
+            }
+            assert_matches_full_redraw(&mut canvas, &format!("step {step}"));
+        }
+        assert!(partial > total / 3, "most edits here are small, so most repaints should be partial ({partial} of {total})");
+    }
+
+    #[test]
+    fn a_change_that_looks_the_same_repaints_nothing() {
+        let mut canvas = canvas(120);
+        canvas.draw();
+        let version = canvas.version;
+        crate::dirty::invalidate(); // Layout again, with the very same result.
+        canvas.draw();
+        assert_eq!(canvas.version, version, "identical commands, so nothing to upload");
+    }
+
     #[test]
     fn scrolled_elements_are_hit_where_they_are_drawn() {
         let mut canvas = canvas(60);
@@ -760,6 +1080,7 @@ mod tests {
         canvas.draw();
         assert_eq!(state(&canvas, 0), (0, BUTTON_RIGHT));
         assert!(!canvas.root.children[0].interaction.clicked);
+        assert!(canvas.root.children[0].interaction.rmb_clicked);
 
         // Left on one box and right on another at the same time, each its own click.
         mouse(&mut canvas, 5.0, first, BUTTON_LEFT, 0.0);
@@ -782,6 +1103,7 @@ mod tests {
         mouse(&mut canvas, 10.0, 10.0, 0, 0.0);
         canvas.draw();
         assert_eq!(canvas.root.children[0].interaction.clicked_buttons, BUTTON_MIDDLE);
+        assert!(canvas.root.children[0].interaction.mmb_clicked);
         assert!(!canvas.wants_keyboard(), "only the left button focuses");
     }
 
@@ -1744,5 +2066,62 @@ mod tests {
         canvas.root.add_child(Element::text("hi"));
         canvas.draw();
         assert!(canvas.cmds.iter().any(|c| matches!(c, DrawCmd::Text { color, .. } if color.r == 9)));
+    }
+
+    #[test]
+    fn a_button_changes_under_the_cursor_and_while_pressed_and_can_be_clicked() {
+        let mut canvas = Canvas::new();
+        canvas.width = 200;
+        canvas.height = 100;
+        canvas.set_time(0.0);
+        let button = canvas.root.add_child(Element::button(Orientation::Horizontal));
+        button.style.transition = crate::anim::Transition::default(); // No fade, so the color is the target at once.
+        button.style.size.x = Some(100);
+        button.style.size.y = Some(40);
+        button.add_child(Element::text("OK"));
+        let normal = canvas.root.children[0].style.background;
+        let hover = canvas.root.children[0].style.hover_background.expect("a button has a hover color");
+        let pressed = canvas.root.children[0].style.pressed_background.expect("and a pressed one");
+        assert!(normal != hover && hover != pressed);
+        let shown = |canvas: &Canvas| canvas.root.children[0].background();
+
+        canvas.draw();
+        assert_eq!(shown(&canvas), normal);
+
+        // The draw that sees the mouse shows its color, with no draw in between.
+        mouse(&mut canvas, 5.0, 5.0, 0, 0.0);
+        canvas.draw();
+        assert_eq!(shown(&canvas), hover);
+
+        mouse(&mut canvas, 5.0, 5.0, BUTTON_LEFT, 0.0);
+        canvas.draw();
+        assert_eq!(shown(&canvas), pressed);
+
+        mouse(&mut canvas, 5.0, 5.0, 0, 0.0); // Released over it.
+        canvas.draw();
+        assert!(canvas.root.children[0].interaction.clicked, "pressed and released on the button is a click");
+
+        mouse(&mut canvas, f32::NAN, f32::NAN, 0, 0.0); // The cursor left.
+        canvas.draw();
+        assert_eq!(shown(&canvas), normal);
+    }
+
+    #[test]
+    fn a_hover_color_can_be_given_to_any_element_and_taken_away() {
+        let mut canvas = Canvas::new();
+        canvas.width = 100;
+        canvas.height = 100;
+        canvas.set_time(0.0);
+        let el = canvas.root.add_child(Element::stack(Orientation::Vertical));
+        el.style.size.x = Some(50);
+        el.style.size.y = Some(50);
+        el.style.hover_background = Some(BLUE);
+        mouse(&mut canvas, 5.0, 5.0, 0, 0.0);
+        canvas.draw();
+        assert_eq!(canvas.root.children[0].background(), BLUE);
+
+        canvas.root.children[0].style.hover_background = None;
+        canvas.draw();
+        assert_eq!(canvas.root.children[0].background(), Color::TRANSPARENT);
     }
 }

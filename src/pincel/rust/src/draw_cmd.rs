@@ -4,7 +4,12 @@ use crate::element::Image;
 use crate::font::FontKey;
 use crate::style::{Color, ImageFilter, TextShadow};
 
+pub const DRAW_CMD_BOX: u32 = 0;
+pub const DRAW_CMD_TEXT: u32 = 1;
+pub const DRAW_CMD_IMAGE: u32 = 2;
+
 /// A rectangle in pixels. The origin is the top-left of the texture.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
@@ -71,4 +76,218 @@ pub enum DrawCmd {
     // Oh, and if you didn't already know, Shader just passes on an empty layout-calculated Image and relies on the application using Pincel to execute the shader.
     // When the application is done with the shader part, it just passes back the texture buffer the shader rendered into to be composited into the final texture.
     // The point of having people use Pincel to wrap this is layout calculation and integration. It would be hard to render a shader overlaying a black box texture.
+}
+
+/// C-compatible command payloads. Pointers are borrowed from the Canvas and remain valid until its next draw.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdBox {
+    pub rect: Rect,
+    pub background: Color,
+    pub border: [i32; 4],
+    pub border_color: Color,
+    pub radius: i32,
+    pub has_clip: u8,
+    pub clip: Rect,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdFont {
+    pub family: u16,
+    pub bold: u8,
+    pub italic: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdTextShadow {
+    pub color: Color,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdText {
+    pub x: i32,
+    pub y: i32,
+    pub text: *const u8,
+    pub text_len: usize,
+    pub font: DrawCmdFont,
+    pub font_size: u16,
+    pub color: Color,
+    pub has_clip: u8,
+    pub clip: Rect,
+    pub has_shadow: u8,
+    pub shadow: DrawCmdTextShadow,
+    /// Ranges into `DrawCmdList::glyphs`: the shadow's quads first, then the text's. Empty when the line is off-screen.
+    pub shadow_glyph_start: usize,
+    pub shadow_glyph_count: usize,
+    pub glyph_start: usize,
+    pub glyph_count: usize,
+}
+
+/// One positioned glyph from the font atlas. The quad's destination rect is in canvas pixels; the atlas rect is in
+/// coverage-map pixels. Color comes from the text command that owns the range, so quads stay small.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdGlyphQuad {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub atlas_x: u32,
+    pub atlas_y: u32,
+    pub atlas_width: u32,
+    pub atlas_height: u32,
+}
+
+/// A view of the canvas's glyph atlas. `data` is owned by the canvas and valid until the next draw call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdFontAtlas {
+    pub width: u32,
+    pub height: u32,
+    pub data: *const u8,
+    /// Changes when glyph pixels are written or the atlas grows.
+    pub version: u64,
+    /// Pixels written since the previous command draw. Upload the whole atlas when `version` changes unless your
+    /// host has consumed every command draw since the version you last uploaded.
+    pub dirty_x: u32,
+    pub dirty_y: u32,
+    pub dirty_width: u32,
+    pub dirty_height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdImage {
+    pub rect: Rect,
+    pub image_data: *const u8,
+    pub image_len: usize,
+    pub image_width: u32,
+    pub image_height: u32,
+    /// Identifies these pixels for a texture cache; see `element::Image::id`.
+    pub image_id: u64,
+    pub radius: i32,
+    pub filter: u8,
+    pub has_clip: u8,
+    pub clip: Rect,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union DrawCmdPayload {
+    pub box_cmd: DrawCmdBox,
+    pub text_cmd: DrawCmdText,
+    pub image_cmd: DrawCmdImage,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdFfi {
+    /// 0 is box, 1 is text, 2 is image.
+    pub kind: u32,
+    pub payload: DrawCmdPayload,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrawCmdList {
+    pub width: u32,
+    pub height: u32,
+    pub background: Color,
+    /// Flow commands first, followed by fixed commands, preserving paint order within each group.
+    pub commands: *const DrawCmdFfi,
+    pub count: usize,
+    /// Positioned glyph quads for every text command, in command order. Borrowed like `commands`.
+    pub glyphs: *const DrawCmdGlyphQuad,
+    pub glyph_count: usize,
+    /// The glyph atlas those quads point into.
+    pub font_atlas: DrawCmdFontAtlas,
+}
+
+fn shifted(rect: Rect, dy: i32) -> Rect {
+    Rect { y: rect.y + dy, ..rect }
+}
+
+fn clip_fields(clip: Option<Rect>, dy: i32) -> (u8, Rect) {
+    clip.map_or((0, Rect { x: 0, y: 0, w: 0, h: 0 }), |rect| (1, shifted(rect, dy)))
+}
+
+impl DrawCmdFfi {
+    pub fn from_command(command: &DrawCmd, dy: i32) -> DrawCmdFfi {
+        let (kind, payload) = match command {
+            DrawCmd::Box { rect, background, border, border_color, radius, clip } => {
+                let (has_clip, clip) = clip_fields(*clip, dy);
+                (DRAW_CMD_BOX, DrawCmdPayload {
+                    box_cmd: DrawCmdBox {
+                        rect: shifted(*rect, dy),
+                        background: *background,
+                        border: *border,
+                        border_color: *border_color,
+                        radius: *radius,
+                        has_clip,
+                        clip,
+                    },
+                })
+            }
+            DrawCmd::Text { x, y, text, font, font_size, color, clip, shadow } => {
+                let (has_clip, clip) = clip_fields(*clip, dy);
+                let (has_shadow, shadow) = shadow.map_or(
+                    (0, DrawCmdTextShadow { color: Color::TRANSPARENT, offset_x: 0, offset_y: 0 }),
+                    |shadow| (
+                        1,
+                        DrawCmdTextShadow {
+                            color: shadow.color,
+                            offset_x: shadow.offset_x,
+                            offset_y: shadow.offset_y,
+                        },
+                    ),
+                );
+                (DRAW_CMD_TEXT, DrawCmdPayload {
+                    text_cmd: DrawCmdText {
+                        x: *x,
+                        y: *y + dy,
+                        text: text.as_ptr(),
+                        text_len: text.len(),
+                        font: DrawCmdFont {
+                            family: font.family.0,
+                            bold: u8::from(font.bold),
+                            italic: u8::from(font.italic),
+                        },
+                        font_size: *font_size,
+                        color: *color,
+                        has_clip,
+                        clip,
+                        has_shadow,
+                        shadow,
+                        shadow_glyph_start: 0,
+                        shadow_glyph_count: 0,
+                        glyph_start: 0,
+                        glyph_count: 0,
+                    },
+                })
+            }
+            DrawCmd::Image { rect, image, radius, filter, clip } => {
+                let (has_clip, clip) = clip_fields(*clip, dy);
+                (DRAW_CMD_IMAGE, DrawCmdPayload {
+                    image_cmd: DrawCmdImage {
+                        rect: shifted(*rect, dy),
+                        image_data: image.data.as_ptr(),
+                        image_len: image.data.len(),
+                        image_width: image.width,
+                        image_height: image.height,
+                        image_id: image.id,
+                        radius: *radius,
+                        filter: *filter as u8,
+                        has_clip,
+                        clip,
+                    },
+                })
+            }
+        };
+        DrawCmdFfi { kind, payload }
+    }
 }

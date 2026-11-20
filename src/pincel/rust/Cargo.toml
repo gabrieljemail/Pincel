@@ -8,6 +8,13 @@ description = "Core of Pincel, a retained-mode UI rendering engine."
 # staticlib is linked by the C++ side (see CMakeLists.txt); rlib lets Rust users depend on the crate directly.
 crate-type = ["staticlib", "rlib"]
 
+[features]
+# The C ABI (`pincel_*` functions) that the C++ API wraps. On by default so the C++ build is unchanged. A Rust program
+# that uses Pincel as a library turns it off with `default-features = false`, so the exported C symbols aren't
+# dragged into its own binary or DLL (where they could clash with a pincel.dll loaded by the same process).
+default = ["ffi"]
+ffi = []
+
 [profile.release]
 lto = true
 codegen-units = 1

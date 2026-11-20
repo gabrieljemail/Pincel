@@ -83,6 +83,10 @@ public:
 		return glfwWindowShouldClose(window);
 	}
 
+	bool IsFocused() {
+		return glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE;
+	}
+
 	/// Renders one frame from Pincel's texture.
 	void Render(Pincel::Canvas* canvas) {
 		assert(window != nullptr);
@@ -166,6 +170,9 @@ void main() {
 	double reportDraw = 0.0;
 	double reportUpload = 0.0;
 
+	// GPU bandwidth string.
+	char bandwidth[64];
+
 	void ReportTimings(double drawSeconds, double uploadSeconds) {
 		reportFrames++;
 		reportDraw += drawSeconds;
@@ -174,8 +181,11 @@ void main() {
 		if (now - reportStart < 0.5) return;
 
 		char title[160];
-		std::snprintf(title, sizeof(title), "%s - %.0f FPS - Pincel draw %.2f ms, upload %.2f ms",
-			WINDOW_TITLE, reportFrames / (now - reportStart), reportDraw * 1000 / reportFrames, reportUpload * 1000 / reportFrames);
+		std::snprintf(title, sizeof(title), "%s - %.0f FPS - Pincel draw %.2f ms, upload %.2f ms, bandwidth %s",
+			WINDOW_TITLE,
+			reportFrames / (now - reportStart), reportDraw * 1000 / reportFrames, reportUpload * 1000 / reportFrames,
+			bandwidth
+		);
 		glfwSetWindowTitle(window, title);
 		reportStart = now;
 		reportFrames = 0;
@@ -313,6 +323,17 @@ void main() {
 		textureWidth = width;
 		textureHeight = height;
 		uploadedVersion = 0; // The new texture is empty, so whatever Pincel has has to be uploaded.
+
+		// Diagnostic: show the texture size and multiply by FPS to get memory bandwidth.
+		// This can massively affect performance on iGPUs and possibly latency on dGPUs.
+		short targetFPS = glfwGetVideoMode(glfwGetPrimaryMonitor())->refreshRate;
+		unsigned long bytes = (width * height) * 4 /* Byte depth. */ * targetFPS;
+		// Convert to MB/GB.
+		float megabytes = bytes / 1e6f;
+		bool useGigabytes = megabytes >= 1000;
+		std::snprintf(bandwidth, sizeof(bandwidth),
+			useGigabytes ? "%.2f GB/s" : "%.2f MB/s",
+			useGigabytes ? megabytes / 1000 : megabytes);
 	}
 
 	/// Copies Pincel's pixels into the GL texture. The texture size must match, which Render() ensures.

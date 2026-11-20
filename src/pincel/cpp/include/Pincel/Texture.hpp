@@ -19,6 +19,13 @@ public:
 	/// with the version you last uploaded to skip uploading (and everything after it) when there is nothing new.
 	/// Starts at 1 for the first drawn frame, so 0 can mean "nothing uploaded yet".
 	std::uint64_t version = 0;
+	/// The part of the texture the Draw() that made this `version` changed: the whole texture when Pincel redrew it from
+	/// scratch (the first draw, a resize, a scroll, a big change), otherwise just where something differs. If you have
+	/// uploaded every version up to this one, uploading only this rectangle (rows are `width * 4` bytes apart in `data`)
+	/// leaves the copy on the GPU identical to a full upload. If you skipped a version, upload everything.
+	struct Region {
+		std::uint32_t x = 0, y = 0, width = 0, height = 0;
+	} dirty;
 
 	/// Size of `data` in bytes.
 	std::size_t Size() const { return static_cast<std::size_t>(width) * height * 4; }

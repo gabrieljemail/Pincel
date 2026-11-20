@@ -21,7 +21,7 @@ extern "C" {
 // headers. It goes up whenever any of that changes in a way that code built against the old headers can't use. The
 // library (pincel.dll) has the version it was built with, and Pincel::Init() (or pincel_init_checked) refuses to start if
 // that isn't the version of the headers the program was built with, which catches a DLL that wasn't rebuilt to match.
-#define PINCEL_ABI_VERSION 2u
+#define PINCEL_ABI_VERSION 6u
 
 uint32_t pincel_abi_version(void);
 // Like pincel_init, but first checks `header_version` (pass PINCEL_ABI_VERSION) against the library's. Returns false,
@@ -46,15 +46,117 @@ typedef struct PincelColor {
 // `data` is owned by the canvas and valid until the next draw or until the canvas is freed.
 // `version` goes up whenever the pixels are redrawn, so a host that keeps the last version on the GPU can skip
 // uploading when it hasn't changed.
+// `dirty_*` is the part of the texture that the draw which made this `version` changed (all of it when the whole canvas
+// was redrawn). A host can upload just that rectangle, as long as it uploaded every version before it.
 typedef struct PincelTexture {
 	uint32_t width, height;
 	const uint8_t* data;
 	uint64_t version;
+	uint32_t dirty_x, dirty_y, dirty_width, dirty_height;
 } PincelTexture;
 
 typedef struct PincelRect {
 	int32_t x, y, w, h;
 } PincelRect;
+
+typedef struct PincelDrawCmdBox {
+	PincelRect rect;
+	PincelColor background;
+	int32_t border[4];
+	PincelColor border_color;
+	int32_t radius;
+	uint8_t has_clip;
+	PincelRect clip;
+} PincelDrawCmdBox;
+
+typedef struct PincelDrawCmdFont {
+	uint16_t family;
+	uint8_t bold, italic;
+} PincelDrawCmdFont;
+
+typedef struct PincelDrawCmdTextShadow {
+	PincelColor color;
+	int32_t offset_x, offset_y;
+} PincelDrawCmdTextShadow;
+
+typedef struct PincelDrawCmdText {
+	int32_t x, y;
+	// UTF-8 bytes, not NUL-terminated.
+	const uint8_t* text;
+	size_t text_len;
+	PincelDrawCmdFont font;
+	uint16_t font_size;
+	PincelColor color;
+	uint8_t has_clip;
+	PincelRect clip;
+	uint8_t has_shadow;
+	PincelDrawCmdTextShadow shadow;
+	// Ranges into PincelDrawCmdList::glyphs: the shadow's quads first, then the text's. Empty when the line is off-screen.
+	size_t shadow_glyph_start, shadow_glyph_count;
+	size_t glyph_start, glyph_count;
+} PincelDrawCmdText;
+
+typedef struct PincelDrawCmdImage {
+	PincelRect rect;
+	// Straight-alpha RGBA8 pixels.
+	const uint8_t* image_data;
+	size_t image_len;
+	uint32_t image_width, image_height;
+	// Identifies these pixels for a texture cache; it changes whenever the image is replaced.
+	uint64_t image_id;
+	int32_t radius;
+	// 0 smooth, 1 nearest.
+	uint8_t filter;
+	uint8_t has_clip;
+	PincelRect clip;
+} PincelDrawCmdImage;
+
+typedef union PincelDrawCmdPayload {
+	PincelDrawCmdBox box_cmd;
+	PincelDrawCmdText text_cmd;
+	PincelDrawCmdImage image_cmd;
+} PincelDrawCmdPayload;
+
+#define PINCEL_DRAW_CMD_BOX 0u
+#define PINCEL_DRAW_CMD_TEXT 1u
+#define PINCEL_DRAW_CMD_IMAGE 2u
+
+typedef struct PincelDrawCmd {
+	// One of PINCEL_DRAW_CMD_*.
+	uint32_t kind;
+	PincelDrawCmdPayload payload;
+} PincelDrawCmd;
+
+// One positioned glyph from the font atlas. The destination rect is in canvas pixels; the atlas rect is in
+// coverage-map pixels. Color comes from the text command that owns the glyph range.
+typedef struct PincelGlyphQuad {
+	int32_t x, y, w, h;
+	uint32_t atlas_x, atlas_y, atlas_width, atlas_height;
+} PincelGlyphQuad;
+
+// A view of the canvas's glyph atlas. `data` is owned by the canvas and valid until the next draw call.
+typedef struct PincelFontAtlas {
+	uint32_t width, height;
+	const uint8_t* data;
+	// Changes when glyph pixels are written or the atlas grows.
+	uint64_t version;
+	// Pixels written since the previous command draw. Upload the whole atlas when `version` changes unless your
+	// host has consumed every command draw since the version you last uploaded.
+	uint32_t dirty_x, dirty_y, dirty_width, dirty_height;
+} PincelFontAtlas;
+
+typedef struct PincelDrawCmdList {
+	uint32_t width, height;
+	PincelColor background;
+	// Flow commands first, followed by fixed commands, preserving paint order within each group.
+	const PincelDrawCmd* commands;
+	size_t count;
+	// Positioned glyph quads for every text command, in command order. Borrowed like `commands`.
+	const PincelGlyphQuad* glyphs;
+	size_t glyph_count;
+	// The glyph atlas those quads point into.
+	PincelFontAtlas font_atlas;
+} PincelDrawCmdList;
 
 // ---- Canvas ----
 PincelCanvas* pincel_canvas_new(void);
@@ -74,6 +176,10 @@ void pincel_canvas_set_time(PincelCanvas* canvas, double seconds);
 // Whether a transition was still running as of the last draw. Keep drawing while it is.
 bool pincel_canvas_is_animating(const PincelCanvas* canvas);
 PincelTexture pincel_canvas_draw(PincelCanvas* canvas);
+// Processes one frame's input and layout, returning ordered C-compatible commands without rasterizing a texture.
+// Use instead of pincel_canvas_draw for the frame. The command, glyph and atlas pointers are borrowed until the next
+// draw call or canvas free.
+PincelDrawCmdList pincel_canvas_draw_commands(PincelCanvas* canvas);
 
 // ---- Input and scrolling ----
 typedef struct PincelMouseInput {
@@ -138,6 +244,9 @@ int32_t pincel_canvas_content_height(const PincelCanvas* canvas);
 
 // ---- Adding elements (each returns the new element, or 0 if `parent` doesn't exist or it couldn't be made) ----
 PincelElement pincel_element_add_stack(PincelElement parent, bool vertical);
+// A clickable container with a look of its own: rounded, and lighter under the cursor and darker while pressed.
+// `vertical` stacks its children in a column instead of a row. Read clicks with pincel_element_was_clicked.
+PincelElement pincel_element_add_button(PincelElement parent, bool vertical);
 // `text` is NUL-terminated UTF-8 and is copied.
 PincelElement pincel_element_add_text(PincelElement parent, const char* text);
 // kind: 0 one line of text, 1 several lines, 2 a number.
@@ -180,6 +289,10 @@ void pincel_element_set_align(PincelElement el, uint8_t x, uint8_t y);
 void pincel_element_set_gap(PincelElement el, uint16_t gap);
 void pincel_element_set_border(PincelElement el, uint16_t size, PincelColor color);
 void pincel_element_set_background(PincelElement el, PincelColor color);
+// The background while the cursor is over the element, and while the left button is down on it (which uses the hover
+// color if there is no pressed one). `enabled` false removes it.
+void pincel_element_set_hover_background(PincelElement el, PincelColor color, bool enabled);
+void pincel_element_set_pressed_background(PincelElement el, PincelColor color, bool enabled);
 void pincel_element_set_corner_radius(PincelElement el, uint16_t radius);
 // How the colors (background, border color, and the text color when set) change when set to something else: a fade of
 // `seconds`, or at once for 0. easing: 0 linear, 1 ease, 2 ease-in, 3 ease-out, 4 ease-in-out.
@@ -268,6 +381,9 @@ PincelRect pincel_element_get_rect(PincelElement el);
 bool pincel_element_is_hovered(PincelElement el);
 bool pincel_element_is_pressed(PincelElement el); // The left button is down, and went down on or inside it.
 bool pincel_element_was_clicked(PincelElement el); // The left button came up over the element it went down on. One draw.
+bool pincel_element_is_button_pressed(PincelElement el, uint8_t button);
+bool pincel_element_is_button_clicked(PincelElement el, uint8_t button);
+bool pincel_element_was_button_clicked(PincelElement el, uint8_t button);
 bool pincel_element_is_focused(PincelElement el);
 // For an Input. These do nothing for other elements.
 void pincel_element_set_placeholder(PincelElement el, const char* text);

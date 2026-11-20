@@ -51,13 +51,25 @@ enum class KeyAction : std::uint8_t {
 	Release = 2,
 };
 
+enum class MouseButtonAction : std::uint8_t {
+	Press = 0,
+	Release = 1
+};
+
 struct KeyEvent {
 	Key key = Key::Unknown;
 	KeyAction action = KeyAction::Press;
 };
 
+struct MouseButtonEvent {
+	std::uint8_t button = MouseButton::Left;
+	MouseButtonAction action = MouseButtonAction::Press;
+};
+
 /// What the mouse is doing this frame.
 struct MouseInput {
+	/// Mouse button presses, repeats and releases since the last frame, in order.
+	std::vector<MouseButtonEvent> events;
 	/// Position in canvas pixels from the top-left. NaN (the default) means the cursor isn't over the canvas.
 	float x = std::numeric_limits<float>::quiet_NaN();
 	float y = std::numeric_limits<float>::quiet_NaN();

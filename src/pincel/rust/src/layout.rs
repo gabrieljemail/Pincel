@@ -186,7 +186,7 @@ fn border_box_size(el: &Element, avail_w: i32, inherited: &TextStyle, fonts: &mu
 
     let (content_w, content_h) = match &el.kind {
         // Only children in the flow take room. Placed ones are laid out separately.
-        ElementKind::Stack(orientation) => stack_content_size(el, *orientation, content_avail, &text_style, fonts),
+        ElementKind::Stack(orientation) | ElementKind::Button(orientation) => stack_content_size(el, *orientation, content_avail, &text_style, fonts),
         ElementKind::Text(text) => {
             let (lines, metrics) = text_lines(text, &text_style, content_avail, fonts);
             let (key, size) = (font_key(&text_style), text_style.font_size);
@@ -519,7 +519,7 @@ pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextSt
     let content_h = (h - border[0] - border[2] - padding[0] - padding[2]).max(0);
 
     match el.kind {
-        ElementKind::Stack(orientation) => {
+        ElementKind::Stack(orientation) | ElementKind::Button(orientation) => {
             let padding_box = Rect { x: rect.x + border[3], y: rect.y + border[0], w: w - border[1] - border[3], h: h - border[0] - border[2] };
             let outer_clip = view.clip;
 

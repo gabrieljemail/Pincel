@@ -28,7 +28,8 @@ pub(crate) fn unregister(uid: u32) {
     map().remove(&uid);
 }
 
-/// The element with this id, if it still exists.
+/// The element with this id, if it still exists. Only the C ABI looks elements up by id.
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
 pub(crate) fn lookup(uid: u32) -> Option<*mut Element> {
     map().get(&uid).map(|&address| address as *mut Element)
 }

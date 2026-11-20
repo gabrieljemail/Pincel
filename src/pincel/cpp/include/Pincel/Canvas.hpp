@@ -10,6 +10,7 @@
 #include <Pincel/ffi.h>
 #include <Pincel/Element.hpp>
 #include <Pincel/Input.hpp>
+#include <Pincel/DrawData.hpp>
 #include <Pincel/Style.hpp>
 #include <Pincel/Texture.hpp>
 
@@ -53,9 +54,9 @@ public:
 	/// Sets the size in pixels of the texture Draw() produces. Usually the size of your framebuffer.
 	void SetSize(std::uint32_t width, std::uint32_t height);
 
-	/// Gives the canvas this frame's input. Call it once per frame, before Draw(). Mouse positions are in
+	/// Gives the canvas this frame's input. Call it once per frame, before Draw() or DrawCommands(). Mouse positions are in
 	/// canvas pixels, so if your canvas is your framebuffer they are the cursor position in framebuffer pixels.
-	/// The wheel, button edges, key events and typed text only last one Draw(), so there is no need to clear them.
+	/// The wheel, button edges, key events and typed text only last one draw call, so there is no need to clear them.
 	void SetInput(const MouseInput& mouse, const KeyboardInput& keyboard);
 
 	/// Whether the cursor is over something that takes the mouse (as of the last Draw()), or a press that began on
@@ -95,6 +96,13 @@ public:
 	/// Lays out the canvas, lets elements react to the input, and rasterizes it. The returned texture is owned
 	/// by this Canvas and is overwritten by the next Draw(), so upload it before drawing again.
 	Texture* Draw();
+
+	/// Lays out the canvas and returns ordered commands without rasterizing a texture. Use once per frame instead
+	/// of Draw(). The command and payload pointers are borrowed until the next draw call.
+	PincelDrawCmdList DrawCommands();
+
+	/// Emits GPU-oriented vertices, indices, and borrowed image/font texture views. Use once per frame instead of Draw().
+	DrawData BuildDrawData();
 
 private:
 	PincelCanvas* handle;

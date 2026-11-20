@@ -12,6 +12,9 @@ pub struct Texture {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    /// When set, nothing outside this rect is drawn, and commands that can't reach it are skipped. This is how a
+    /// part of the texture is redrawn without touching the rest.
+    pub scissor: Option<Rect>,
 }
 
 impl Texture {
@@ -19,6 +22,7 @@ impl Texture {
     pub fn reset(&mut self, width: u32, height: u32, color: Color) {
         self.width = width;
         self.height = height;
+        self.scissor = None;
         let pixel = premultiply(color);
         self.data.resize(width as usize * height as usize * 4, 0);
 
@@ -40,8 +44,24 @@ impl Texture {
         }
     }
 
-    /// The part of `rect` that is inside the texture, as `(x0, y0, x1, y1)`, or `None` if nothing is.
+    /// Fills `region` (clipped to the texture) with `color`, replacing what was there, and draws only inside it
+    /// from now on (see `scissor`) until the next `reset`.
+    pub fn reset_region(&mut self, region: Rect, color: Color) {
+        let bounds = Rect { x: 0, y: 0, w: self.width as i32, h: self.height as i32 };
+        let region = region.intersect(bounds);
+        let pixel = premultiply(color);
+        for y in region.y..region.y + region.h {
+            let row = (y as usize * self.width as usize + region.x as usize) * 4;
+            for px in self.data[row..row + region.w as usize * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&pixel);
+            }
+        }
+        self.scissor = Some(region);
+    }
+
+    /// The part of `rect` that is inside the texture (and the scissor), as `(x0, y0, x1, y1)`, or `None` if nothing is.
     fn clip(&self, rect: Rect) -> Option<(i32, i32, i32, i32)> {
+        let rect = self.scissor.map_or(rect, |s| rect.intersect(s));
         let x0 = rect.x.max(0);
         let y0 = rect.y.max(0);
         let x1 = rect.x.saturating_add(rect.w).min(self.width as i32);
@@ -78,6 +98,13 @@ impl Texture {
         let off_screen = |y: i32, h: i32| y >= view_h || y.saturating_add(h) <= 0;
 
         for cmd in cmds {
+            if let Some(scissor) = self.scissor {
+                let bounds = cmd_bounds(cmd, dy, fonts);
+                let reach = bounds.intersect(scissor);
+                if reach.w == 0 || reach.h == 0 {
+                    continue;
+                }
+            }
             match cmd {
                 DrawCmd::Box { rect, background, border, border_color, radius, clip } => {
                     let rect = Rect { y: rect.y + dy, ..*rect };
@@ -200,6 +227,7 @@ impl Texture {
 
         // The pixels that can be drawn on: the texture, or the part of it inside the clip.
         let texture_rect = Rect { x: 0, y: 0, w: self.width as i32, h: self.height as i32 };
+        let texture_rect = self.scissor.map_or(texture_rect, |s| s.intersect(texture_rect));
         let area = clip.map_or(texture_rect, |c| c.intersect(texture_rect));
 
         if let Some(shadow) = shadow.filter(TextShadow::is_visible) {
@@ -313,6 +341,26 @@ impl Texture {
                     px[c] = (src[c] + px[c] as f32 * inv).round().min(255.0) as u8;
                 }
             }
+        }
+    }
+}
+
+/// Every pixel `cmd` can change once it is moved down by `dy`, a little generous for text (glyphs lean past the line's
+/// box, and the width is the pen's, not the ink's). Used to find what a change touches and to skip what it doesn't.
+pub fn cmd_bounds(cmd: &DrawCmd, dy: i32, fonts: &mut Fonts) -> Rect {
+    let moved = |r: Rect| Rect { y: r.y + dy, ..r };
+    let limit = |r: Rect, clip: &Option<Rect>| clip.map_or(r, |c| r.intersect(moved(c)));
+    match cmd {
+        DrawCmd::Box { rect, clip, .. } => limit(moved(*rect), clip),
+        DrawCmd::Image { rect, clip, .. } => limit(moved(*rect), clip),
+        DrawCmd::Text { x, y, text, font, font_size, clip, shadow, .. } => {
+            let width = fonts.text_width(*font, *font_size, text).ceil() as i32;
+            let height = fonts.line_metrics(*font, *font_size).height;
+            let pad = i32::from(*font_size) / 2 + 2;
+            let (shadow_x, shadow_y) = shadow.map_or((0, 0), |s| (s.offset_x, s.offset_y));
+            let (x0, x1) = ((*x).min(*x + shadow_x) - pad, (*x).max(*x + shadow_x) + width + pad);
+            let (y0, y1) = ((*y).min(*y + shadow_y) - pad, (*y).max(*y + shadow_y) + height + pad);
+            limit(Rect { x: x0, y: y0 + dy, w: x1 - x0, h: y1 - y0 }, clip)
         }
     }
 }
