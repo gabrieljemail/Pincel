@@ -5,11 +5,12 @@ pages document the desktop-application features added on top of the core.
 
 | Page | What it covers |
 | --- | --- |
+| [XML layouts](XML.md) | Describe a whole UI in a file: themes, variables, anchors and docking, opacity, animations, shadows, gradients, states, and what a visual editor needs |
 | [Display scale](scale.md) | DPI and Retina support: logical vs. physical pixels, fractional scales, integer snapping, pixel fonts |
 | [State styles](state-styles.md) | `hover:`, `active:` and `focus:` rules on any property, with transitions |
 | [Fonts](fonts.md) | Weights 100-900, TrueType Collections such as `Inter.ttc`, pixel fonts, text pixel snapping |
 | [Input](input.md) | Per-element cursors, platform shortcuts (Ctrl vs. Cmd), smooth mouse-wheel scrolling |
-| [Testing](testing.md) | Headless rendering, golden-image tests, driving input from tests |
+| [Testing](testing.md) | Headless rendering, golden-image tests, driving input from tests (and `tests/xml_and_states.rs` for where XML meets state styles) |
 | [Showcase app](showcase.md) | A window for trying all of the above by hand |
 | [TODO](TODO.md) | Planned features and known limits |
 
@@ -20,7 +21,7 @@ pages document the desktop-application features added on top of the core.
   See [Display scale](scale.md).
 - Examples are C++ unless marked Rust. The C++ API wraps a C ABI (`ffi.h`) implemented in Rust; every C++ call named
   here has a `pincel_*` C function, and the Rust core can also be used directly as the `pincel_core` crate.
-- The C ABI version (`PINCEL_ABI_VERSION`) is **8**. Hosts must be rebuilt against the matching headers;
+- The C ABI version (`PINCEL_ABI_VERSION`) is **9**. Hosts must be rebuilt against the matching headers;
   `Pincel::Init()` refuses a mismatched library.
 
 ## Running the tests
