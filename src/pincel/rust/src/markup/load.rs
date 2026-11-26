@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::attrs::{self, Build, CANVAS, IMAGE, INPUT, RICH, STACK, TEXT};
+use super::attrs::{self, Build, CANVAS, IMAGE, INPUT, RICH, SELECT, STACK, SWITCH, TEXT};
 use super::value::{self, Parsed};
 use super::xml::{self, Attr, Node, Pos, XmlElement};
 use crate::anim::{AnimProps, Direction, FillMode, Keyframe, Keyframes, Timing};
@@ -85,6 +85,8 @@ struct Ctx<'a> {
     defs: &'a Defs,
     base_dir: &'a Path,
     diags: &'a mut Vec<Diagnostic>,
+    /// Whether the element being built is directly inside a `<Select>`, which is the only place an `<Option>` goes.
+    in_select: bool,
 }
 
 impl Ctx<'_> {
@@ -93,7 +95,7 @@ impl Ctx<'_> {
     }
 }
 
-const KNOWN_TAGS: &str = "Stack, Row, Column, Button, Text, RichText, Image, Input";
+const KNOWN_TAGS: &str = "Stack, Row, Column, Button, Text, RichText, Image, Input, Switch, Select";
 
 /// What a tag makes: the element, which attributes apply to it, and whether its children are other elements.
 fn element_for(tag: &str) -> Option<(Element, u16)> {
@@ -106,6 +108,10 @@ fn element_for(tag: &str) -> Option<(Element, u16)> {
         // The pixels are replaced when `src` is read.
         "image" => (Element::image(Image::from_rgba(1, 1, vec![0; 4]).unwrap()), IMAGE),
         "input" => (Element::input(InputKind::Text), INPUT),
+        "switch" => (Element::switch(false), SWITCH),
+        "select" => (Element::select(&[], 0), SELECT),
+        // An option is only made inside a Select, which builds it itself.
+        "option" => (Element::select_option(""), TEXT),
         _ => return None,
     })
 }
@@ -186,7 +192,7 @@ pub fn load(source: &str, base_dir: &Path, file: Option<&str>) -> Result<Page, L
     root_el.style.pointer_events = crate::style::PointerEvents::None;
     let mut background = None;
     {
-        let mut cx = Ctx { defs: &defs, base_dir, diags: &mut diags };
+        let mut cx = Ctx { defs: &defs, base_dir, diags: &mut diags, in_select: false };
         if is_canvas {
             let (el, touched) = build_root(&mut cx, &root, root_el);
             root_el = el;
@@ -433,7 +439,7 @@ fn parse_keyframe(k: &XmlElement, vars: &HashMap<String, String>, diags: &mut Ve
     let mut at = None;
     let mut props = AnimProps::default();
     for attr in &k.attrs {
-        if !known_attr(diags, "Keyframe", attr, &["at", "opacity", "translateX", "translateY", "background", "borderColor", "foreground"]) {
+        if !known_attr(diags, "Keyframe", attr, &["at", "opacity", "translateX", "translateY", "scale", "background", "borderColor", "foreground"]) {
             ok = false;
             continue;
         }
@@ -466,6 +472,13 @@ fn parse_keyframe(k: &XmlElement, vars: &HashMap<String, String>, diags: &mut Ve
                 }
                 "translateX" => props.translate_x = Some(value::number(&text)?),
                 "translateY" => props.translate_y = Some(value::number(&text)?),
+                "scale" => {
+                    let k = value::fraction(&text)?;
+                    if k <= 0.0 {
+                        return Err("has to be more than 0".to_string());
+                    }
+                    props.scale = Some(k);
+                }
                 "background" => props.background = Some(value::color(&text)?),
                 "borderColor" => props.border_color = Some(value::color(&text)?),
                 _ => props.foreground = Some(value::color(&text)?),
@@ -652,6 +665,10 @@ fn visit_for_loop(children: &[(Element, Pos)], index: &HashMap<&str, usize>, i: 
 fn build_element(cx: &mut Ctx, x: &XmlElement) -> Option<Element> {
     let tag = value::word(&x.name);
     let defs = cx.defs;
+    if tag == "option" && !cx.in_select {
+        cx.error(x.pos, "<Option> only goes inside <Select>");
+        return None;
+    }
     let Some((mut el, kinds)) = element_for(&tag) else {
         let message = if is_definition(&tag) {
             format!("<{}> belongs directly inside <Canvas>", x.name)
@@ -679,7 +696,25 @@ fn build_element(cx: &mut Ctx, x: &XmlElement) -> Option<Element> {
                 el.add_child(child);
             }
         }
-        "text" => {
+        "select" => {
+            for node in &x.children {
+                match node {
+                    Node::Text(t, pos) if !t.trim().is_empty() => cx.error(*pos, "text can't go directly in <Select> (each choice is an <Option>)"),
+                    Node::Element(c) if value::word(&c.name) == "option" => {
+                        cx.in_select = true;
+                        let built = build_element(cx, c);
+                        cx.in_select = false;
+                        if let Some(option) = built {
+                            el.add_child(option);
+                        }
+                    }
+                    Node::Element(c) => cx.error(c.pos, format!("<{}> can't go in <Select> (only <Option>)", c.name)),
+                    _ => {}
+                }
+            }
+            el.sync_options();
+        }
+        "text" | "option" => {
             let (text, pos) = gather_text(cx, x);
             let text = if preserve { text } else { collapse(&text) };
             if !text.is_empty() {

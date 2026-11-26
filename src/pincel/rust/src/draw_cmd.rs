@@ -261,6 +261,45 @@ fn scale_stroke(value: i32, scale: f32) -> i32 {
 }
 
 impl DrawCmd {
+    /// This command made `k` times as big about the point `(cx, cy)`, which is how an element's `scale` is drawn. Edges are
+    /// rounded one by one so boxes that touch still touch; strokes that exist stay a pixel; text is drawn at `k` times
+    /// the size. A clip is scaled too, unless it is `outer_clip`, the one the element is inside, which does not move.
+    pub fn scaled_about(&mut self, cx: f32, cy: f32, k: f32, outer_clip: Option<Rect>) {
+        let edge = |v: i32, c: f32| (c + (v as f32 - c) * k).round() as i32;
+        let about = |r: Rect| {
+            let (x0, y0, x1, y1) = (edge(r.x, cx), edge(r.y, cy), edge(r.x + r.w, cx), edge(r.y + r.h, cy));
+            Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        };
+        let clip_of = |clip: &mut Option<Rect>| {
+            if let Some(c) = clip {
+                if Some(*c) != outer_clip {
+                    *c = about(*c);
+                }
+            }
+        };
+        match self {
+            DrawCmd::Box { rect, border, radii, clip, .. } => {
+                *rect = about(*rect);
+                *border = border.map(|b| scale_stroke(b, k));
+                *radii = radii.map(|r| scale_len(r, k));
+                clip_of(clip);
+            }
+            DrawCmd::Text { x, y, scale, clip, shadow, .. } => {
+                (*x, *y) = (edge(*x, cx), edge(*y, cy));
+                *scale *= k;
+                if let Some(s) = shadow {
+                    (s.offset_x, s.offset_y) = (scale_stroke(s.offset_x, k), scale_stroke(s.offset_y, k));
+                }
+                clip_of(clip);
+            }
+            DrawCmd::Image { rect, radii, clip, .. } => {
+                *rect = about(*rect);
+                *radii = radii.map(|r| scale_len(r, k));
+                clip_of(clip);
+            }
+        }
+    }
+
     /// This command in physical pixels, for a display `scale` (physical pixels per logical pixel). Layout works in
     /// logical pixels, so scaling is the last step before drawing: nothing about a tree's layout depends on the
     /// scale except how many pixels one unit is.

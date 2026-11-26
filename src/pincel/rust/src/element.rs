@@ -130,6 +130,7 @@ pub struct Shown {
     pub opacity: f32,
     pub translate_x: f32,
     pub translate_y: f32,
+    pub scale: f32,
 }
 
 /// The numbers (paddings, border widths, radius...) an element with state styles is showing right now.
@@ -148,7 +149,37 @@ pub(crate) struct ColorAnims {
     opacity: ScalarAnim,
     translate_x: ScalarAnim,
     translate_y: ScalarAnim,
+    scale: ScalarAnim,
+    knob: ScalarAnim,
     nums: NumAnim<{ state_style::NUM_COUNT }>,
+}
+
+/// A Switch: a pill that is on or off, and slides a knob between the two when clicked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwitchState {
+    pub on: bool,
+    /// Set for the frame after the user flipped it, so a program can notice. Not set by `set_switch`.
+    pub changed: bool,
+}
+
+/// A Select: a list of options (its children) that shows the picked one, and all of them while it is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectState {
+    /// Which child is picked.
+    pub selected: usize,
+    pub open: bool,
+    /// Set for the frame after the user picked an option.
+    pub changed: bool,
+}
+
+/// Behavior that goes with a Stack: what turns one into a Switch or a Select. They are plain stacks that lay out and
+/// draw like any other (so every style applies), plus a state that clicks change and a little extra drawn on top.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Widget {
+    #[default]
+    None,
+    Switch(SwitchState),
+    Select(SelectState),
 }
 
 /// A node in the element tree.
@@ -190,6 +221,13 @@ pub struct Element {
     /// hidden (or hasn't been seen yet).
     pub(crate) anim_started: Option<f64>,
 
+    /// What makes this stack a Switch or a Select, if it is one. See [`Widget`].
+    pub widget: Widget,
+    /// How far a Switch's knob has slid, 0.0 (off) to 1.0 (on), as of the last [`Element::advance`].
+    pub(crate) knob: f32,
+    /// The states the discrete state-style properties (shadow, gradient, text alignment) were last resolved for.
+    pub(crate) discrete_states: StateMask,
+
     /// For an element whose `overflow` is `Scroll`. Layout keeps it within what the content allows.
     pub scroll: ScrollState,
 
@@ -220,6 +258,12 @@ impl Element {
         (if x.is_finite() { x } else { 0.0 }, if y.is_finite() { y } else { 0.0 })
     }
 
+    /// How much bigger than laid out the element is drawn right now (1.0 is as laid out), after any transition or animation.
+    pub fn scale(&self) -> f32 {
+        let scale = self.shown.map_or(self.style.scale, |s| s.scale);
+        if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    }
+
     /// Whether the element is placed against something (an anchor, or a `position` other than `Flow`) instead of
     /// being in its parent's flow.
     pub fn is_placed(&self) -> bool {
@@ -230,6 +274,8 @@ impl Element {
     /// last draw's mouse), and the style's own otherwise.
     fn target_background(&self) -> Color {
         let style = &self.style;
+        // A Switch that is on is the accent color instead (and fades there with the transition).
+        let rest = if matches!(self.widget, Widget::Switch(SwitchState { on: true, .. })) { style.accent } else { style.background };
         if self.interaction.pressed {
             if let Some(color) = style.pressed_background.or(style.hover_background) {
                 return color;
@@ -240,7 +286,7 @@ impl Element {
                 return color;
             }
         }
-        style.background
+        rest
     }
 
     pub fn border_color(&self) -> Color {
@@ -303,6 +349,7 @@ impl Element {
             size: (style.size.width(), style.size.height()),
             opacity: style.opacity,
             translate: (style.translate_x, style.translate_y),
+            scale: style.scale,
         };
         for rule in state_style::matching(&self.state_styles, self.state_mask()) {
             state_style::apply_delta(&mut target, &rule.delta);
@@ -330,12 +377,18 @@ impl Element {
         let mut opacity = self.anims.opacity.update(target.opacity, now, &transition);
         let mut translate_x = self.anims.translate_x.update(target.translate.0, now, &transition);
         let mut translate_y = self.anims.translate_y.update(target.translate.1, now, &transition);
+        let mut scale = self.anims.scale.update(target.scale, now, &transition);
+        if let Widget::Switch(s) = self.widget {
+            self.knob = self.anims.knob.update(if s.on { 1.0 } else { 0.0 }, now, &transition);
+        }
         let mut moving = self.anims.background.is_moving(now, &transition)
             || self.anims.border_color.is_moving(now, &transition)
             || self.anims.foreground.is_moving(now, &transition)
             || self.anims.opacity.is_moving(now, &transition)
             || self.anims.translate_x.is_moving(now, &transition)
-            || self.anims.translate_y.is_moving(now, &transition);
+            || self.anims.translate_y.is_moving(now, &transition)
+            || self.anims.scale.is_moving(now, &transition)
+            || self.anims.knob.is_moving(now, &transition);
 
         // A keyframe animation starts when the element is first shown and starts over each time it comes back.
         if !(shown_above && self.style.visible) {
@@ -348,6 +401,7 @@ impl Element {
                 opacity: Some(opacity),
                 translate_x: Some(translate_x),
                 translate_y: Some(translate_y),
+                scale: Some(scale),
                 background: Some(background),
                 border_color: Some(border_color),
                 // An element that takes its text color from its parent has nothing to mix with, so the keyframes' own
@@ -360,15 +414,22 @@ impl Element {
                 opacity = props.opacity.unwrap_or(opacity);
                 translate_x = props.translate_x.unwrap_or(translate_x);
                 translate_y = props.translate_y.unwrap_or(translate_y);
+                scale = props.scale.unwrap_or(scale);
                 background = props.background.unwrap_or(background);
                 border_color = props.border_color.unwrap_or(border_color);
                 foreground = props.foreground.or(foreground);
             }
         }
 
-        let shown = Shown { background, border_color, foreground, opacity, translate_x, translate_y };
+        let shown = Shown { background, border_color, foreground, opacity, translate_x, translate_y, scale };
         let mut changed = self.shown != Some(shown);
         self.shown = Some(shown);
+        // Shadow, gradient and text alignment aren't eased: they switch when the states do, which needs a new layout.
+        let states = self.state_mask();
+        if states != self.discrete_states {
+            self.discrete_states = states;
+            changed |= self.state_styles.iter().any(|s| s.delta.has_discrete());
+        }
 
         if self.state_styles.is_empty() {
             self.anims.nums.reset();
@@ -393,9 +454,23 @@ impl Element {
             return;
         }
         let authored = self.style;
+        let state = self.state_mask();
+        let (mut box_shadow, mut gradient, mut text_align) = (authored.box_shadow, authored.gradient, authored.text_align);
+        for rule in state_style::matching(&self.state_styles, state) {
+            if let Some(v) = rule.delta.box_shadow {
+                box_shadow = v;
+            }
+            if let Some(v) = rule.delta.gradient {
+                gradient = v;
+            }
+            if let Some(v) = rule.delta.text_align {
+                text_align = Some(v);
+            }
+        }
         let sides = |at: usize| Spacing { base: 0, x: None, y: None, sides: Some(std::array::from_fn(|i| shown.nums[at + i].round().max(0.0) as u16)) };
         let touches = |f: fn(&StyleDelta) -> bool| self.state_styles.iter().any(|s| f(&s.delta));
         let style = &mut self.style;
+        (style.box_shadow, style.gradient, style.text_align) = (box_shadow, gradient, text_align);
         if touches(|d| d.padding != [None; 4]) {
             style.padding = sides(state_style::PADDING);
         }
@@ -468,6 +543,9 @@ impl Element {
             shown: None,
             anims: ColorAnims::default(),
             anim_started: None,
+            widget: Widget::None,
+            knob: 0.0,
+            discrete_states: StateMask::NONE,
             scroll: ScrollState::default(),
             state_styles: Vec::new(),
             shown_nums: None,
@@ -483,6 +561,7 @@ impl Element {
     /// Anything that changes how the element looks has to call [`crate::dirty::invalidate`] (or change it with
     /// [`crate::dirty::set`]), or the canvas will keep showing what it last drew.
     pub fn update(&mut self, ctx: &UpdateCtx) {
+        self.update_widget(ctx);
         match &mut self.kind {
             ElementKind::Stack(_) | ElementKind::Button(_) | ElementKind::Text(_) | ElementKind::Rich(_) | ElementKind::Image(_) => {}
             ElementKind::Input(state) => {
@@ -518,6 +597,55 @@ impl Element {
                     state.changed = false;
                     state.submitted = false;
                 }
+            }
+        }
+    }
+
+    /// What clicks do to a Switch or a Select.
+    fn update_widget(&mut self, ctx: &UpdateCtx) {
+        match self.widget {
+            Widget::None => {}
+            Widget::Switch(mut state) => {
+                let was_on = state.on;
+                state.changed = false;
+                if ctx.interaction.clicked {
+                    state.on = !state.on;
+                    state.changed = true;
+                }
+                if state.on != was_on {
+                    invalidate();
+                }
+                self.widget = Widget::Switch(state);
+            }
+            Widget::Select(mut state) => {
+                let before = state;
+                state.changed = false;
+                let count = self.children.len();
+                state.selected = state.selected.min(count.saturating_sub(1));
+                let picked = self.children.iter().position(|c| c.interaction.clicked);
+                if state.open {
+                    if let Some(i) = picked {
+                        state.changed = i != state.selected;
+                        state.selected = i;
+                        state.open = false;
+                    } else if ctx.input.mouse.pressed & BUTTON_LEFT != 0 && !ctx.interaction.hovered {
+                        state.open = false; // A press anywhere else closes it.
+                    }
+                } else if ctx.interaction.clicked {
+                    state.open = true;
+                }
+                // Closed, only the picked option shows; open, all of them do.
+                for (i, child) in self.children.iter_mut().enumerate() {
+                    let visible = state.open || i == state.selected;
+                    if child.style.visible != visible {
+                        child.style.visible = visible;
+                        invalidate();
+                    }
+                }
+                if state != before {
+                    invalidate();
+                }
+                self.widget = Widget::Select(state);
             }
         }
     }
@@ -701,6 +829,122 @@ impl Element {
         el.style.gap = 6;
         el.style.transition = Transition { duration: 0.1, easing: Easing::Ease };
         el
+    }
+
+    /// A Switch: a pill that slides a knob from off to on when it is clicked (read it with [`Element::switch_on`]). It is a
+    /// Stack, so every style applies: `background` is the track when off, `accent` the track when on, `foreground` the knob,
+    /// and `transition` the slide. It is 44 by 24 unless it has a size.
+    pub fn switch(on: bool) -> Element {
+        let mut el = Element::stack(Orientation::Vertical);
+        let color = |r, g, b| Color { r, g, b, a: 1.0 };
+        el.style.size.x = Some(44);
+        el.style.size.y = Some(24);
+        el.style.background = color(0x5a, 0x5f, 0x69);
+        el.style.corner_radius = 999;
+        el.style.foreground = Some(Color::WHITE);
+        el.style.cursor = Some(crate::style::Cursor::Pointer);
+        el.style.transition = Transition { duration: 0.15, easing: Easing::Ease };
+        el.widget = Widget::Switch(SwitchState { on, changed: false });
+        el.knob = if on { 1.0 } else { 0.0 };
+        el
+    }
+
+    /// A Select: shows the picked option, and opens to show them all when it is clicked. `options` are its children, which
+    /// are Text (add more with [`Element::add_child`] and style them like anything else). Read the pick with
+    /// [`Element::selected`]. Give it a `width` or it is as wide as the option showing.
+    pub fn select(options: &[&str], selected: usize) -> Element {
+        let mut el = Element::stack(Orientation::Vertical);
+        let color = |r, g, b| Color { r, g, b, a: 1.0 };
+        el.style.background = color(0x2a, 0x2f, 0x37);
+        el.style.corner_radius = 6;
+        el.style.padding = Spacing { base: 4, ..Spacing::default() };
+        el.style.cursor = Some(crate::style::Cursor::Pointer);
+        for text in options {
+            el.add_child(Element::select_option(text));
+        }
+        el.widget = Widget::Select(SelectState { selected: selected.min(options.len().saturating_sub(1)), open: false, changed: false });
+        // Only the picked option shows until it is opened.
+        for (i, child) in el.children.iter_mut().enumerate() {
+            child.style.visible = i == selected.min(options.len().saturating_sub(1));
+        }
+        el
+    }
+
+    /// One row of a Select: Text with room around it, lighter under the cursor.
+    pub fn select_option(text: &str) -> Element {
+        let mut el = Element::text(text);
+        el.style.padding = Spacing { base: 6, x: Some(10), ..Spacing::default() };
+        el.style.corner_radius = 4;
+        el.style.hover_background = Some(Color { r: 0x3a, g: 0x40, b: 0x4a, a: 1.0 });
+        el.style.transition = Transition { duration: 0.08, easing: Easing::Ease };
+        el
+    }
+
+    /// Makes a Select show what its state says: the picked option (clamped to the options there are), or all of them while
+    /// it is open. Call it after adding options to one. (A Select does this itself once it is being drawn.)
+    pub fn sync_options(&mut self) {
+        let count = self.children.len();
+        if let Widget::Select(state) = &mut self.widget {
+            state.selected = state.selected.min(count.saturating_sub(1));
+            let (selected, open) = (state.selected, state.open);
+            for (i, child) in self.children.iter_mut().enumerate() {
+                child.style.visible = open || i == selected;
+            }
+        }
+    }
+
+    /// Whether a Switch is on. False for anything else.
+    pub fn switch_on(&self) -> bool {
+        matches!(self.widget, Widget::Switch(SwitchState { on: true, .. }))
+    }
+
+    /// Turns a Switch on or off from code (it slides there). Does nothing, returning false, for anything else.
+    pub fn set_switch(&mut self, on: bool) -> bool {
+        match &mut self.widget {
+            Widget::Switch(state) => {
+                if state.on != on {
+                    state.on = on;
+                    invalidate();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Which option of a Select is picked, if this is one.
+    pub fn selected(&self) -> Option<usize> {
+        match self.widget {
+            Widget::Select(state) => Some(state.selected),
+            _ => None,
+        }
+    }
+
+    /// Picks an option of a Select from code (and closes it). Returns false for anything else, or an option that isn't there.
+    pub fn set_selected(&mut self, index: usize) -> bool {
+        let count = self.children.len();
+        match &mut self.widget {
+            Widget::Select(state) if index < count => {
+                if state.selected != index || state.open {
+                    *state = SelectState { selected: index, open: false, changed: false };
+                    for (i, child) in self.children.iter_mut().enumerate() {
+                        child.style.visible = i == index;
+                    }
+                    invalidate();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the user just flipped this Switch or picked a different option of this Select. True for one draw.
+    pub fn widget_changed(&self) -> bool {
+        match self.widget {
+            Widget::Switch(state) => state.changed,
+            Widget::Select(state) => state.changed,
+            Widget::None => false,
+        }
     }
 
     pub fn stack(orientation: Orientation) -> Element {

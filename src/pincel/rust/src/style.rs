@@ -475,6 +475,12 @@ pub struct Style {
     /// or where its siblings go. The mouse follows it. It moves with `transition`.
     pub translate_x: f32,
     pub translate_y: f32,
+    /// Makes the element and everything in it this many times as big when it is drawn, about its center, without changing
+    /// the room it takes. 1.0 is as laid out. The mouse follows it, text scales with it, and it moves with `transition`.
+    /// A scaled Input still places its caret for a click as if it were not.
+    pub scale: f32,
+    /// The color of what is turned on or picked: a Switch's track when it is on.
+    pub accent: Color,
 
     /// How an Image element is sampled when it isn't drawn at its own size. Not inherited.
     pub image_filter: ImageFilter,
@@ -579,6 +585,8 @@ impl Default for Style {
             opacity: 1.0,
             translate_x: 0.0,
             translate_y: 0.0,
+            scale: 1.0,
+            accent: Color { r: 0x3b, g: 0x82, b: 0xf6, a: 1.0 },
 
             image_filter: ImageFilter::Smooth,
 

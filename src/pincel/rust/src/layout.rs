@@ -11,7 +11,7 @@
 
 use crate::anchor::{placement_order, Anchors, Neighbours, Span};
 use crate::draw_cmd::{DrawCmd, Rect};
-use crate::element::{Element, ElementKind, Image, Orientation};
+use crate::element::{Element, ElementKind, Image, Orientation, Widget};
 use crate::font::{FontKey, Fonts, LineMetrics};
 use crate::rich::{layout_rich, RichLayout};
 use crate::style::{Align, BoxShadow, Color, Overflow, Position, Relative, TextStyle};
@@ -780,6 +780,8 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
     let (x, y) = (x + shift_x.round() as i32, y + shift_y.round() as i32);
     let opacity = el.opacity();
     let (out_start, fixed_start) = (out.len(), view.fixed.len());
+    // The clip the element is inside, which scaling it must not move.
+    let outer_clip_for_scale = view.clip;
 
     let text_style = el.text_style(inherited);
     let margin = px(el.style.margin.resolve());
@@ -975,10 +977,64 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
         }
     }
 
+    emit_widget(el, rect, border, padding, &text_style, view.clip, out);
+
     // Everything this element and what is in it drew is made as see-through as the element is.
     if opacity < 1.0 {
         fade(&mut out[out_start..], opacity);
         fade(&mut view.fixed[fixed_start..], opacity);
+    }
+
+    // And as big as it is scaled to be, about its center, with the boxes the mouse finds following it.
+    let k = el.scale();
+    if (k - 1.0).abs() > 1e-3 {
+        let (cx, cy) = (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
+        let outer = outer_clip_for_scale;
+        for cmd in &mut out[out_start..] {
+            cmd.scaled_about(cx, cy, k, outer);
+        }
+        for cmd in &mut view.fixed[fixed_start..] {
+            cmd.scaled_about(cx, cy, k, outer);
+        }
+        scale_rects(el, cx, cy, k);
+    }
+}
+
+/// Scales the boxes `el` and what is in it were laid out in, about `(cx, cy)`, so hit-testing follows the drawing.
+fn scale_rects(el: &mut Element, cx: f32, cy: f32, k: f32) {
+    let edge = |v: i32, c: f32| (c + (v as f32 - c) * k).round() as i32;
+    let r = el.rect;
+    let (x0, y0, x1, y1) = (edge(r.x, cx), edge(r.y, cy), edge(r.x + r.w, cx), edge(r.y + r.h, cy));
+    el.rect = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    for child in &mut el.children {
+        scale_rects(child, cx, cy, k);
+    }
+}
+
+/// What a Switch and a Select draw on top of what they are made of: the knob that slides, and the arrow that says a Select opens.
+fn emit_widget(el: &Element, rect: Rect, border: [i32; 4], padding: [i32; 4], text: &TextStyle, clip: Option<Rect>, out: &mut Vec<DrawCmd>) {
+    let solid = |rect: Rect, color: Color, radius: i32| DrawCmd::Box { rect, background: color, border: [0; 4], border_color: Color::TRANSPARENT, radii: [radius; 4], gradient: None, clip };
+    match el.widget {
+        Widget::None => {}
+        Widget::Switch(_) => {
+            // A circle that fills the track less its border and a little room, sliding from one end to the other.
+            let inset = border.iter().max().copied().unwrap_or(0) + 3;
+            let d = (rect.h - 2 * inset).max(2).min((rect.w - 2 * inset).max(2));
+            let (left, right) = (rect.x + inset, rect.x + rect.w - inset - d);
+            let x = left + ((right - left) as f32 * el.knob.clamp(0.0, 1.0)).round() as i32;
+            out.push(solid(Rect { x, y: rect.y + (rect.h - d) / 2, w: d, h: d }, text.foreground, d / 2));
+        }
+        Widget::Select(_) => {
+            // A small downward triangle at the right of the first row, in rows one pixel tall.
+            let Some(row) = el.children.iter().find(|c| c.style.visible) else { return };
+            let _ = padding;
+            let cx = rect.x + rect.w - border[1] - 12;
+            let top = row.rect.y + row.rect.h / 2 - 2;
+            for i in 0..5 {
+                let w = 9 - 2 * i;
+                out.push(solid(Rect { x: cx - w / 2, y: top + i, w, h: 1 }, text.foreground, 0));
+            }
+        }
     }
 }
 

@@ -27,8 +27,10 @@ pub const INPUT: u16 = 16;
 pub const RICH: u16 = 32;
 /// Set only on the `<Canvas>` element itself, which is also a stack.
 pub const CANVAS: u16 = 64;
-pub const ALL: u16 = STACK | BUTTON | TEXT | IMAGE | INPUT | RICH;
-const CONTAINER: u16 = STACK | BUTTON;
+pub const SWITCH: u16 = 128;
+pub const SELECT: u16 = 256;
+pub const ALL: u16 = STACK | BUTTON | TEXT | IMAGE | INPUT | RICH | SWITCH | SELECT;
+const CONTAINER: u16 = STACK | BUTTON | SELECT;
 
 /// Timing set on an element's `animation` by its own attributes, over what the keyframes came with.
 #[derive(Default)]
@@ -212,7 +214,7 @@ pub fn kind_names(kinds: u16) -> String {
     if kinds & ALL == ALL {
         return "every element".to_string();
     }
-    let names = [(STACK, "Stack"), (BUTTON, "Button"), (TEXT, "Text"), (IMAGE, "Image"), (INPUT, "Input"), (RICH, "RichText")];
+    let names = [(STACK, "Stack"), (BUTTON, "Button"), (TEXT, "Text"), (IMAGE, "Image"), (INPUT, "Input"), (RICH, "RichText"), (SWITCH, "Switch"), (SELECT, "Select")];
     let list: Vec<&str> = names.iter().filter(|(bit, _)| kinds & bit != 0).map(|(_, n)| *n).collect();
     list.join(", ")
 }
@@ -755,6 +757,28 @@ fn build_table() -> Vec<AttrDef> {
         },
     });
 
+    def!(t, "on", "bool", "Content", SWITCH, "false", "Whether the switch starts out on. Clicking it flips it, and the program reads it with `Element::SwitchOn()`.", |b, v| {
+        let on = value::boolean(v)?;
+        b.el.set_switch(on);
+        b.el.knob = if on { 1.0 } else { 0.0 };
+        Ok(())
+    });
+    def!(t, "selected", "int", "Content", SELECT, "0", "Which option (counting from 0) is picked to start with. Clicking the select opens it, and clicking an option picks it.", |b, v| {
+        let i = value::int(v, 0, 100_000)? as usize;
+        match &mut b.el.widget {
+            crate::element::Widget::Select(state) => state.selected = i,
+            _ => return Err("this isn't a select".to_string()),
+        }
+        if !b.el.children.is_empty() {
+            b.el.sync_options();
+        }
+        Ok(())
+    });
+    def!(t, "accent", "color", "Colors", SWITCH, "#3b82f6", "The color of a switch's track while it is on. The `background` is the track while it is off, and the `foreground` is the knob.", |b, v| {
+        b.el.style.accent = value::color(v)?;
+        Ok(())
+    });
+
     // Layout.
     def!(t, "orientation", enum_ty(ORIENTATION), "Layout", CONTAINER, "vertical", "Which way a Stack or Button puts its children: one under the other, or side by side.", |b, v| {
         let wanted = choice(v, ORIENTATION)?;
@@ -899,6 +923,14 @@ fn build_table() -> Vec<AttrDef> {
     });
     def!(t, "translateY", "number", "Effects", ALL, "0", "Moves the element and what is in it this many pixels down when it is drawn, without changing the room it takes. It moves with `transition`.", |b, v| {
         b.el.style.translate_y = value::number(v)?;
+        Ok(())
+    });
+    def!(t, "scale", "number", "Effects", ALL, "1", "Makes the element and everything in it this many times as big when it is drawn (`1.1` or `110%`), about its center, without changing the room it takes. Text scales with it, and the mouse follows it. It moves with `transition`, and can be a state (`hover:scale` set to `1.05`) or a keyframe.", |b, v| {
+        let k = value::fraction(v)?;
+        if k <= 0.0 {
+            return Err("has to be more than 0".to_string());
+        }
+        b.el.style.scale = k;
         Ok(())
     });
     def!(t, "shadow", "shadow", "Effects", ALL, "none", "A soft shadow behind the box: `x y blur spread color`, where the spread and color are optional, like `0 4 12 #00000066`. `none` removes it. It is drawn behind the element, so give the element an opaque background.", shadow_all);

@@ -21,7 +21,7 @@ extern "C" {
 // headers. It goes up whenever any of that changes in a way that code built against the old headers can't use. The
 // library (pincel.dll) has the version it was built with, and Pincel::Init() (or pincel_init_checked) refuses to start if
 // that isn't the version of the headers the program was built with, which catches a DLL that wasn't rebuilt to match.
-#define PINCEL_ABI_VERSION 9u
+#define PINCEL_ABI_VERSION 10u
 
 uint32_t pincel_abi_version(void);
 // Like pincel_init, but first checks `header_version` (pass PINCEL_ABI_VERSION) against the library's. Returns false,
@@ -281,6 +281,11 @@ void pincel_canvas_set_scroll_step(PincelCanvas* canvas, float pixels);
 int32_t pincel_canvas_content_height(const PincelCanvas* canvas);
 
 // ---- Adding elements (each returns the new element, or 0 if `parent` doesn't exist or it couldn't be made) ----
+PincelElement pincel_element_add_switch(PincelElement parent, bool on);
+// Adds a Select with `count` options (NUL-terminated UTF-8, copied), `selected` of them picked to start with.
+PincelElement pincel_element_add_select(PincelElement parent, const char* const* options, uint32_t count, uint32_t selected);
+// Adds one more option to a Select. Returns the new option, or 0 if `select` isn't a Select.
+PincelElement pincel_element_add_option(PincelElement select, const char* text);
 PincelElement pincel_element_add_stack(PincelElement parent, bool vertical);
 // A clickable container with a look of its own: rounded, and lighter under the cursor and darker while pressed.
 // `vertical` stacks its children in a column instead of a row. Read clicks with pincel_element_was_clicked.
@@ -293,6 +298,18 @@ PincelElement pincel_element_add_input(PincelElement parent, uint8_t kind);
 PincelElement pincel_element_add_image(PincelElement parent, const uint8_t* rgba, uint32_t width, uint32_t height);
 // `path` is NUL-terminated UTF-8 to a PNG or JPEG.
 PincelElement pincel_element_add_image_file(PincelElement parent, const char* path);
+
+
+// ---- Switch, Select and scale ----
+bool pincel_element_switch_on(PincelElement el);
+bool pincel_element_set_switch(PincelElement el, bool on);
+// The picked option of a Select, counting from 0, or -1 for anything that isn't one.
+int32_t pincel_element_selected(PincelElement el);
+bool pincel_element_set_selected(PincelElement el, uint32_t index);
+// True for one draw after the user flipped a Switch or picked a different option of a Select.
+bool pincel_element_widget_changed(PincelElement el);
+// How many times as big the element is drawn, about its center, without changing the room it takes.
+void pincel_element_set_scale(PincelElement el, float scale);
 
 // ---- Editing the tree ----
 // Removes the element, and everything inside it, from its canvas and frees them. Their ids become invalid.

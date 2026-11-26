@@ -29,7 +29,7 @@
 //! `border_width`, `border-width` or `borderWidth`.
 
 use crate::element::Element;
-use crate::style::{Color, Spacing};
+use crate::style::{Align, BoxShadow, Color, Gradient, Spacing};
 
 /// Which states an element is in, or which a rule needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -91,11 +91,21 @@ pub struct StyleDelta {
     pub opacity: Option<f32>,
     pub translate_x: Option<f32>,
     pub translate_y: Option<f32>,
+    pub scale: Option<f32>,
+    // Discrete: these switch when the state does, rather than fading. `Some(None)` is "none" (no shadow, no gradient).
+    pub box_shadow: Option<Option<BoxShadow>>,
+    pub gradient: Option<Option<Gradient>>,
+    pub text_align: Option<Align>,
 }
 
 impl StyleDelta {
     pub fn is_empty(&self) -> bool {
         *self == StyleDelta::default()
+    }
+
+    /// Whether it changes something that switches rather than fades (and so needs a new layout when the states change).
+    pub fn has_discrete(&self) -> bool {
+        self.box_shadow.is_some() || self.gradient.is_some() || self.text_align.is_some()
     }
 }
 
@@ -132,6 +142,8 @@ pub struct Target {
     /// How opaque the element is heading for, and how far it is moved right and down. See `Style::opacity`.
     pub opacity: f32,
     pub translate: (f32, f32),
+    /// How many times as big the element is drawn. See `Style::scale`.
+    pub scale: f32,
 }
 
 fn spacing_nums(spacing: &Spacing) -> [f32; 4] {
@@ -194,6 +206,9 @@ pub fn apply_delta(target: &mut Target, delta: &StyleDelta) {
     if let Some(y) = delta.translate_y {
         target.translate.1 = y;
     }
+    if let Some(scale) = delta.scale {
+        target.scale = scale;
+    }
 }
 
 /// The rules in `styles` that apply in `state`, least specific first, so applying them in order lets the most
@@ -233,6 +248,10 @@ enum Property {
     Opacity,
     TranslateX,
     TranslateY,
+    Scale,
+    Shadow,
+    Gradient,
+    TextAlign,
     Cursor,
 }
 
@@ -256,6 +275,10 @@ impl Property {
             "opacity" => Property::Opacity,
             "translatex" => Property::TranslateX,
             "translatey" => Property::TranslateY,
+            "scale" => Property::Scale,
+            "shadow" | "boxshadow" => Property::Shadow,
+            "gradient" => Property::Gradient,
+            "textalign" => Property::TextAlign,
             "cursor" => Property::Cursor,
             _ => return None,
         })
@@ -335,6 +358,20 @@ pub fn parse_color(text: &str) -> Result<Color, String> {
 fn parse_opacity(text: &str) -> Result<f32, String> {
     let v = crate::markup::value::fraction(text)?;
     if (0.0..=1.0).contains(&v) { Ok(v) } else { Err(format!("`{}` has to be between 0 and 1 (or 0% and 100%)", text.trim())) }
+}
+
+/// A scale factor: `1.05`, or `105%`. Zero or less isn't one.
+fn parse_scale(text: &str) -> Result<f32, String> {
+    let v = crate::markup::value::fraction(text)?;
+    if v > 0.0 { Ok(v) } else { Err(format!("`{}` has to be more than 0", text.trim())) }
+}
+
+/// Reads a value the way the XML attribute table does (shadows, gradients and the like have a syntax of their own there),
+/// by setting it on a scratch element, and returns the style that came out.
+fn parse_through_table(name: &str, value: &str) -> Result<crate::style::Style, String> {
+    let mut scratch = Element::stack(crate::element::Orientation::Vertical);
+    crate::markup::set_attribute_from_table(&mut scratch, name, value, std::path::Path::new("."))?;
+    Ok(scratch.style)
 }
 
 /// A distance in pixels, which can be fractional and negative (a translation).
@@ -446,6 +483,10 @@ pub fn set_style_property(el: &mut Element, key: &str, value: &str) -> Result<()
         Property::Opacity => delta.opacity = if unset { None } else { Some(parse_opacity(value)?) },
         Property::TranslateX => delta.translate_x = if unset { None } else { Some(parse_pixels(value)?) },
         Property::TranslateY => delta.translate_y = if unset { None } else { Some(parse_pixels(value)?) },
+        Property::Scale => delta.scale = if unset { None } else { Some(parse_scale(value)?) },
+        Property::Shadow => delta.box_shadow = if unset { None } else { Some(parse_through_table("shadow", value)?.box_shadow) },
+        Property::Gradient => delta.gradient = if unset { None } else { Some(parse_through_table("gradient", value)?.gradient) },
+        Property::TextAlign => delta.text_align = if unset { None } else { Some(parse_through_table("textAlign", value)?.text_align.unwrap_or(Align::Start)) },
         Property::Cursor => unreachable!("refused above"),
     }
     el.set_state_style(states, delta);
@@ -490,6 +531,10 @@ fn set_base(
         Property::Opacity => style.opacity = if unset { 1.0 } else { parse_opacity(value)? },
         Property::TranslateX => style.translate_x = if unset { 0.0 } else { parse_pixels(value)? },
         Property::TranslateY => style.translate_y = if unset { 0.0 } else { parse_pixels(value)? },
+        Property::Scale => style.scale = if unset { 1.0 } else { parse_scale(value)? },
+        Property::Shadow => style.box_shadow = if unset { None } else { parse_through_table("shadow", value)?.box_shadow },
+        Property::Gradient => style.gradient = if unset { None } else { parse_through_table("gradient", value)?.gradient },
+        Property::TextAlign => style.text_align = if unset { None } else { parse_through_table("textAlign", value)?.text_align },
         Property::Cursor => {
             style.cursor = if unset {
                 None
@@ -604,7 +649,7 @@ mod tests {
         assert_eq!(order, vec![1, 4, 5], "one-state rules (in the order set) before the two-state one");
 
         let apply = |state| {
-            let mut t = Target { background: Color::WHITE, border_color: Color::WHITE, foreground: None, nums: [0.0; NUM_COUNT], size: (0, 0), opacity: 1.0, translate: (0.0, 0.0) };
+            let mut t = Target { background: Color::WHITE, border_color: Color::WHITE, foreground: None, nums: [0.0; NUM_COUNT], size: (0, 0), opacity: 1.0, translate: (0.0, 0.0), scale: 1.0 };
             for s in matching(&styles, state) {
                 apply_delta(&mut t, &s.delta);
             }

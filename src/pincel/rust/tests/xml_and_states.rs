@@ -101,7 +101,7 @@ fn set_style_reaches_everything_a_layout_can_say() {
     el.set_style("hover:opacity", "50%").unwrap();
     assert_eq!(el.style.border_size.resolve(), [2; 4]);
     // States exist only for the properties that have them, and the error says so.
-    let error = el.set_style("hover:shadow", "0 4 8 #000").unwrap_err();
+    let error = el.set_style("hover:anchor", "left").unwrap_err();
     assert!(error.contains("unknown"), "{error}");
     // A bad value reports the reason, whichever system noticed it.
     assert!(el.set_style("opacity", "3").unwrap_err().contains("between 0 and 1"));
@@ -172,4 +172,69 @@ fn font_weights_in_xml_reach_the_fonts_main_added() {
     assert!(matches!(canvas.root.find("a").unwrap().kind, ElementKind::Text(_)));
     // Past the CSS range is a mistake, not a silent clamp.
     assert!(Canvas::new().load_xml(r##"<Canvas><Text fontWeight="1200">x</Text></Canvas>"##, Path::new(".")).is_err());
+}
+
+// ---- Switch, Select, scale ----
+
+#[test]
+fn switch_and_select_load_from_xml_and_work() {
+    let mut canvas = canvas_from(
+        r##"<Canvas>
+            <Switch id="sw" on="true" accent="#ff0000" transition="0s"/>
+            <Select id="pick" width="120" selected="2" transition="0s">
+                <Option>Small</Option>
+                <Option>Medium</Option>
+                <Option fontWeight="bold">Large</Option>
+            </Select>
+        </Canvas>"##,
+    );
+    let sw = canvas.root.find("sw").unwrap();
+    assert!(sw.switch_on());
+    assert_eq!(sw.style.accent.r, 255);
+    let pick = canvas.root.find("pick").unwrap();
+    assert_eq!((pick.selected(), pick.children.len()), (Some(2), 3));
+    assert_eq!(pick.children.iter().filter(|c| c.style.visible).count(), 1, "only the pick shows until it is opened");
+    assert_eq!(pick.children[2].style.font_weight, Some(700), "options take attributes like any text");
+
+    // The switch is clickable from XML-built trees too.
+    let r = canvas.root.find("sw").unwrap().rect;
+    click(&mut canvas, (r.x + 5) as f32, (r.y + 5) as f32);
+    assert!(!canvas.root.find("sw").unwrap().switch_on());
+}
+
+#[test]
+fn xml_mistakes_in_switches_and_selects_are_reported() {
+    let err = |xml: &str| Canvas::new().load_xml(xml, Path::new(".")).unwrap_err().to_string();
+    assert!(err(r#"<Canvas><Option>x</Option></Canvas>"#).contains("only goes inside <Select>"));
+    assert!(err(r#"<Canvas><Select><Text>x</Text></Select></Canvas>"#).contains("only <Option>"));
+    assert!(err(r#"<Canvas><Select>loose</Select></Canvas>"#).contains("each choice is an <Option>"));
+    assert!(err(r#"<Canvas><Switch on="maybe"/></Canvas>"#).contains("true or false"));
+    assert!(err(r#"<Canvas><Stack on="true"/></Canvas>"#).contains("doesn't apply"));
+    assert!(err(r#"<Canvas><Stack selected="1"/></Canvas>"#).contains("doesn't apply"));
+    assert!(err(r#"<Canvas><Switch><Text>x</Text></Switch></Canvas>"#).contains("can't contain"));
+    assert!(err(r#"<Canvas><Stack scale="0"/></Canvas>"#).contains("more than 0"));
+}
+
+#[test]
+fn scale_works_as_an_attribute_a_state_and_a_keyframe() {
+    let mut canvas = canvas_from(
+        r##"<Canvas>
+            <Animation name="pop" duration="1s" easing="linear" fill="both">
+                <Keyframe at="from" scale="0.5"/>
+                <Keyframe at="to" scale="1"/>
+            </Animation>
+            <Stack id="a" width="100" height="40" background="#ffffff" scale="2"/>
+            <Stack id="b" width="100" height="40" background="#ffffff" transition="0s" hover:scale="1.5" hover:shadow="0 2 4 #000000"/>
+            <Stack id="c" width="100" height="40" background="#ffffff" animation="pop"/>
+        </Canvas>"##,
+    );
+    assert_eq!(canvas.root.find("a").unwrap().rect.w, 200, "an attribute");
+    let b = canvas.root.find("b").unwrap().rect;
+    move_mouse(&mut canvas, (b.x + 5) as f32, (b.y + 5) as f32);
+    assert_eq!(canvas.root.find("b").unwrap().rect.w, 150, "a state");
+    // A keyframe: halfway through, the element is 75 wide (0.5 to 1.0 of 100).
+    canvas.set_time(0.5);
+    canvas.draw();
+    assert_eq!(canvas.root.find("c").unwrap().rect.w, 75, "a keyframe");
+    assert!(Canvas::new().load_xml(r#"<Canvas><Animation name="a"><Keyframe at="0" scale="-1"/></Animation></Canvas>"#, Path::new(".")).is_err());
 }

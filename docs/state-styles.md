@@ -59,6 +59,9 @@ The older spelling `background:hover` is kept on purpose; the XML-style `prop:ke
 | `font_weight` | | 1-1000 | layout |
 | `opacity` | | 0 to 1, or a percentage | paint-only |
 | `translate_x`, `translate_y` | `translateX`, `translateY` | pixels (may be fractional or negative) | paint-only |
+| `scale` | | factor above 0 (`1.05` or `105%`) | paint-only |
+| `shadow`, `gradient` | | as in [XML](XML.md); `none` removes one | paint-only, switches (doesn't fade) |
+| `text_align` | `textAlign` | left, center, right | layout, switches |
 | `cursor` | | cursor name (no states) | see [Input](input.md#cursors) |
 
 **Colors:** `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)`, `rgba(r, g, b, a)` or `transparent`.

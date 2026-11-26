@@ -102,6 +102,9 @@ A file whose root is not `<Canvas>` is one element; it is added to the canvas as
 | `<RichText>` | `<Span>`s and text | Text in runs that look different (color, weight, italic, underline, strikethrough), wrapped together as one piece. |
 | `<Image>` | nothing | A PNG or JPEG file (`src`). With one of `width`/`height` the other keeps the image's proportions. |
 | `<Input>` | nothing | A field the user types into: one line, several, or a number. |
+| `<Switch>` | nothing | A pill that is on or off. Clicking flips it and slides its knob across. `background` is the track when off, `accent` when on, `foreground` the knob; it is 44 by 24 unless it has a size. |
+| `<Select>` | `<Option>`s | Shows the picked option, and opens to show all of them when clicked; clicking an option picks it, and a press anywhere else closes it. Give it a `width` so it keeps one size as the pick changes. |
+| `<Option>` | text | One choice in a Select: Text with room around it, lighter under the cursor. Style it like any Text (`fontWeight`, `foreground`...). |
 
 And, directly inside `<Canvas>` (they are *definitions*, not elements, so they take no room):
 
@@ -115,7 +118,20 @@ Element names are not case-sensitive. **Attribute names are exact** (`fontSize`,
 `padding:x` unambiguous. The one exception is the style system's own properties (see [States](#states)), which are
 found however they are spelled: `border_width`, `border-width` and `borderWidth` are the same.
 
-`<Switch>` and `<Select>` (listed in earlier versions of the README) are not implemented yet.
+A Switch and a Select are Stacks with a little behavior (they lay out and draw like any other, so every style applies):
+
+```xml
+<Switch id="sound" on="true" accent="#22c55e"/>
+<Select id="quality" width="140" selected="1">
+    <Option>Low</Option>
+    <Option>Medium</Option>
+    <Option>High</Option>
+</Select>
+```
+
+From code: `element.IsSwitchOn()`, `SetSwitchOn(bool)`, `SelectedIndex()`, `SetSelectedIndex(i)`, `AddOption("...")`, and
+`WidgetChanged()`, which is true for the one draw after the user flipped the switch or picked a different option (like
+`WasClicked()`). `canvas->Find("quality")->SelectedIndex()` reads the pick.
 
 ### Text
 
@@ -237,19 +253,21 @@ unless a child sets its own (or `inherit`s explicitly to undo a theme's).
 | `wrapMarker` | text | — | Input | Dimmed text drawn at the start of each row that carries on from the one above, such as `↳`. |
 | `selectionColor` | color | `#3390ff73` | Input | The color behind selected text. |
 | `value` | text | — | Input | What the input starts out containing. Text it wouldn't accept for its `kind` is dropped. |
+| `on` | `true` or `false` | `false` | Switch | Whether the switch starts out on. Clicking it flips it, and the program reads it with `Element::SwitchOn()`. |
+| `selected` | whole number | `0` | Select | Which option (counting from 0) is picked to start with. Clicking the select opens it, and clicking an option picks it. |
 
 ### Layout
 
 | Attribute | Value | Default | Applies to | What it does |
 |---|---|---|---|---|
-| `orientation` | `vertical`, `horizontal` | `vertical` | Stack, Button | Which way a Stack or Button puts its children: one under the other, or side by side. |
-| `gap` | px (0 or more) | `0` | Stack, Button | The space between the children of a stack, in pixels. |
-| `alignItems` | `start`, `center`, `end` | `start` | Stack, Button | Where a stack puts its children in the room left over, on both axes (see `alignItems:x` and `alignItems:y`). |
-| `alignItems:x` | `left`, `center`, `right` | `start` | Stack, Button | Where a stack puts its children horizontally: `start` (or `left`), `center` or `end` (or `right`). |
-| `alignItems:y` | `top`, `center`, `bottom` | `start` | Stack, Button | Where a stack puts its children vertically: `start` (or `top`), `center` or `end` (or `bottom`). |
+| `orientation` | `vertical`, `horizontal` | `vertical` | Stack, Button, Select | Which way a Stack or Button puts its children: one under the other, or side by side. |
+| `gap` | px (0 or more) | `0` | Stack, Button, Select | The space between the children of a stack, in pixels. |
+| `alignItems` | `start`, `center`, `end` | `start` | Stack, Button, Select | Where a stack puts its children in the room left over, on both axes (see `alignItems:x` and `alignItems:y`). |
+| `alignItems:x` | `left`, `center`, `right` | `start` | Stack, Button, Select | Where a stack puts its children horizontally: `start` (or `left`), `center` or `end` (or `right`). |
+| `alignItems:y` | `top`, `center`, `bottom` | `start` | Stack, Button, Select | Where a stack puts its children vertically: `start` (or `top`), `center` or `end` (or `bottom`). |
 | `alignSelf` | `auto`, `start`, `center`, `end` | `auto` | every element | Where this element goes across its parent stack, in place of the stack's `alignItems`. `auto` goes with the stack. |
-| `overflow` | `visible`, `hidden`, `scroll` | `visible` | Stack, Button | What happens to children that don't fit: `visible` draws them outside, `hidden` cuts them off, `scroll` cuts them off and lets the mouse wheel scroll them into view (the element needs a size on that axis). |
-| `stickToEnd` | `true` or `false` | `false` | Stack, Button | For a scrolling element: stay scrolled to the end as content is added, as a chat log does. |
+| `overflow` | `visible`, `hidden`, `scroll` | `visible` | Stack, Button, Select | What happens to children that don't fit: `visible` draws them outside, `hidden` cuts them off, `scroll` cuts them off and lets the mouse wheel scroll them into view (the element needs a size on that axis). |
+| `stickToEnd` | `true` or `false` | `false` | Stack, Button, Select | For a scrolling element: stay scrolled to the end as content is added, as a chat log does. |
 
 ### Size
 
@@ -302,6 +320,7 @@ unless a child sets its own (or `inherit`s explicitly to undo a theme's).
 
 | Attribute | Value | Default | Applies to | What it does |
 |---|---|---|---|---|
+| `accent` | color | `#3b82f6` | Switch | The color of a switch's track while it is on. The `background` is the track while it is off, and the `foreground` is the knob. |
 | `background` | color | `transparent` | every element | The color behind the element; on `<Canvas>` it is the color of the whole canvas. |
 | `background:hover` | color | — | every element | What the background is while the cursor is over the element. `none` turns it off. It fades if the element has a `transition`. |
 | `background:pressed` | color | — | every element | What the background is while the left button is down on the element (it takes the hover color if there is none). `none` turns it off. |
@@ -331,6 +350,7 @@ unless a child sets its own (or `inherit`s explicitly to undo a theme's).
 | `opacity` | 0 to 1, or a percentage | `1` | every element | How see-through the element and everything in it is: 1 (or 100%) is as drawn, 0 is invisible. It fades with `transition`. An invisible element still takes room and gets input. |
 | `translateX` | number | `0` | every element | Moves the element and what is in it this many pixels to the right when it is drawn, without changing the room it takes. It moves with `transition`. |
 | `translateY` | number | `0` | every element | Moves the element and what is in it this many pixels down when it is drawn, without changing the room it takes. It moves with `transition`. |
+| `scale` | number | `1` | every element | Makes the element and everything in it this many times as big when it is drawn (`1.1` or `110%`), about its center, without changing the room it takes. Text scales with it, and the mouse follows it. It moves with `transition`, and can be a state (`hover:scale` set to `1.05`) or a keyframe. |
 | `shadow` | `x y blur spread color` | `none` | every element | A soft shadow behind the box: `x y blur spread color`, where the spread and color are optional, like `0 4 12 #00000066`. `none` removes it. It is drawn behind the element, so give the element an opaque background. |
 | `shadow:x` | whole number | `0` | every element | How far right the shadow is moved. |
 | `shadow:y` | whole number | `0` | every element | How far down the shadow is moved. |
@@ -582,6 +602,14 @@ Move the element and everything in it by that many pixels when it is drawn, **wi
 where its siblings go**. The mouse follows it (what you see is what you click). They move smoothly with `transition`,
 and keyframes can animate them, which makes them the right tool for slide-in and shake effects.
 
+### `scale`
+
+`scale="1.1"` (or `110%`) draws the element and everything in it that many times as big, about its center, **without changing the
+room it takes**. Text is drawn at the larger size, borders stay at least a pixel, and the mouse finds the element where it is
+drawn. It fades with `transition`, can be a state (`hover:scale="1.05"` is the classic "pop" on a button) and a keyframe
+(`<Keyframe at="from" scale="0.8"/>`). There is no `rotate`: that needs a renderer that can draw tilted boxes. A scaled
+Input still places its caret for a click as if it were not scaled.
+
 ### Corners
 
 `cornerRadius="12"` rounds every corner; `cornerRadius="12 12 0 0"` is top-left, top-right, bottom-right, bottom-left
@@ -622,8 +650,9 @@ after the property, in either order, and combine several:
 ```
 
 The properties that can depend on a state are `background`, `borderColor`, `foreground`, `cornerRadius`, `borderWidth`,
-`padding`, `margin`, `gap`, `width`, `height`, `fontSize`, `fontWeight`, `opacity`, `translateX` and `translateY`. They fade
-with the element's `transition` (`width` and `height` change at once). A rule that needs more states beats one that needs
+`padding`, `margin`, `gap`, `width`, `height`, `fontSize`, `fontWeight`, `opacity`, `translateX`, `translateY` and `scale`, which
+fade with the element's `transition` (`width` and `height` change at once), and `shadow`, `gradient` and `textAlign`, which switch
+when the state does (`hover:shadow="0 6 16 #00000066"`, or `none` to take one away). A rule that needs more states beats one that needs
 fewer, and among equals the later one wins; `unset` removes a property from a state's rule.
 
 Colors, radius, border width, opacity and translation are *paint-only*: they never move anything. (A border always draws
@@ -931,16 +960,17 @@ rules into one, and renumbers nothing: what the editor writes is what loads.
 
 ## Limits and what is not here yet
 
-- `<Switch>` and `<Select>` elements are not implemented.
+- A Select opens in place (it pushes what is below it down) instead of floating over it, because there are no overlay layers yet.
+  A Switch and a Select don't take keyboard focus.
 - Opacity is applied to each thing drawn, not to the finished group (see [Opacity, movement and effects](#opacity-movement-and-effects)).
-- `transition` doesn't cover sizes, shadows or gradients; keyframes don't animate them either, and there is no
-  `scale` or `rotate`.
+- `transition` doesn't cover sizes, shadows or gradients (they change at once); keyframes don't animate them either, and there is
+  no `rotate`.
 - States (`hover:`, `active:`, `focus:`) exist for the properties listed under [States](#states), not for everything (not
-  shadows, gradients, anchors or text alignment yet). Other changes come from code or an animation.
+  anchors, position or colors of a Switch's knob). Other changes come from code or an animation.
 - Anchors target siblings, `parent` and `screen`, not an element elsewhere in the tree.
 - The built-in Sans and Mono have a regular and a bold face, so `fontWeight` is bold from 600 up in them. Families you load
   can have any number of weights (see `docs/fonts.md`), and the closest weight is used.
-- Gradients have two colors and are linear.
+- Gradients have two colors and are linear. (A third stop would not fit the draw command a GPU renderer already reads.)
 - Texture-based drawing (`Canvas::Draw`) draws every pixel on the CPU; for big canvases use the GPU path
   (`BuildDrawData`), which carries everything above.
 - Per-corner radii are drawn exactly by the CPU rasterizer. A GPU renderer that draws one radius per box uses the

@@ -32,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 9;
+pub const ABI_VERSION: u32 = 10;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -411,6 +411,76 @@ pub unsafe extern "C" fn pincel_element_add_stack(parent: u64, vertical: bool) -
             Orientation::Horizontal
         }),
     )
+}
+
+/// Adds a Switch (a pill that slides a knob when clicked), on or off to start with. Returns the new child, or 0 if
+/// `parent` doesn't exist.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_add_switch(parent: u64, on: bool) -> u64 {
+    add(parent, Element::switch(on))
+}
+
+/// Adds a Select with `count` options (NUL-terminated UTF-8, copied), `selected` of them picked to start with. More can be
+/// added with `pincel_element_add_option`. Returns the new child, or 0 if `parent` doesn't exist.
+///
+/// # Safety
+/// `options` must point at `count` valid NUL-terminated strings, unless `count` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_add_select(parent: u64, options: *const *const c_char, count: u32, selected: u32) -> u64 {
+    let texts: Vec<String> = (0..count as usize).map(|i| string(*options.add(i))).collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    add(parent, Element::select(&refs, selected as usize))
+}
+
+/// Adds one more option to a Select. Returns the new option (Text), or 0 if `select` isn't a Select.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_add_option(select: u64, text: *const c_char) -> u64 {
+    let Some(el) = element(select) else { return 0 };
+    if !matches!(el.widget, crate::element::Widget::Select(_)) {
+        set_last_error("that element isn't a Select");
+        return 0;
+    }
+    let id = id_of(el.add_child(Element::select_option(&string(text))));
+    el.sync_options();
+    id
+}
+
+/// Whether a Switch is on (false for anything else).
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_switch_on(el: u64) -> bool {
+    element(el).is_some_and(|e| e.switch_on())
+}
+
+/// Turns a Switch on or off (it slides there). Returns false for anything else.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_switch(el: u64, on: bool) -> bool {
+    element(el).is_some_and(|e| e.set_switch(on))
+}
+
+/// Which option of a Select is picked, counting from 0, or -1 for anything that isn't a Select.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_selected(el: u64) -> i32 {
+    element(el).and_then(|e| e.selected()).map_or(-1, |i| i as i32)
+}
+
+/// Picks an option of a Select (and closes it). Returns false for anything else, or an option that isn't there.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_selected(el: u64, index: u32) -> bool {
+    element(el).is_some_and(|e| e.set_selected(index as usize))
+}
+
+/// Whether the user just flipped this Switch or picked a different option of this Select. True for one draw.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_widget_changed(el: u64) -> bool {
+    element(el).is_some_and(|e| e.widget_changed())
+}
+
+/// How many times as big the element is drawn, about its center (1 is as laid out), without changing the room it takes.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_scale(el: u64, scale: f32) {
+    if let Some(el) = element(el) {
+        set(&mut el.style.scale, if scale.is_finite() && scale > 0.0 { scale } else { 1.0 });
+    }
 }
 
 /// Adds a Button, a clickable container with a look of its own. `vertical` is true to stack its children
@@ -2187,5 +2257,40 @@ mod tests {
         assert!(schema.starts_with("{\"version\":1") && schema.contains("\"name\":\"cornerRadius\""));
         assert_eq!(pincel_markup_schema_json(), pincel_markup_schema_json(), "one copy for the life of the program");
     }
-}
 
+    // ---- Switch, Select and scale.
+
+    #[test]
+    fn a_switch_and_a_select_can_be_made_read_and_set_from_c() {
+        unsafe {
+            let canvas = pincel_canvas_new();
+            pincel_canvas_set_size(canvas, 200, 100);
+            let root = pincel_canvas_root(canvas);
+            let sw = pincel_element_add_switch(root, true);
+            assert!(pincel_element_switch_on(sw));
+            assert!(pincel_element_set_switch(sw, false) && !pincel_element_switch_on(sw));
+
+            let (a, b) = (c("One"), c("Two"));
+            let options = [a.as_ptr(), b.as_ptr()];
+            let select = pincel_element_add_select(root, options.as_ptr(), 2, 1);
+            assert_eq!(pincel_element_selected(select), 1);
+            assert!(pincel_element_set_selected(select, 0) && !pincel_element_set_selected(select, 5));
+            let extra = pincel_element_add_option(select, c("Three").as_ptr());
+            assert_ne!(extra, 0);
+            assert!(pincel_element_set_selected(select, 2));
+            assert_eq!(pincel_element_selected(select), 2);
+
+            // Neither is the other, and a stack is neither.
+            assert!(!pincel_element_switch_on(select) && !pincel_element_set_switch(select, true));
+            assert_eq!(pincel_element_selected(sw), -1);
+            assert_eq!(pincel_element_add_option(sw, c("x").as_ptr()), 0);
+            assert!(last_error().contains("isn't a Select"));
+            assert!(!pincel_element_widget_changed(sw));
+            pincel_element_set_scale(sw, 2.0);
+            assert_eq!(element(sw).unwrap().style.scale, 2.0);
+            pincel_element_set_scale(sw, -1.0);
+            assert_eq!(element(sw).unwrap().style.scale, 1.0, "nonsense means no scaling");
+            pincel_canvas_free(canvas);
+        }
+    }
+}

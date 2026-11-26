@@ -54,6 +54,8 @@ pub fn set_attribute_from_table(el: &mut crate::element::Element, name: &str, va
 fn set_attribute_with(el: &mut crate::element::Element, name: &str, value: &str, base_dir: &Path, table_only: bool) -> Result<(), String> {
     use crate::element::ElementKind;
     let kinds = match el.kind {
+        ElementKind::Stack(_) if matches!(el.widget, crate::element::Widget::Switch(_)) => attrs::SWITCH,
+        ElementKind::Stack(_) if matches!(el.widget, crate::element::Widget::Select(_)) => attrs::SELECT,
         ElementKind::Stack(_) => attrs::STACK,
         ElementKind::Button(_) => attrs::BUTTON,
         ElementKind::Text(_) => attrs::TEXT,
@@ -87,6 +89,9 @@ const TAGS: &[TagInfo] = &[
     TagInfo { tag: "Row", kinds: attrs::STACK, contains: "elements", doc: "A Stack that is horizontal by default.", own: &[] },
     TagInfo { tag: "Column", kinds: attrs::STACK, contains: "elements", doc: "Another name for a vertical Stack.", own: &[] },
     TagInfo { tag: "Button", kinds: attrs::BUTTON, contains: "elements or text", doc: "A clickable container with a look of its own (rounded, lighter under the cursor, darker while pressed). Text written inside becomes its label.", own: &[] },
+    TagInfo { tag: "Switch", kinds: attrs::SWITCH, contains: "nothing", doc: "A pill that is on or off. Clicking flips it and slides its knob across. `background` is the track when off, `accent` when on, `foreground` the knob; it is 44 by 24 unless it has a size.", own: &[] },
+    TagInfo { tag: "Select", kinds: attrs::SELECT, contains: "Option elements", doc: "Shows the picked option, and opens to show all of them when clicked (give it a `width` so it keeps one size). Clicking an option picks it; a press anywhere else closes it.", own: &[] },
+    TagInfo { tag: "Option", kinds: attrs::TEXT, contains: "text", doc: "One choice in a Select: Text with room around it, lighter under the cursor.", own: &[] },
     TagInfo { tag: "Text", kinds: attrs::TEXT, contains: "text", doc: "Text in the inherited font, wrapped to the room it has.", own: &[] },
     TagInfo { tag: "RichText", kinds: attrs::RICH, contains: "Span elements and text", doc: "Text in runs that look different, wrapped together as one piece of text.", own: &[] },
     TagInfo { tag: "Image", kinds: attrs::IMAGE, contains: "nothing", doc: "A PNG or JPEG file drawn into the element's box.", own: &[] },
@@ -96,12 +101,12 @@ const TAGS: &[TagInfo] = &[
     TagInfo { tag: "Class", kinds: 0, contains: "nothing", doc: "A named style rule, inside a Theme. Its other attributes are the style.", own: &[("name", "What an element puts in `classes` to use it."), ("for", "Only applies to elements of this name, when set.")] },
     TagInfo { tag: "Var", kinds: 0, contains: "nothing", doc: "A named value, used as `$name` in any attribute value. Goes directly inside Canvas (or a Theme).", own: &[("name", "Letters, digits and `_`."), ("value", "What `$name` is replaced with. It can use earlier variables.")] },
     TagInfo { tag: "Animation", kinds: 0, contains: "Keyframe elements", doc: "A named keyframe animation, played by an element's `animation`. Goes directly inside Canvas (or a Theme).", own: &[("name", "What `animation` refers to it by."), ("duration", "How long one run takes (the default for elements that don't say)."), ("delay", "How long to wait before starting."), ("easing", "The easing between keyframes."), ("iterations", "How many runs, or `infinite`."), ("direction", "normal, reverse, alternate or alternate-reverse."), ("fill", "none, forwards, backwards or both.")] },
-    TagInfo { tag: "Keyframe", kinds: 0, contains: "nothing", doc: "How an element looks at a point in an Animation.", own: &[("at", "Where in the run: `0%` to `100%`, `from` or `to`."), ("opacity", "The opacity at that point."), ("translateX", "How far right, in pixels."), ("translateY", "How far down, in pixels."), ("background", "The background color."), ("borderColor", "The border color."), ("foreground", "The text color.")] },
+    TagInfo { tag: "Keyframe", kinds: 0, contains: "nothing", doc: "How an element looks at a point in an Animation.", own: &[("at", "Where in the run: `0%` to `100%`, `from` or `to`."), ("opacity", "The opacity at that point."), ("translateX", "How far right, in pixels."), ("translateY", "How far down, in pixels."), ("scale", "How many times as big."), ("background", "The background color."), ("borderColor", "The border color."), ("foreground", "The text color.")] },
 ];
 
 /// The properties a state (`hover:`, `active:`, `focus:`) can change, written as in a layout (`hover:opacity="0.8"` or
 /// `opacity:hover="0.8"`). They are the ones the style system supports; see `docs/state-styles.md`.
-pub const STATE_PROPERTIES: &[&str] = &["background", "borderColor", "foreground", "cornerRadius", "borderWidth", "padding", "margin", "gap", "width", "height", "fontSize", "fontWeight", "opacity", "translateX", "translateY"];
+pub const STATE_PROPERTIES: &[&str] = &["background", "borderColor", "foreground", "cornerRadius", "borderWidth", "padding", "margin", "gap", "width", "height", "fontSize", "fontWeight", "opacity", "translateX", "translateY", "scale", "shadow", "gradient", "textAlign"];
 
 fn json_string(out: &mut String, text: &str) {
     out.push('"');
@@ -257,7 +262,8 @@ mod tests {
             assert!(schema.contains(&format!("\"tag\":\"{}\"", tag.tag)), "{}", tag.tag);
         }
         assert!(schema.contains("\"type\":\"enum:vertical|horizontal\""));
-        assert!(schema.contains("\"appliesTo\":[\"Text\"]") || schema.contains("\"appliesTo\":[\"Text\","));
+        assert!(schema.contains("\"tag\":\"Switch\"") && schema.contains("\"tag\":\"Select\"") && schema.contains("\"tag\":\"Option\""));
+        assert!(schema.contains("\"scale\""), "the state properties include scale");
     }
 
     #[test]

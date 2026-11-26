@@ -24,7 +24,8 @@ Pincel provides the following built-in Elements:
 - `Button`: A clickable container, such as a button that sends you to another page. It looks like a button already (rounded, lighter under the cursor, darker while pressed), and you read clicks with `WasClicked()`.
 - `Input`: An interactable element that allows users to type text or numbers in one or more lines.
 
-`Switch` (toggles between ON and OFF) and `Select` (picks from multiple options) are planned, but not implemented yet.
+- `Switch`: A pill that toggles between ON and OFF when clicked, sliding its knob across.
+- `Select`: Shows the picked option, and opens to show all of them when clicked. Its choices are `Option` elements.
 
 Elements are stored in heap memory as a tree, like this:
 ```text

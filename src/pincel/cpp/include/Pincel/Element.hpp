@@ -47,6 +47,30 @@ public:
 	/// Adds a Stack as a child of this element and returns it.
 	Element AddStack(Orientation orientation = Orientation::Vertical);
 
+	/// Adds a Switch: a pill that slides a knob between off and on when it is clicked. It is a Stack with a look of its own,
+	/// so every style applies: the background is the track when off, SetStyle("accent", ...) the track when on, and the
+	/// foreground the knob. Read it with IsSwitchOn() (and WidgetChanged() for the frame it was flipped).
+	Element AddSwitch(bool on = false);
+
+	/// Adds a Select: it shows the picked option, and opens to show all of them when clicked. Clicking an option picks it,
+	/// and a press anywhere else closes it. Give it a width (SetSize) so it keeps one size as the pick changes. Read the pick
+	/// with SelectedIndex(). Options are Text elements, which can be styled like any other.
+	Element AddSelect(const std::vector<std::string>& options, std::size_t selected = 0);
+
+	/// Adds one more option to a Select, and returns it. An invalid handle if this isn't a Select.
+	Element AddOption(const std::string& text);
+
+	/// Whether a Switch is on. False for anything else.
+	bool IsSwitchOn() const;
+	/// Turns a Switch on or off (it slides there). Returns false for anything else.
+	bool SetSwitchOn(bool on);
+	/// The picked option of a Select, counting from 0. Nothing for anything else.
+	std::optional<std::size_t> SelectedIndex() const;
+	/// Picks an option of a Select, and closes it. Returns false for anything else, or an option that isn't there.
+	bool SetSelectedIndex(std::size_t index);
+	/// True for one draw after the user flipped this Switch or picked a different option of this Select.
+	bool WidgetChanged() const;
+
 	/// Adds a Button, a clickable container, and returns it. It looks like a button already (rounded, and lighter
 	/// under the cursor and darker while pressed, with a short fade), and holds whatever you add to it, usually Text.
 	/// A row by default, so an image and a label sit side by side. Know it was clicked with WasClicked(). Restyle it
@@ -175,6 +199,10 @@ public:
 	/// input; use SetVisible() to remove it). It multiplies the alpha of everything drawn inside, and fades with
 	/// SetTransition(). Cheap enough to set every frame.
 	Element& SetOpacity(float opacity);
+
+	/// Makes the element and what is in it this many times as big when it is drawn (1 is as laid out), about its center,
+	/// without changing the room it takes. Text scales with it and the mouse follows it. Moves with SetTransition().
+	Element& SetScale(float scale);
 
 	/// Moves the element, and what is in it, by (x, y) pixels when it is drawn, without changing the room it takes or
 	/// where its siblings go. The mouse follows it. Moves with SetTransition().

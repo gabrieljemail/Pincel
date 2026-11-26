@@ -30,6 +30,34 @@ static std::optional<Element> ValidOrNothing(PincelElement id) {
 
 bool Element::IsValid() const { return pincel_element_exists(id); }
 
+Element Element::AddSwitch(bool on) { return Element(pincel_element_add_switch(id, on)); }
+
+Element Element::AddSelect(const std::vector<std::string>& options, std::size_t selected) {
+	std::vector<const char*> texts;
+	texts.reserve(options.size());
+	for (const std::string& option : options) texts.push_back(option.c_str());
+	return Element(pincel_element_add_select(id, texts.data(), static_cast<std::uint32_t>(texts.size()), static_cast<std::uint32_t>(selected)));
+}
+
+Element Element::AddOption(const std::string& text) { return Element(pincel_element_add_option(id, text.c_str())); }
+
+bool Element::IsSwitchOn() const { return pincel_element_switch_on(id); }
+bool Element::SetSwitchOn(bool on) { return pincel_element_set_switch(id, on); }
+
+std::optional<std::size_t> Element::SelectedIndex() const {
+	const std::int32_t index = pincel_element_selected(id);
+	if (index < 0) return std::nullopt;
+	return static_cast<std::size_t>(index);
+}
+
+bool Element::SetSelectedIndex(std::size_t index) { return pincel_element_set_selected(id, static_cast<std::uint32_t>(index)); }
+bool Element::WidgetChanged() const { return pincel_element_widget_changed(id); }
+
+Element& Element::SetScale(float scale) {
+	pincel_element_set_scale(id, scale);
+	return *this;
+}
+
 Element Element::AddStack(Orientation orientation) {
 	return Element(pincel_element_add_stack(id, orientation == Orientation::Vertical));
 }

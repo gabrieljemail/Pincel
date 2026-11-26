@@ -28,8 +28,8 @@ opacity, animations, shadows, gradients, percentage and weighted sizes, min/max 
 
 - [ ] **Focus and keyboard navigation.** Tab / Shift+Tab order, `tabindex`, a `focus-visible` state, focus traps for
       modals, Enter / Space to activate buttons.
-- [ ] **Overlays.** Layers for tooltips, popovers, dropdowns and modals with z-index, drawn outside parent clipping
-      (`Select` and `Menu` likely need this already).
+- [ ] **Overlays.** Layers for tooltips, popovers, dropdowns and modals with z-index, drawn outside parent clipping.
+      (`Select` exists now but opens in place, pushing content down, until this lands; `Menu` needs it.)
 - [ ] **Scrolling polish.** Scrollbars with auto-hide, overscroll, scroll anchoring. (Smooth wheel scrolling is done.)
 - [ ] **Clipboard and drag-and-drop.** Images and files on the clipboard, drag in and out, a default context menu
       (Cut / Copy / Paste).
