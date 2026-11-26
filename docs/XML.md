@@ -1,0 +1,913 @@
+# Pincel XML layouts
+
+This document describes everything an XML layout file can say, how Pincel reads it, and how each setting behaves.
+It is written for two readers: people writing layouts by hand, and the **visual editor** that will produce them, which
+is why the last part ([Building a visual editor](#building-a-visual-editor)) collects what a tool needs to know.
+
+The attribute reference in the middle of this file is generated from the table the loader itself uses, and a test
+fails if the two disagree, so it can be trusted.
+
+- [Quick start](#quick-start)
+- [Loading a layout](#loading-a-layout)
+- [Elements](#elements)
+- [Values](#values)
+- [Variables, themes and classes](#variables-themes-and-classes)
+- [Attribute reference](#attribute-reference)
+- [How layout works](#how-layout-works)
+- [Attaching elements: anchors, insets and docking](#attaching-elements-anchors-insets-and-docking)
+- [Opacity, movement and effects](#opacity-movement-and-effects)
+- [Animation](#animation)
+- [Errors](#errors)
+- [Performance](#performance)
+- [Setting things from code](#setting-things-from-code)
+- [Building a visual editor](#building-a-visual-editor)
+- [Coming from Android or CSS](#coming-from-android-or-css)
+- [Limits and what is not here yet](#limits-and-what-is-not-here-yet)
+
+## Quick start
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<Canvas background="#14161a" foreground="#e8eaed">
+	<Var name="accent" value="#3b82f6"/>
+
+	<Animation name="rise" duration="0.5s" easing="ease-out" fill="both">
+		<Keyframe at="from" opacity="0" translateY="20"/>
+		<Keyframe at="to" opacity="1" translateY="0"/>
+	</Animation>
+
+	<Theme>
+		<Button background="$accent" background:hover="#60a5fa" cornerRadius="8" padding="8 14" transition="0.12s ease-out"/>
+		<Class name="card" background="#1f2329" cornerRadius="12" padding="16" shadow="0 8 20 0 #00000099"/>
+	</Theme>
+
+	<Stack padding="20" gap="12">
+		<Stack classes="card" width="260" animation="rise">
+			<Text fontSize="20" fontWeight="bold">Hello, World!</Text>
+			<Text foreground="#8b93a1">This page was made with XML and Pincel.</Text>
+			<Button id="go"><Text>Go</Text></Button>
+			<!-- A badge attached to the card's top-right corner. -->
+			<Stack width="22" height="22" cornerRadius="11" background="#ef4444"
+			       anchor:right="parent.right" anchor:top="parent.top" margin="6"/>
+		</Stack>
+	</Stack>
+
+	<!-- A bar docked to the bottom border of the window. -->
+	<Row position="fixed" dock="bottom horizontal" height="40" padding="0 16" background="#0b0d10"/>
+</Canvas>
+```
+
+A full example that exercises most features is in `src/pincel/rust/examples/layouts/showcase.xml`. Render any layout
+to a PNG, with no window, using:
+
+```text
+cargo run --example xml_demo --no-default-features -- layouts/showcase.xml out.png 640 480 0.4
+```
+
+(The last number is the time in seconds to draw animations at.)
+
+## Loading a layout
+
+| Language | Call |
+|---|---|
+| C++ | `canvas->LoadFrom("pages/index.xml")` or `canvas->LoadFromString(xml, baseDir)`; both return `false` on failure and put the mistakes in `Pincel::LastError()` |
+| Rust | `canvas.load_xml(&xml, base_dir)` or `canvas.load_xml_file(path)`; both return `Result<(), LoadError>` |
+| C | `pincel_canvas_load_xml(canvas, bytes, len, base_dir)` or `pincel_canvas_load_xml_file(canvas, path)`; the mistakes are in `pincel_last_error()` |
+
+What loading does:
+
+- **It replaces everything.** The canvas's elements are removed and the file's are put in their place, so handles
+  (`Element`) to the old ones become invalid. Look elements up again with `canvas->Find("id")`.
+- **It is all or nothing.** If the file has any mistake, nothing in the canvas changes and *every* mistake is
+  reported with its line and column (see [Errors](#errors)). A layout that is being edited can therefore be reloaded
+  on every keystroke: a broken moment just keeps the last good picture.
+- **It keeps what the file doesn't say.** The canvas's `background` is changed only if `<Canvas>` has a
+  `background`, and the canvas size, scroll position and clipboard are never touched. Animations the file defines
+  are also registered by name for the rest of the program.
+- **Images are found relative to the file** (`LoadFrom`) or the `baseDir` you give (`LoadFromString`).
+
+A file whose root is not `<Canvas>` is one element; it is added to the canvas as it is.
+
+## Elements
+
+| Element | Holds | What it is |
+|---|---|---|
+| `<Canvas>` | elements, and definitions | The root of a file. Its attributes style the canvas: `background` is the canvas's own color (it is not drawn by the root), and everything else (`foreground`, `fontSize`, `padding`, `gap`, ...) goes on the root stack, so text attributes are inherited by every element. |
+| `<Stack>` | elements | A container that lays children out one after another, vertically by default. `orientation="horizontal"` puts them side by side. |
+| `<Row>` | elements | A Stack that is horizontal by default. |
+| `<Column>` | elements | Another name for a vertical Stack. |
+| `<Button>` | elements, or text | A clickable Stack with a look of its own: rounded, lighter under the cursor, darker while pressed, children centered, with a short fade. Text written directly inside becomes its label: `<Button>Go</Button>`. Everything about it can be restyled. Know it was clicked with `WasClicked()`. |
+| `<Text>` | text | Text in the inherited font, wrapped to the room it has. Write it between the tags or in `text`. |
+| `<RichText>` | `<Span>`s and text | Text in runs that look different (color, weight, italic, underline, strikethrough), wrapped together as one piece. |
+| `<Image>` | nothing | A PNG or JPEG file (`src`). With one of `width`/`height` the other keeps the image's proportions. |
+| `<Input>` | nothing | A field the user types into: one line, several, or a number. |
+
+And, directly inside `<Canvas>` (they are *definitions*, not elements, so they take no room):
+
+| Definition | What it is |
+|---|---|
+| `<Var name value/>` | A named value, used as `$name` in attribute values. |
+| `<Theme>` | Base styles: `<Button .../>` styles every Button, and `<Class name="card" .../>` is a style an element opts into with `classes`. |
+| `<Animation name ...>` with `<Keyframe at ...>` | A keyframe animation an element plays with `animation`. |
+
+Element names are not case-sensitive; **attribute names are** (`fontSize`, not `fontsize`), which keeps keys like
+`padding:x` unambiguous.
+
+`<Switch>` and `<Select>` (listed in earlier versions of the README) are not implemented yet.
+
+### Text
+
+```xml
+<Text>
+    Whitespace and line breaks in the text collapse into single spaces,
+    as in HTML.
+</Text>
+<Text whitespace="preserve">Keep   this&#10;exactly.</Text>
+<Text text="Or put it in an attribute."/>
+```
+
+Use the XML entities `&lt;` `&gt;` `&amp;` `&quot;` `&apos;`, or `&#10;` for a line break. A `<![CDATA[ ... ]]>`
+section is taken as it is.
+
+### Rich text
+
+```xml
+<RichText>Hello <Span foreground="#f87171" fontWeight="bold" underline="true">big</Span> <Span fontStyle="italic">world</Span>!</RichText>
+```
+
+A space between two spans is kept; at either end of the whole text it is dropped. `<Span>` takes `foreground`
+(or `color`), `fontWeight`, `fontStyle`, `underline` and `strikethrough`; it uses the element's font family and size.
+
+### Input
+
+```xml
+<Input id="name" placeholder="Your name" maxLength="24" width="220" padding="6 8" background="#262626" borderWidth="1"/>
+<Input kind="number" value="12abc"/>   <!-- starts as 12: what a number can't hold is dropped -->
+```
+
+## Values
+
+**Colors:** `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(255, 0, 0)`, `rgba(255, 0, 0, 0.5)` (alpha 0 to 1, or a
+percentage), `transparent`, and a few names (`black white red green lime blue yellow cyan magenta orange purple pink
+gray grey silver brown navy teal`). Alpha is straight (not premultiplied).
+
+**Numbers** are plain (`12`, `0.5`); a `px` after a length is allowed and means nothing more. **Times** are `0.3s`,
+`300ms`, or a bare number of seconds. **Fractions** are `0.5` or `50%`. **Angles** are degrees (`90` or `90deg`).
+
+**Booleans** are `true` or `false` (also `yes`/`no`, `on`/`off`).
+
+**Words** (`ease-in-out`, `vertical`, `semibold`) ignore case, `-` and `_`: `easeInOut` and `EASE_IN_OUT` are the same.
+
+**`none`** turns off an optional thing (`shadow="none"`, `gradient="none"`, `inset:left="none"`), and **`inherit`**
+hands a text property back to the parent (`fontSize="inherit"`), which is how a child undoes what a theme gave it.
+
+**Lists** (`padding`, `cornerRadius`, `inset`) are one to four values, in CSS's order: top right bottom left. Two
+values are vertical then horizontal.
+
+**Sizes** (`width`, `height`) are a number of pixels, a percentage, `fill`, or `auto`.
+
+## Variables, themes and classes
+
+### Variables
+
+```xml
+<Var name="accent" value="#3b82f6"/>
+<Stack background="$accent" shadow="0 4 12 $shadowColor"/>
+```
+
+`$name` is replaced anywhere inside an attribute value (not in text between tags; write `$$` for a dollar sign).
+Variables can use earlier ones, can be defined before or after the elements that use them, and a `<Var>` inside a
+`<Theme>` works the same. An unknown variable is an error.
+
+### Themes
+
+```xml
+<Theme>
+    <Button background="#0060cb" background:hover="#2282ed" cornerRadius="8" padding="8 12"/>
+    <Class name="muted" foreground="#8b93a1" fontSize="13"/>
+    <Class name="big" fontSize="30" for="Button"/>
+</Theme>
+
+<Button/>                              <!-- gets the Button rule -->
+<Button classes="big"/>                <!-- ... and the "big" class -->
+<Text classes="muted">Quiet</Text>
+```
+
+Rules are applied in this order, each over the last, so **the element's own attributes always win**:
+
+1. the theme's rules for the element's name (`<Button .../>`), in the order written;
+2. the theme's classes, in the order the element lists them in `classes` (and, for one class, its rules in the order
+   written). A `<Class for="Button">` only applies to Buttons;
+3. the element's own attributes.
+
+A theme's attributes are checked where they are written, so a typo is reported once, at the theme. Inside a theme
+the tags are styles, so they are written self-closing.
+
+Colors and sizes are *not* inherited from a parent by any attribute except the text ones: `foreground`, `fontFamily`,
+`fontSize`, `fontWeight`, `fontStyle`, `textShadow` and `textAlign` pass down to everything inside an element
+unless a child sets its own (or `inherit`s explicitly to undo a theme's).
+
+<!-- BEGIN GENERATED REFERENCE -->
+### Identity
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `id` | text | — | every element | A name for the element, which `Canvas::Find` and anchors (`@id`) use. It shouldn't contain spaces. |
+| `classes` | text | — | every element | Space-separated names of `<Class>` rules in the `<Theme>` to take styles from. Later classes win over earlier ones, and the element's own attributes win over all of them. |
+| `visible` | `true` or `false` | `true` | every element | Whether the element is shown at all. A hidden one takes no room, draws nothing and gets no input, and its animation starts over when it is shown again. |
+
+### Content
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `text` | text | — | Text | The text, as an alternative to writing it between the tags. |
+| `whitespace` | `collapse`, `preserve` | `collapse` | Text, RichText | `collapse` turns every run of spaces and line breaks in the text into one space, as HTML does. `preserve` keeps the text exactly as written. |
+| `src` | text | — | Image | The path of a PNG or JPEG file, relative to the layout file. |
+| `imageFilter` | `smooth`, `nearest` | `smooth` | Image | How the image is sampled when it isn't drawn at its own size: `smooth` for photos, `nearest` to keep pixel art crisp. |
+| `kind` | `text`, `multiline`, `number` | `text` | Input | What the input takes: one line, several lines, or a number. |
+| `placeholder` | text | — | Input | Dimmed text shown while the input is empty. |
+| `maxLength` | whole number | `0` | Input | The most characters the input takes; 0 means no limit. |
+| `wrap` | `true` or `false` | `false` | Input | Whether a line too long for the input is wrapped onto more rows instead of scrolling sideways. |
+| `wrapMarker` | text | — | Input | Dimmed text drawn at the start of each row that carries on from the one above, such as `↳`. |
+| `selectionColor` | color | `#3390ff73` | Input | The color behind selected text. |
+| `value` | text | — | Input | What the input starts out containing. Text it wouldn't accept for its `kind` is dropped. |
+
+### Layout
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `orientation` | `vertical`, `horizontal` | `vertical` | Stack, Button | Which way a Stack or Button puts its children: one under the other, or side by side. |
+| `gap` | px (0 or more) | `0` | Stack, Button | The space between the children of a stack, in pixels. |
+| `alignItems` | `start`, `center`, `end` | `start` | Stack, Button | Where a stack puts its children in the room left over, on both axes (see `alignItems:x` and `alignItems:y`). |
+| `alignItems:x` | `left`, `center`, `right` | `start` | Stack, Button | Where a stack puts its children horizontally: `start` (or `left`), `center` or `end` (or `right`). |
+| `alignItems:y` | `top`, `center`, `bottom` | `start` | Stack, Button | Where a stack puts its children vertically: `start` (or `top`), `center` or `end` (or `bottom`). |
+| `alignSelf` | `auto`, `start`, `center`, `end` | `auto` | every element | Where this element goes across its parent stack, in place of the stack's `alignItems`. `auto` goes with the stack. |
+| `overflow` | `visible`, `hidden`, `scroll` | `visible` | Stack, Button | What happens to children that don't fit: `visible` draws them outside, `hidden` cuts them off, `scroll` cuts them off and lets the mouse wheel scroll them into view (the element needs a size on that axis). |
+| `stickToEnd` | `true` or `false` | `false` | Stack, Button | For a scrolling element: stay scrolled to the end as content is added, as a chat log does. |
+
+### Size
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `width` | px, percentage, `fill` or `auto` | `auto` | every element | The width of the border box: a number of pixels, a percentage of the room in the parent (after this element's margin), `fill` for all of it (or a share of what is left, along a horizontal stack), or `auto` to fit the content. |
+| `height` | px, percentage, `fill` or `auto` | `auto` | every element | The height of the border box: a number of pixels, a percentage of the parent's height (which needs a parent with a height of its own), `fill` for all of it (or a share of what is left, along a vertical stack), or `auto` to fit the content. |
+| `minWidth` | px (0 or more) | `0` | every element | The least width the border box may have. |
+| `maxWidth` | px (0 or more) | `0` | every element | The most width the border box may have; 0 means no limit. Text wraps at it. |
+| `minHeight` | px (0 or more) | `0` | every element | The least height the border box may have. |
+| `maxHeight` | px (0 or more) | `0` | every element | The most height the border box may have; 0 means no limit. |
+| `weight` | number | `0` | every element | How the room a stack has left over along its length is shared: an element with a weight grows by its share, in proportion to the weights. 0 keeps the content's size. |
+
+### Spacing
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `margin` | 1 to 4 values (top right bottom left) | `0` | every element | margin (the space outside the border) in pixels: one value for every side, two for vertical and horizontal, or four for top, right, bottom and left, as in CSS. Replaces anything set by the parts below. |
+| `margin:base` | px (0 or more) | `0` | every element | The margin (the space outside the border) on every side that nothing more specific sets. |
+| `margin:x` | px (0 or more) | — | every element | The margin (the space outside the border) on the left and right. |
+| `margin:y` | px (0 or more) | — | every element | The margin (the space outside the border) on the top and bottom. |
+| `margin:top` | px (0 or more) | — | every element | The margin (the space outside the border) on the top. |
+| `margin:right` | px (0 or more) | — | every element | The margin (the space outside the border) on the right. |
+| `margin:bottom` | px (0 or more) | — | every element | The margin (the space outside the border) on the bottom. |
+| `margin:left` | px (0 or more) | — | every element | The margin (the space outside the border) on the left. |
+| `padding` | 1 to 4 values (top right bottom left) | `0` | every element | padding (the space between the border and the content) in pixels: one value for every side, two for vertical and horizontal, or four for top, right, bottom and left, as in CSS. Replaces anything set by the parts below. |
+| `padding:base` | px (0 or more) | `0` | every element | The padding (the space between the border and the content) on every side that nothing more specific sets. |
+| `padding:x` | px (0 or more) | — | every element | The padding (the space between the border and the content) on the left and right. |
+| `padding:y` | px (0 or more) | — | every element | The padding (the space between the border and the content) on the top and bottom. |
+| `padding:top` | px (0 or more) | — | every element | The padding (the space between the border and the content) on the top. |
+| `padding:right` | px (0 or more) | — | every element | The padding (the space between the border and the content) on the right. |
+| `padding:bottom` | px (0 or more) | — | every element | The padding (the space between the border and the content) on the bottom. |
+| `padding:left` | px (0 or more) | — | every element | The padding (the space between the border and the content) on the left. |
+
+### Border
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `borderWidth` | 1 to 4 values (top right bottom left) | `0` | every element | border width in pixels: one value for every side, two for vertical and horizontal, or four for top, right, bottom and left, as in CSS. Replaces anything set by the parts below. |
+| `borderWidth:base` | px (0 or more) | `0` | every element | The border width on every side that nothing more specific sets. |
+| `borderWidth:x` | px (0 or more) | — | every element | The border width on the left and right. |
+| `borderWidth:y` | px (0 or more) | — | every element | The border width on the top and bottom. |
+| `borderWidth:top` | px (0 or more) | — | every element | The border width on the top. |
+| `borderWidth:right` | px (0 or more) | — | every element | The border width on the right. |
+| `borderWidth:bottom` | px (0 or more) | — | every element | The border width on the bottom. |
+| `borderWidth:left` | px (0 or more) | — | every element | The border width on the left. |
+| `borderColor` | color | `#000000` | every element | The color of the border. |
+
+### Colors
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `background` | color | `transparent` | every element | The color behind the element; on `<Canvas>` it is the color of the whole canvas. |
+| `background:hover` | color | — | every element | What the background is while the cursor is over the element. `none` turns it off. It fades if the element has a `transition`. |
+| `background:pressed` | color | — | every element | What the background is while the left button is down on the element (it takes the hover color if there is none). `none` turns it off. |
+| `gradient` | `from to angle` | — | every element | A two-color gradient in place of the background: `from to angle`, the angle (CSS's: 0 runs up, 90 to the right, 180 down) being optional. `none` removes it. |
+| `gradient:from` | color | — | every element | The color the gradient starts with. |
+| `gradient:to` | color | — | every element | The color the gradient ends with. |
+| `gradient:angle` | degrees | `180` | every element | The direction of the gradient in degrees: 0 runs up, 90 to the right, 180 down, 270 to the left. |
+
+### Shape
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `cornerRadius` | 1 to 4 px values (top-left top-right bottom-right bottom-left) | `0` | every element | How round the corners are, in pixels: one value, or two (top-left and bottom-right, then the others), or four (top-left, top-right, bottom-right, bottom-left). Radii that don't fit are scaled down together, so a big one makes a pill or a circle. |
+| `cornerRadius:topLeft` | px (0 or more) | — | every element | The radius of the top-left corner. |
+| `cornerRadius:topRight` | px (0 or more) | — | every element | The radius of the top-right corner. |
+| `cornerRadius:bottomRight` | px (0 or more) | — | every element | The radius of the bottom-right corner. |
+| `cornerRadius:bottomLeft` | px (0 or more) | — | every element | The radius of the bottom-left corner. |
+| `cornerRadius:top` | px (0 or more) | — | every element | The radius of both top corners. |
+| `cornerRadius:bottom` | px (0 or more) | — | every element | The radius of both bottom corners. |
+| `cornerRadius:left` | px (0 or more) | — | every element | The radius of both left corners. |
+| `cornerRadius:right` | px (0 or more) | — | every element | The radius of both right corners. |
+
+### Effects
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `opacity` | 0 to 1, or a percentage | `1` | every element | How see-through the element and everything in it is: 1 (or 100%) is as drawn, 0 is invisible. It fades with `transition`. An invisible element still takes room and gets input. |
+| `translateX` | number | `0` | every element | Moves the element and what is in it this many pixels to the right when it is drawn, without changing the room it takes. It moves with `transition`. |
+| `translateY` | number | `0` | every element | Moves the element and what is in it this many pixels down when it is drawn, without changing the room it takes. It moves with `transition`. |
+| `shadow` | `x y blur spread color` | `none` | every element | A soft shadow behind the box: `x y blur spread color`, where the spread and color are optional, like `0 4 12 #00000066`. `none` removes it. It is drawn behind the element, so give the element an opaque background. |
+| `shadow:x` | whole number | `0` | every element | How far right the shadow is moved. |
+| `shadow:y` | whole number | `0` | every element | How far down the shadow is moved. |
+| `shadow:blur` | px (0 or more) | `0` | every element | How far the shadow fades out past its edge, in pixels. |
+| `shadow:spread` | whole number | `0` | every element | How much bigger (or, if negative, smaller) than the box the shadow is. |
+| `shadow:color` | color | `#00000059` | every element | The color of the shadow, with its opacity in the alpha. |
+
+### Text
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `foreground` | color | `inherit` | every element | The text color, which everything inside the element inherits. `inherit` takes the parent's. |
+| `fontFamily` | text | `inherit` | every element | The font family: `sans`, `mono`, or the name of one registered with `font::register_family`. `inherit` takes the parent's. |
+| `fontSize` | px (0 or more) | `16` | every element | The size of the text in pixels. `inherit` takes the parent's. |
+| `fontWeight` | whole number | `400` | every element | How heavy the text is: a number from 100 to 900 or a word (thin, light, normal, medium, semibold, bold, black). Only a regular and a bold face are built in, so 600 and up is bold. `inherit` takes the parent's. |
+| `fontStyle` | `normal`, `italic` | `inherit` | every element | Normal or italic text. `inherit` takes the parent's. |
+| `textAlign` | `left`, `center`, `right` | `inherit` | every element | Where each line of text sits in the room its element has (which only matters when that is more than the text needs). `inherit` takes the parent's. |
+| `textShadow` | `dx dy color` | `inherit` | every element | A hard-edged copy of the text behind it: `dx dy color`. `none` turns off one that is inherited, and `inherit` takes the parent's. |
+
+### Placement
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `position` | `flow`, `absolute`, `fixed` | `flow` | every element | `flow` puts the element in its parent's stack. `absolute` takes it out, to be placed by `inset` or anchors against its parent. `fixed` is the same against the whole canvas, and it stays put as the page scrolls. An element with anchors is placed even if this says `flow`. |
+| `inset` | 1 to 4 values (top right bottom left) | `none` | every element | For a placed element: how far in from the top, right, bottom and left of what it is placed against, as in CSS (one to four values). Both sides of an axis with no size stretch the element between them. `none` clears them. |
+| `inset:top` | whole number | `none` | every element | How far in from the top. `none` clears it. |
+| `inset:right` | whole number | `none` | every element | How far in from the right. `none` clears it. |
+| `inset:bottom` | whole number | `none` | every element | How far in from the bottom. `none` clears it. |
+| `inset:left` | whole number | `none` | every element | How far in from the left. `none` clears it. |
+| `inset:centerX` | `true` or `false` | `false` | every element | Centers a placed element horizontally, whatever `inset:left` and `inset:right` say. |
+| `inset:centerY` | `true` or `false` | `false` | every element | Centers a placed element vertically, whatever `inset:top` and `inset:bottom` say. |
+| `center` | `none`, `x`, `y`, `both` | `none` | every element | Centers a placed element: `x`, `y` or `both`. |
+
+### Anchors
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `anchor` | `@id`, `parent` or `screen` | — | every element | Makes the element fill a target: all four edges against the same edges of `parent`, `screen` or `@id` (a sibling). |
+| `anchor:left` | `target` or `target.edge` | — | every element | Puts the element's left edge against an edge of a target: `parent`, `screen` or `@id`, optionally followed by `.left`, `.right` or `.centerX` (the same edge if none is named). `none` clears it. |
+| `anchor:right` | `target` or `target.edge` | — | every element | Puts the element's right edge against an edge of a target (see `anchor:left`). |
+| `anchor:top` | `target` or `target.edge` | — | every element | Puts the element's top edge against an edge of a target: `parent`, `screen` or `@id`, optionally followed by `.top`, `.bottom` or `.centerY`. |
+| `anchor:bottom` | `target` or `target.edge` | — | every element | Puts the element's bottom edge against an edge of a target (see `anchor:top`). |
+| `anchor:centerX` | `target` or `target.edge` | — | every element | Centers the element horizontally on the center of a target: `parent`, `screen` or `@id`. |
+| `anchor:centerY` | `target` or `target.edge` | — | every element | Centers the element vertically on the center of a target: `parent`, `screen` or `@id`. |
+| `anchor:biasX` | 0 to 1, or a percentage | `0.5` | every element | Where an element with a width goes between a left and a right anchor: 0 against the left one, 1 against the right, 0.5 in the middle. |
+| `anchor:biasY` | 0 to 1, or a percentage | `0.5` | every element | Where an element with a height goes between a top and a bottom anchor: 0 against the top one, 1 against the bottom, 0.5 in the middle. |
+| `below` | `@id`, `parent` or `screen` | — | every element | Puts the element's top edge against the bottom of the target (`@id`), so it sits under it. |
+| `above` | `@id`, `parent` or `screen` | — | every element | Puts the element's bottom edge against the top of the target (`@id`), so it sits over it. |
+| `rightOf` | `@id`, `parent` or `screen` | — | every element | Puts the element's left edge against the right of the target (`@id`), so it sits beside it. |
+| `leftOf` | `@id`, `parent` or `screen` | — | every element | Puts the element's right edge against the left of the target (`@id`), so it sits beside it. |
+| `dock` | side words | — | every element | Attaches the element to sides of its parent (or what `dock:to` says), in one go: any of `left`, `right`, `top`, `bottom`, `centerX`, `centerY`, `center`, `horizontal`, `vertical` and `fill`, like `dock="right vertical"` for a sidebar. |
+| `dock:to` | `@id`, `parent` or `screen` | `parent` | every element | What `dock` attaches to: `parent`, `screen` or `@id`. |
+
+### Animation
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `transition` | `time easing` | `none` | every element | Makes a change to the element's colors, opacity or translation ease in instead of jumping: a time and optionally an easing, like `0.2s ease-out`. `none` turns it off. |
+| `transition:duration` | time (`0.3s`, `300ms`) | `0s` | every element | How long a change takes, like `0.2s` or `200ms`. |
+| `transition:easing` | `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out` | `ease` | every element | How a change speeds up and slows down. |
+| `animation` | `name time easing delay count direction fill` | `none` | every element | Plays an `<Animation>`: its name, then in any order a duration, an easing, a delay, a count (or `infinite`), a direction and a fill mode, like `pop 0.3s ease-out`. It plays when the element first appears, and again each time it is shown after being hidden. `none` removes it. |
+| `animation:name` | text | — | every element | The name of the `<Animation>` to play. |
+| `animation:duration` | time (`0.3s`, `300ms`) | — | every element | How long one run takes. |
+| `animation:delay` | time (`0.3s`, `300ms`) | `0s` | every element | How long to wait before starting. |
+| `animation:iterations` | number | `1` | every element | How many runs, or `infinite`. |
+| `animation:direction` | `normal`, `reverse`, `alternate`, `alternate-reverse` | `normal` | every element | Whether runs go forwards, backwards, or alternate. |
+| `animation:easing` | `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out` | `ease` | every element | The easing between one keyframe and the next. |
+| `animation:fill` | `none`, `forwards`, `backwards`, `both` | `none` | every element | What the element looks like outside the animation's run: `forwards` keeps the last look, `backwards` has the first during the delay, `both` does both. |
+
+### Interaction
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `pointerEvents` | `auto`, `none` | `auto` | every element | `none` lets the mouse go straight through the element to what is under it (what is inside it can still be clicked), which is how a full-screen HUD leaves the game clickable. |
+<!-- END GENERATED REFERENCE -->
+
+## How layout works
+
+### The box model
+
+From outside in: **margin**, **border**, **padding**, **content**. `width` and `height` are the size of the *border
+box* (border and padding included), and `auto` (the default) takes the size from the content. Margins are outside
+that size, and are the space the element takes in its parent.
+
+`margin`, `padding` and `borderWidth` are each four numbers. Written as a list (`padding="4 8"`) the shorthand
+*replaces* everything the element had for it. The parts then adjust it, and when they disagree the more specific wins:
+`:top`/`:right`/`:bottom`/`:left`, then `:x` and `:y`, then `:base`. Setting parts one after another works as you would
+expect: `padding:base="8" padding:x="12" padding:top="2"` is top 2, right 12, bottom 8, left 12.
+
+### Sizes
+
+On each axis the size is, in order of precedence:
+
+1. **pixels** (`width="120"`);
+2. **a percentage** (`width="50%"`): that share of the parent's content box on that axis, *after* the element's own
+   margin (so `width="100%" margin="10"` fits inside the parent with 10 to spare). A percentage of the parent's
+   **height** needs a parent whose height doesn't come from its children (a pixel height, a percentage or `fill`
+   of its own, or stretched between two anchors); otherwise it is as if it were `auto`, as in CSS;
+3. **`fill`**: across a stack, the whole width (vertical stack) or height (horizontal stack, when it has a height); along a
+   stack, a share of the room left over, as if `weight="1"` (see below);
+4. **the content's size**.
+
+`minWidth`, `maxWidth`, `minHeight` and `maxHeight` then limit the result (a max of 0 means no limit, and the minimum wins
+if they disagree). Text wraps at `maxWidth`.
+
+### Sharing room along a stack: `weight` and `fill`
+
+An element with a `weight` grows, along its stack, by its share of the room left over after everything else (and the
+gaps): room × weight ÷ total weight. A `fill` along the stack counts as weight 1. This only does anything when the
+stack has a length of its own: a `<Row width="fill">` has room to share, a `<Row>` sized by its content doesn't.
+
+```xml
+<Row width="fill" gap="8">
+    <Button><Text>Back</Text></Button>
+    <Stack weight="1" height="34"/>      <!-- one share -->
+    <Stack weight="2" height="34"/>      <!-- two shares -->
+    <Button><Text>Next</Text></Button>
+</Row>
+```
+
+### Alignment
+
+`alignItems` (or `alignItems:x` and `alignItems:y`) says where a stack puts its children in the room left over: on the
+stack's length it moves the whole run (centering, or pushing to the end); across it, each child is placed in the room it
+has. `alignSelf` on a child overrides the *across* part for that child. `textAlign` places each line of a Text in the
+room its element has, which only shows when that is wider than the text (give it a `width`, or `width="fill"`).
+
+### Scrolling and clipping
+
+`overflow="hidden"` cuts children off at the element's padding box; `overflow="scroll"` also lets the mouse wheel
+scroll them (the element needs a size on that axis). `stickToEnd="true"` keeps a scrolling element at its end as
+content is added, for a chat log. The page itself also scrolls when the content is taller than the canvas. Elements
+that are placed (below) don't scroll with their parent's content, but are clipped by it.
+
+## Attaching elements: anchors, insets and docking
+
+An element is normally *in flow*: its parent's stack decides where it goes. An element can instead be **placed**, which
+takes it out of the stack (it takes no room and moves nothing) and puts it against something else, drawn over the
+elements in the flow. There are three ways to place one, and they combine.
+
+### `position` and `inset`
+
+| `position` | Placed against | Scrolls with the page? |
+|---|---|---|
+| `flow` (default) | its parent's stack | yes |
+| `absolute` | its parent's *padding box* (inside its border) | yes |
+| `fixed` | the whole canvas | no |
+
+`inset` (or `inset:left`, `:top`, `:right`, `:bottom`) says how far in from each edge of that box. The rules:
+
+- a side that is set puts that edge that far in from that side of the box;
+- both sides of an axis set, with no size on that axis, **stretches** the element between them (with a size, the left
+  or top one wins);
+- `inset:centerX` / `inset:centerY` (or `center="both"`) center it, whatever the sides say;
+- nothing set on an axis puts the element at its start.
+
+`margin` is extra space inside the inset.
+
+### Anchors
+
+Anchors attach an edge of the element to an edge of **something else**, the way Android's RelativeLayout and
+ConstraintLayout do. Any element with an anchor is placed (it is taken out of the flow even if `position` says `flow`).
+
+```xml
+<Stack id="panel" position="absolute" inset:left="40" inset:top="30" width="100" height="50"/>
+
+<!-- Attached to the right side of the panel, tops lined up -->
+<Stack width="20" height="10" anchor:left="@panel.right" anchor:top="@panel.top"/>
+<!-- Centered under it -->
+<Stack width="20" height="10" anchor:centerX="@panel" below="@panel"/>
+<!-- Stuck to the bottom-right corner of the window, 12 px in -->
+<Stack position="fixed" width="40" height="40" anchor:right="screen.right" anchor:bottom="screen.bottom" margin="0 12 12 0"/>
+```
+
+**Targets** are written:
+
+- `parent`: the element's parent, inside its border (its padding box);
+- `screen`: the canvas's visible area. A `position="fixed"` element stays there as the page scrolls; an `absolute`
+  one is placed against the screen as it is before scrolling, and scrolls with the content;
+- `@id`: a **sibling** (an element with the same parent) with that id.
+
+An **edge** can follow the target after a dot: `.left` `.right` `.centerX` for the horizontal anchors, `.top` `.bottom`
+`.centerY` for the vertical ones (`.start`, `.end` and `.center` also work for either). With no edge, it is the same edge of
+the target: `anchor:left="parent"` is `anchor:left="parent.left"`.
+
+| Attribute | Puts |
+|---|---|
+| `anchor:left`, `anchor:right` | the element's left / right edge against that edge of the target |
+| `anchor:top`, `anchor:bottom` | the element's top / bottom edge against that edge of the target |
+| `anchor:centerX`, `anchor:centerY` | the element centered on the target's center, on that axis |
+| `anchor:biasX`, `anchor:biasY` | where an element with a size goes between two anchored edges: 0 against the first, 1 against the second, 0.5 (the default) in the middle |
+| `anchor="@id"` | all four edges against the same four edges: the element fills the target |
+| `below`, `above`, `rightOf`, `leftOf` | shorthands: `below="@a"` is `anchor:top="@a.bottom"`, `above="@a"` is `anchor:bottom="@a.top"`, `rightOf="@a"` is `anchor:left="@a.right"`, `leftOf="@a"` is `anchor:right="@a.left"` |
+
+Per axis, anchors behave like insets:
+
+- one edge anchored puts that edge there, and `margin` is the gap;
+- both edges anchored, with no size on that axis, stretches the element between them;
+- both edges anchored, with a size, puts it between them at `anchor:bias*` of the way;
+- a center anchor centers it on the target, whatever the edges say.
+
+Anchors on one axis replace any `inset` on that axis; the other axis can still use its insets.
+
+Things to know:
+
+- **Order doesn't matter.** An element can be written before the sibling it is attached to; Pincel places things in the
+  order their anchors need.
+- **A sibling that is hidden, or that isn't there, means the parent.** (At load time a missing id is an error, but a
+  sibling hidden later by the program leaves the element attached to its parent instead of crashing the layout.)
+- **Loops are an error** at load time: `a` below `b` below `a` has no place to start. The message lists the loop.
+- Anchoring across `fixed` and scrolling content is not meaningful, since one moves and the other doesn't: attach
+  fixed elements to `screen`, `parent` or other fixed siblings.
+- A **screen** anchor makes the layout depend on the canvas's height, so it is laid out again when the canvas is resized
+  in either direction, not only in width.
+
+### Docking
+
+`dock` is a shorthand for attaching sides of the parent (or `dock:to`'s target) in one go: any of `left`, `right`, `top`,
+`bottom`, `centerX`, `centerY`, `center`, `horizontal` (left and right), `vertical` (top and bottom) and `fill`.
+
+```xml
+<Stack position="fixed" dock="right vertical" width="240"/>         <!-- a sidebar on the window's right border -->
+<Row position="fixed" dock="bottom horizontal" height="40"/>        <!-- a bar along the bottom -->
+<Stack position="fixed" dock="center" width="300" height="200"/>    <!-- a dialog in the middle -->
+<Stack position="fixed" dock="top right" dock:to="screen" margin="8"/>
+```
+
+With `position="absolute"` or `flow`, `dock` attaches to the parent; with `position="fixed"`, the parent is the whole canvas.
+
+## Opacity, movement and effects
+
+### `opacity`
+
+`opacity="0.5"` makes the element, and everything inside it, half as opaque. Opacities multiply down the tree
+(`0.5` inside `0.5` is `0.25`), so an element can be faded by fading its parent.
+
+- It **multiplies the alpha of everything drawn**: backgrounds, borders, gradients, shadows, text, text shadows,
+  images, carets and selections. It is applied as the draw commands are made, so drawing costs the same as without it.
+- It is applied to each thing drawn, not to the finished group. A faded element whose children overlap each
+  other (translucent over translucent) shows them through one another; for the usual case, an opaque panel
+  with text on it, the result is the same as fading the finished panel.
+- An invisible element (`opacity="0"`) **still takes room and still gets the mouse**. Use `visible="false"` to remove it.
+- It fades smoothly if the element has a `transition`.
+
+### `translateX` and `translateY`
+
+Move the element and everything in it by that many pixels when it is drawn, **without changing the room it takes or
+where its siblings go**. The mouse follows it (what you see is what you click). They move smoothly with `transition`,
+and keyframes can animate them, which makes them the right tool for slide-in and shake effects.
+
+### Corners
+
+`cornerRadius="12"` rounds every corner; `cornerRadius="12 12 0 0"` is top-left, top-right, bottom-right, bottom-left
+(two values are the diagonals, as in CSS), and `cornerRadius:topLeft` and the others set one corner (`:top`, `:bottom`,
+`:left`, `:right` set two). A corner is rounded smoothly (anti-aliased). Where neighbouring radii would overlap, all of
+them are scaled down together, so `cornerRadius="999"` makes a pill or a circle. A child that fills a rounded parent
+needs the same radii to match its corners (the inside of a border is rounded by the radius minus the border).
+
+### Shadows
+
+`shadow="0 4 12 #00000066"` is `x y blur spread color` (spread and color are optional), or use `shadow:x`, `:y`,
+`:blur`, `:spread` and `:color`. The shadow follows the rounded corners, is drawn **behind** the element and (like
+the element) is clipped by a scrolling parent.
+
+- It is made of a handful of stacked translucent boxes (at most ten) arranged to match a Gaussian blur, so it is cheap and
+  has no extra texture. Blur is clamped to 500 px.
+- Because it is *behind* the element, it also shows through a translucent background. Give a shadowed
+  element an opaque `background` for the usual look.
+
+### Gradients
+
+`gradient="#6366f1 #ec4899 120"` is `from to angle`, or use `gradient:from`, `:to` and `:angle`. The angle is CSS's: 0 runs
+bottom to top, 90 left to right, 180 (the default) top to bottom. The ends land exactly on the corners. It is drawn in
+place of the `background` (which, and `background:hover`, is ignored while there is a gradient), inside the border, and
+follows the rounded corners. Colors are mixed as premultiplied colors, so `gradient="#ff0000 transparent"` fades to
+nothing without going gray. The gradient is drawn per pixel only for the elements that have one.
+
+## Animation
+
+### Transitions
+
+`transition="0.2s ease-out"` makes a *change* to an element's **colors** (`background`, `borderColor`, `foreground`),
+**`opacity`**, **`translateX`** and **`translateY`** ease in over that time instead of jumping, whatever causes the change:
+the mouse moving over `background:hover`, the program calling `SetOpacity`, or `Set("opacity", "0")`. Changing it again halfway
+starts from what is showing, so it never jumps. Easings are `linear`, `ease` (the default), `ease-in`, `ease-out`, `ease-in-out`.
+
+Sizes, gradients and shadows don't transition yet; they change at once.
+
+### Keyframe animations
+
+```xml
+<Animation name="pop" duration="0.35s" easing="ease-out" fill="both">
+    <Keyframe at="0%"   opacity="0" translateY="16"/>
+    <Keyframe at="100%" opacity="1" translateY="0"/>
+</Animation>
+
+<Stack animation="pop"/>                       <!-- as defined -->
+<Stack animation="pop 0.6s 0.2s"/>              <!-- a different duration, and a delay -->
+<Stack animation="pulse 1s ease-in-out infinite alternate"/>
+```
+
+A `<Keyframe>` has an `at` (`0%` to `100%`, or `from`/`to`) and any of `opacity`, `translateX`, `translateY`, `background`,
+`borderColor`, `foreground`. Things a keyframe leaves out aren't animated by it; a property that is set at some points
+but not at the start or end is mixed with **the element's own value** there (so `<Keyframe at="50%" opacity="0"/>` alone
+dips from the element's opacity to 0 and back).
+
+An element's `animation` is its name followed, in any order, by:
+
+| | |
+|---|---|
+| a time | the first is the **duration**, the second the **delay** |
+| an easing | between one keyframe and the next |
+| a number, or `infinite` | how many runs (fractions stop part-way through a run) |
+| `normal` `reverse` `alternate` `alternate-reverse` | which way each run goes |
+| `none` `forwards` `backwards` `both` | the **fill**: `forwards` keeps the last look after the end, `backwards` shows the first look during the delay |
+
+or the parts, `animation:name`, `:duration`, `:delay`, `:iterations`, `:direction`, `:easing`, `:fill`. What the element doesn't
+say comes from the `<Animation>`'s own attributes, which come from these defaults: 1 second, no delay, once, normal direction,
+`ease`, no fill.
+
+**When it plays.** An animation starts when its element is first drawn *shown* (`visible`, and everything it is inside
+visible), and starts over each time it is shown again after being hidden. A host can restart one with `RestartAnimation()`.
+While it plays (including during its delay), it overrides what the style and transitions say for the properties it
+animates; when it ends, the element goes back to its style unless the fill holds the last look.
+
+**The host and the clock.** `canvas->IsAnimating()` is true while anything is animating or transitioning, so a host
+that only draws when something changed should keep drawing while it is. An `infinite` animation is always animating, so
+the host never idles; use it only where it earns that. Give the canvas your own clock with `SetTime(seconds)` (time
+that only goes forward) to pause animations with a game.
+
+## Errors
+
+Every problem in a file is reported, with its position, in the form editors understand:
+
+```text
+page.xml:2:10: `padding`: `x` isn't a number
+page.xml:2:22: unknown attribute `nope`
+page.xml:3:3: unknown element <Bogus> (the elements are Stack, Row, Column, Button, Text, RichText, Image, Input)
+page.xml:5:10: `opacity`: `3` has to be between 0 and 1 (or 0% and 100%)
+```
+
+Messages say what was expected, and misspelled attributes get a suggestion (`unknown attribute `paddin` (did you mean
+`padding`?)`). Besides bad values, the checks include: an attribute that doesn't apply to that kind of element
+(`src` on a Text); `classes` or `animation` naming something undefined; `$var`s that don't exist; text where only
+elements go; definitions in the wrong place; an anchor to a sibling that doesn't exist, to the element itself, or in a
+loop (`anchors form a loop: @a → @b → @a`); a `<Keyframe>` without an `at`; and XML that isn't well formed (a closing
+tag that doesn't match, an unquoted attribute, a duplicate attribute, an unknown entity).
+
+A file that can't be read is reported as line 0. In Rust the errors are `LoadError { file, diagnostics: Vec<Diagnostic {
+line, column, message }> }`, which prints as the lines above.
+
+## Performance
+
+- **Loading** parses the file once and builds the tree; it is proportional to the file's size. Nothing is re-parsed
+  during drawing.
+- **Layout measures each element once per pass.** Measuring an element measures everything inside it, and laying a tree
+  out used to measure each element again for every level of nesting above it. The sizes are now remembered for the length
+  of one layout pass (and forgotten at the start of the next, because the tree may have changed), which made layout about
+  three times faster for everything, animated or not.
+- **A frame where nothing changed costs almost nothing**, as before: no layout, no drawing, the same texture version.
+  Opacity, movement, gradients, shadows and anchors add nothing to that.
+- **Opacity and movement are applied when the draw commands are made** (opacity is one multiply over that element's own
+  commands, movement is a shift of where it is laid out), not as a pass over the screen or an off-screen layer, so a faded
+  or moved element draws the same number of things as an unfaded one.
+- **While something animates or transitions, the tree is laid out again each frame** (that is how colors have always
+  faded). That is cheap for a HUD or a window and noticeable for a very large tree, so animate small subtrees, and avoid
+  `animation:iterations="infinite"` on things that don't need it.
+- **Shadows** add up to ten boxes to the element's own, **gradients** shade per pixel, and only on the elements that
+  have them. Keep large shadows to a few elements. Prefer `blur` under about 40.
+- **The GPU path** (`BuildDrawData`) carries gradients in the vertices' colors and opacity in the images' vertex alpha, so a
+  renderer that already multiplies by vertex color shows them with no changes. Per-corner radii are in
+  `DrawCommand::radii` (and `radius` is the largest, for a renderer that draws one).
+- Anchors are resolved by walking an element's siblings; they cost nothing for an element without any.
+
+Measured on a development machine (release build, CPU rasterizer) with `cargo test --release bench_markup -- --ignored
+--nocapture` and `cargo test --release bench_frame -- --ignored --nocapture` in `src/pincel/rust`:
+
+| | before the measurement cache | now |
+|---|---|---|
+| Layout of a 25-element page (the original benchmark) | 0.59 ms | 0.18 ms |
+| Full draw of that page at 1920x1080 | 0.70 ms | 0.29 ms |
+| Idle frame, same page | 0.004 ms | 0.004 ms |
+| Full redraw of a 1,000-element page with shadows | 39.5 ms | 11.7 ms |
+| A frame with 50 of its cards animating (everything laid out again) | 59.3 ms | 24.8 ms |
+| `load_xml` of that page (43 KB) | 9.3 ms | 7.2 ms |
+
+An idle frame costs the same as before, since none of the new features do any work unless something changed.
+
+## Setting things from code
+
+Everything a layout can say can be set from code with the same parser:
+
+```cpp
+auto card = canvas->Find("card");
+card->Set("padding", "8 12");
+card->Set("anchor:left", "@sidebar.right");
+card->Set("shadow", "0 4 12 #00000066");
+card->Set("animation", "pop 0.3s");             // an <Animation> already loaded, or defined from code
+if (!card->Set("paddin", "8")) std::cerr << Pincel::LastError();   // unknown attribute `paddin` (did you mean `padding`?)
+
+card->SetOpacity(0.5f);          // the cheap path, for every frame
+card->SetTranslate(0, 12);
+card->RestartAnimation();
+```
+
+Rust: `pincel_core::markup::set_attribute(&mut element, "padding", "8", base_dir)`, and a field of `element.style` can
+be set directly (with `dirty::set` or `dirty::invalidate`). Each `Set` settles on its own, so `dock` and `dock:to`, which
+only make sense together, can't be set in separate calls: set the anchors directly instead (`Set("anchor:bottom",
+"screen")`), or use the XML.
+
+Animations can be defined from Rust with `anim::define(Arc<Keyframes>)`; the ones in a layout file are defined for you.
+
+## Building a visual editor
+
+The layout format is meant to be edited by a tool. This section collects what a tool needs.
+
+### The schema
+
+`Pincel::MarkupSchema()` (C++), `pincel_markup_schema_json()` (C) and `markup::schema_json()` (Rust) return a JSON
+document, generated from the same table as the loader, so it can't drift from what the loader accepts:
+
+```json
+{
+  "version": 1,
+  "elements": [
+    { "tag": "Stack", "contains": "elements", "description": "...", "definition": false, "attributes": [] },
+    { "tag": "Keyframe", "contains": "nothing", "description": "...", "definition": true,
+      "attributes": [ { "name": "at", "description": "..." }, ... ] }
+  ],
+  "attributes": [
+    { "name": "padding:x", "type": "px", "group": "Spacing", "default": "", "description": "...",
+      "appliesTo": ["Stack", "Row", "Column", "Button", "Text", "RichText", "Image", "Input", "Canvas"] }
+  ]
+}
+```
+
+- `elements` lists every tag. A `definition: true` tag (`Theme`, `Class`, `Var`, `Animation`, `Keyframe`, `Span`) isn't an
+  element in the tree; its own attributes are listed in `attributes` on the element entry.
+- `attributes` lists every attribute for the elements that aren't definitions, with where it applies.
+- Build the property inspector from it: one section per `group`, a row per attribute, filtered by the selected
+  element's tag (`appliesTo`).
+
+### Which control for which `type`
+
+| `type` | Control |
+|---|---|
+| `color` | color picker with alpha, plus a text box; a way to pick a `$variable` |
+| `px`, `int` | number spinner (`px` is 0 or more, `int` can be negative), drag-to-scrub |
+| `number`, `fraction` | number spinner or slider; `fraction` is 0 to 1 and can be shown as a percentage |
+| `bool` | checkbox |
+| `string`, `text` | text box |
+| `enum:a\|b\|c` | dropdown of the choices |
+| `time` | number with `s` / `ms` |
+| `angle` | number with a dial |
+| `extent` | a segmented control: `auto` / px / `%` / `fill`, with a number box for the last two |
+| `sides` | one box, with a linked/unlinked toggle that expands to top, right, bottom, left (the `:top`... parts) |
+| `radii` | the same, for four corners |
+| `shadow`, `gradient`, `text-shadow`, `transition`, `animation` | a compound editor (below); the shorthand is what it writes |
+| `anchor`, `target`, `dock` | a target picker (`parent`, `screen`, or a sibling chosen from a list) plus an edge picker |
+
+**Families.** An attribute with a colon is a part of the attribute before it (`padding:x` is a part of `padding`;
+`anchor:left` is one of the anchors). Show one control for the family, with the parts as its "advanced" mode.
+
+### Reading and writing
+
+- **Edit the XML, not the tree.** Keep your own XML document model so comments, ordering and indentation survive
+  (Pincel's parser drops comments), and check your output by loading it.
+- **Emit canonical values.** Write the shortest correct form: `padding="8"` rather than four parts when all sides
+  are equal; the list form when they aren't. Write only what differs from the default, which the schema's `default`
+  tells you. Never write an attribute the schema doesn't list: unknown attributes are an error.
+- **The shorthand replaces the parts.** If an element has `padding="8"` and the user edits the top, write
+  `padding="2 8 8 8"` (or add `padding:top="2"` after it), not `padding:top` *before* the shorthand, which would be
+  replaced.
+- **Definitions** (`Var`, `Animation`, `Theme`) go directly inside `<Canvas>` and can be listed in any order. Offer them as
+  panels: a variables table, an animation editor, a style-rules editor. Let any color field pick a variable (`$accent`).
+
+### Live preview
+
+1. Serialize the document and call `canvas->LoadFromString(xml, baseDir)`.
+2. If it returns `false`, show `Pincel::LastError()` in a problems panel (one problem per line, `file:line:column:
+   message`) and **leave the previous picture on screen**: loading is all-or-nothing, so the canvas still shows the last
+   good state. Map `line:column` back to the node you serialized to highlight it.
+3. Call `canvas->Draw()` or `DrawCommands()` as usual.
+
+Reloading everything on each change is fine for hand-sized layouts. For continuous drags (resizing, moving), apply the
+change with `element->Set(...)` for the frame and write the XML on release; that avoids a reload per mouse move.
+
+### Selecting things on the canvas
+
+- The tree you get from a layout mirrors the file: the `i`-th child of the canvas's root is the `i`-th *element* (not
+  definition) inside `<Canvas>`, and the same goes for the children of any Stack or Button (a Button's loose text is a
+  `Text` child, in order). So an editor can map a clicked element to its XML node by index with `Child(i)` and
+  `Parent()`.
+- `Element::GetRect()` is the element's border box in canvas pixels as of the last draw (scroll and translation applied),
+  for drawing selection outlines and handles.
+- To find elements from your own code, give them ids: `Canvas::Find` returns the first element with an id. An editor can
+  add `id`s to everything it wants to select, but should strip the ones it made up when it saves.
+- Hit-testing the canvas itself: `Element::IsHovered()` works for the element under the cursor, and the mouse can be moved
+  and clicked through `Canvas::SetInput`, so an editor can run the layout in a "preview" mode with a live mouse.
+
+### What gestures should write
+
+| Gesture | Writes |
+|---|---|
+| Drag in a stack | reorders the element among its siblings (move the XML node) |
+| Resize handle | `width` / `height` in pixels; double-click for `auto`; drag with a modifier for `%` or `fill` |
+| Move a placed element | `inset:left` / `inset:top` (or the right / bottom side, whichever it is nearest) |
+| Drag a placed element to a border or edge | `dock` (or the matching `anchor:` attributes) |
+| Drag near a sibling's edge | `anchor:left="@id.right"`, `below="@id"` and so on (the sibling needs an id: add one) |
+| Drag a handle between two anchors | `anchor:biasX` / `anchor:biasY` |
+| Alt-drag to nudge visually | `translateX` / `translateY` |
+| A "link" toggle on spacing | the shorthand list, instead of the parts |
+
+### Validation the editor should do early
+
+The loader reports these, but an editor can stop them before they happen: ids that anchors refer to must exist among
+the element's siblings; no anchor loops; `weight` and `fill` only matter in a stack that has a length of its own;
+`overflow="scroll"` needs a size; percentage heights need a parent with a height; `src` paths exist. Anchor targets
+should be offered as a list of the siblings that have ids.
+
+### Animation timeline
+
+An `<Animation>` is a duration, easing and a list of keyframes at `0..1` each with some of
+`opacity translateX translateY background borderColor foreground`, so a timeline with a row per property is a good fit. To scrub
+it, draw once at time 0 so the animation starts there, then `canvas->SetTime(t)` and draw again (the
+`xml_demo` example does exactly this). Use a different `Canvas` clock only for the preview.
+
+### Things the editor shouldn't expect
+
+Pincel's loader keeps no comments, doesn't preserve unknown attributes (they are errors), doesn't merge duplicate theme
+rules into one, and renumbers nothing: what the editor writes is what loads.
+
+## Coming from Android or CSS
+
+| Android | Pincel |
+|---|---|
+| `LinearLayout` vertical / horizontal | `<Stack>` / `<Row>` |
+| `wrap_content` / `match_parent` | `width="auto"` / `width="fill"` |
+| `layout_weight` | `weight` |
+| `layout_margin` / `padding` | `margin` / `padding` |
+| `gravity` | `alignItems` (on the container) |
+| `layout_gravity` | `alignSelf` |
+| `RelativeLayout`: `alignParentRight` | `anchor:right="parent"` (or `dock="right"`) |
+| `layout_below`, `layout_above`, `layout_toRightOf`, `layout_toLeftOf` | `below="@id"`, `above="@id"`, `rightOf="@id"`, `leftOf="@id"` |
+| `layout_centerInParent` | `dock="center"` |
+| `ConstraintLayout`: `layout_constraintStart_toEndOf` | `anchor:left="@id.right"` |
+| `layout_constraintHorizontal_bias` | `anchor:biasX` |
+| `alpha` | `opacity` |
+| `translationX` / `translationY` | `translateX` / `translateY` |
+| `elevation` | `shadow` |
+| `ObjectAnimator` | `<Animation>` with `<Keyframe>`s |
+| `minWidth`, `maxWidth` ... | the same |
+
+| CSS | Pincel |
+|---|---|
+| `width: 50%` | `width="50%"` |
+| `flex: 1` / `flex-grow` | `weight="1"` |
+| `align-items` / `align-self` | `alignItems` / `alignSelf` |
+| `position: absolute` / `fixed` + `top` `left` | `position="absolute"` / `"fixed"` + `inset:top` `inset:left` |
+| `inset: 0` | `inset="0"` |
+| `border-radius: 8px 8px 0 0` | `cornerRadius="8 8 0 0"` |
+| `box-shadow: 0 4px 12px #0006` | `shadow="0 4 12 #00000066"` |
+| `linear-gradient(120deg, a, b)` | `gradient="a b 120"` |
+| `opacity` | `opacity` |
+| `transform: translate(..)` | `translateX` / `translateY` |
+| `transition: 0.2s ease-out` | `transition="0.2s ease-out"` |
+| `animation: pop 0.3s` and `@keyframes` | `animation="pop 0.3s"` and `<Animation>` |
+| `var(--accent)` | `$accent` |
+| `.card { }` | `<Class name="card">` and `classes="card"` |
+| `:hover` | `background:hover` (backgrounds only) |
+| `pointer-events: none` | `pointerEvents="none"` |
+
+## Limits and what is not here yet
+
+- `<Switch>` and `<Select>` elements are not implemented.
+- Opacity is applied to each thing drawn, not to the finished group (see [Opacity, movement and effects](#opacity-movement-and-effects)).
+- `transition` doesn't cover sizes, shadows or gradients; keyframes don't animate them either, and there is no
+  `scale` or `rotate`.
+- Only `background` has `:hover` and `:pressed` forms; other properties change through code or an animation.
+- Anchors target siblings, `parent` and `screen`, not an element elsewhere in the tree.
+- Only a regular and a bold face are built in, so `fontWeight` is bold from 600 up.
+- Gradients have two colors and are linear.
+- Texture-based drawing (`Canvas::Draw`) draws every pixel on the CPU; for big canvases use the GPU path
+  (`BuildDrawData`), which carries everything above.
+- Per-corner radii are drawn exactly by the CPU rasterizer. A GPU renderer that draws one radius per box uses the
+  largest (`DrawCommand::radius`); one that wants all four reads `DrawCommand::radii`.
