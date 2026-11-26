@@ -167,6 +167,7 @@ void Canvas::SetClipboard(std::function<std::string()> get, std::function<void(c
 float Canvas::GetScroll() const { return pincel_canvas_get_scroll(handle); }
 void Canvas::SetScroll(float y) { pincel_canvas_set_scroll(handle, y); }
 void Canvas::SetScrollStep(float pixels) { pincel_canvas_set_scroll_step(handle, pixels); }
+void Canvas::SetSmoothScroll(bool enabled, float seconds) { pincel_canvas_set_smooth_scroll(handle, enabled, seconds); }
 std::int32_t Canvas::ContentHeight() const { return pincel_canvas_content_height(handle); }
 
 Texture* Canvas::Draw() {

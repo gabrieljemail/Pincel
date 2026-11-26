@@ -1,0 +1,32 @@
+# Pincel documentation
+
+Pincel is a retained-mode UI engine: you build a tree of elements, give the canvas the frame's input, and draw. These
+pages document the desktop-application features added on top of the core.
+
+| Page | What it covers |
+| --- | --- |
+| [Display scale](scale.md) | DPI and Retina support: logical vs. physical pixels, fractional scales, integer snapping, pixel fonts |
+| [State styles](state-styles.md) | `hover:`, `active:` and `focus:` rules on any property, with transitions |
+| [Fonts](fonts.md) | Weights 100-900, TrueType Collections such as `Inter.ttc`, pixel fonts, text pixel snapping |
+| [Input](input.md) | Per-element cursors, platform shortcuts (Ctrl vs. Cmd), smooth mouse-wheel scrolling |
+| [Testing](testing.md) | Headless rendering, golden-image tests, driving input from tests |
+| [Showcase app](showcase.md) | A window for trying all of the above by hand |
+
+## Conventions
+
+- **Logical pixels** are the units of the element tree: sizes, margins, font sizes, scroll offsets and element rects.
+  **Physical pixels** are the units of the framebuffer, the mouse position the host passes in, and the draw data.
+  See [Display scale](scale.md).
+- Examples are C++ unless marked Rust. The C++ API wraps a C ABI (`ffi.h`) implemented in Rust; every C++ call named
+  here has a `pincel_*` C function, and the Rust core can also be used directly as the `pincel_core` crate.
+- The C ABI version (`PINCEL_ABI_VERSION`) is **8**. Hosts must be rebuilt against the matching headers;
+  `Pincel::Init()` refuses a mismatched library.
+
+## Running the tests
+
+```powershell
+cd src\pincel\rust
+cargo test
+```
+
+The C++ side builds with `ninja` from the repository root (see `CMakeLists.txt`).

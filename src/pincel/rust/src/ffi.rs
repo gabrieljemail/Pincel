@@ -314,6 +314,17 @@ pub unsafe extern "C" fn pincel_canvas_set_scroll(canvas: *mut Canvas, y: f32) {
 }
 
 /// Pixels scrolled per notch of the mouse wheel, for the page and for scrolling elements.
+/// Turns on smooth scrolling for the mouse wheel: each whole notch eases to where it is going over about `seconds`
+/// (0 or less keeps the default, 0.18), and quick notches pile up. Only the wheel is eased. A touchpad, or anything that
+/// reports fractions of a notch, moves the page exactly and at once. While it runs, `pincel_canvas_is_animating` is true.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_smooth_scroll(canvas: *mut Canvas, enabled: bool, seconds: f32) {
+    (*canvas).smooth_scroll = enabled;
+    if seconds > 0.0 {
+        (*canvas).smooth_scroll_time = seconds;
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pincel_canvas_set_scroll_step(canvas: *mut Canvas, pixels: f32) {
     (*canvas).scroll_step = pixels;

@@ -43,6 +43,8 @@ struct WindowOptions {
 	int width = 854;
 	int height = 480;
 	bool vsync = true;
+	/// Whether the mouse wheel eases instead of jumping (a touchpad never does). See Canvas::SetSmoothScroll().
+	bool smoothScroll = true;
 };
 
 /// A window with an OpenGL 3.3 Compatibility context that draws a Canvas's commands for you. Get one from CreateWindow().
@@ -212,6 +214,7 @@ void main() {
 	float uiScale = 1.0f;
 	bool snapScale = false;
 	bool controlAsSuper = false;
+	bool smoothScroll = true;
 	/// GLFW's standard cursors by Cursor value, made when first needed (GLFWcursor*, kept opaque like the window), and which
 	/// is showing now so the window is only told when it changes.
 	void* cursors[14] = {};

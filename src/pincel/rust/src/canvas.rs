@@ -17,6 +17,15 @@ const BUTTONS: [u8; 3] = [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE];
 /// How far one notch of the mouse wheel scrolls, in pixels.
 const DEFAULT_SCROLL_STEP: f32 = 48.0;
 
+/// How long a smooth scroll takes to (nearly) arrive, in seconds.
+const DEFAULT_SMOOTH_SCROLL_TIME: f32 = 0.18;
+
+/// Whether a wheel movement is made of whole notches, as a mouse wheel's is, and so can be eased. Anything with a
+/// fraction in it comes from a touchpad or a high-resolution wheel, which already reports smooth movement.
+fn is_notches(wheel: f32) -> bool {
+    wheel != 0.0 && (wheel - wheel.round()).abs() < 0.01
+}
+
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
 ///
 /// Each frame, the host gives the canvas its input (the fields of [`Canvas::input`]) and calls either
@@ -46,6 +55,18 @@ pub struct Canvas {
     pub scroll_y: f32,
     /// Pixels scrolled per notch of the mouse wheel.
     pub scroll_step: f32,
+    /// Whether a mouse wheel eases to where it is going instead of jumping a notch at a time. Only the wheel does: a
+    /// touchpad (or any device whose movements aren't whole notches) is already smooth and moves the page exactly with
+    /// the fingers, so it is never delayed. Off by default; hosts turn it on.
+    pub smooth_scroll: bool,
+    /// How long a smooth scroll takes to get (nearly) there, in seconds. 0.18 by default.
+    pub smooth_scroll_time: f32,
+    /// Where the page's smooth scroll is going, and what `scroll_y` was when this canvas last set it, so that a host
+    /// that sets `scroll_y` itself is noticed and wins.
+    scroll_target: f32,
+    scroll_y_set: f32,
+    scroll_clock: Option<f64>,
+    scroll_gliding: bool,
     /// The height of the whole tree as of the last draw. Anything over `height` can be scrolled to.
     pub content_height: i32,
 
@@ -139,6 +160,12 @@ impl Canvas {
             snap_scale: false,
             scroll_y: 0.0,
             scroll_step: DEFAULT_SCROLL_STEP,
+            smooth_scroll: false,
+            smooth_scroll_time: DEFAULT_SMOOTH_SCROLL_TIME,
+            scroll_target: 0.0,
+            scroll_y_set: 0.0,
+            scroll_clock: None,
+            scroll_gliding: false,
             content_height: 0,
             clipboard: Clipboard::default(),
             shortcut_style: ShortcutStyle::Auto,
@@ -233,7 +260,7 @@ impl Canvas {
     /// Whether a transition is still running as of the last draw. A host that only draws when something changed
     /// should keep drawing while this is true.
     pub fn is_animating(&self) -> bool {
-        self.animating
+        self.animating || self.scroll_gliding
     }
 
     /// The draw commands from the last layout, in logical pixels and before scrolling, which is how layout produced them.
@@ -297,12 +324,28 @@ impl Canvas {
 
         // Scrolling moves the cached layout, so it needs no new layout.
         let wheel = self.input.mouse.scroll_y;
-        let scroll_before = self.scroll_y;
-        if in_canvas {
-            self.scroll_y = (self.scroll_y - wheel * self.scroll_step).clamp(0.0, self.max_scroll());
+        // A host that set `scroll_y` itself (to jump somewhere) wins over where the glide was going.
+        if self.scroll_y != self.scroll_y_set {
+            self.scroll_target = self.scroll_y;
         }
-        let page_used_y = in_canvas && wheel != 0.0 && self.scroll_y != scroll_before;
+        let max = self.max_scroll();
+        self.scroll_target = self.scroll_target.clamp(0.0, max);
+        let mut page_used_y = false;
+        if in_canvas && wheel != 0.0 {
+            if self.smooth_scroll && is_notches(wheel) {
+                let target = (self.scroll_target - wheel * self.scroll_step).clamp(0.0, max);
+                page_used_y = target != self.scroll_target;
+                self.scroll_target = target;
+            } else {
+                let before = self.scroll_y;
+                self.scroll_y = (self.scroll_y - wheel * self.scroll_step).clamp(0.0, max);
+                self.scroll_target = self.scroll_y;
+                page_used_y = self.scroll_y != before;
+            }
+        }
         self.wheel_used = (elements_used_x, elements_used_y || page_used_y);
+        self.glide_scrolls(now);
+        self.scroll_y_set = self.scroll_y;
         self.apply_scroll();
 
         self.update_elements();
@@ -468,6 +511,23 @@ impl Canvas {
         region
     }
 
+    /// Moves every smooth scroll (the page's and the elements') along to time `now`.
+    fn glide_scrolls(&mut self, now: f64) {
+        let dt = self.scroll_clock.map_or(0.0, |before| (now - before).clamp(0.0, 0.1)) as f32;
+        self.scroll_clock = Some(now);
+        let duration = self.smooth_scroll_time;
+
+        let mut moving = glide_elements(&mut self.root, dt, duration);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+        if self.scroll_y != self.scroll_target {
+            let blend = if duration > 0.0 { 1.0 - (-4.0 * dt / duration).exp() } else { 1.0 };
+            let next = self.scroll_y + (self.scroll_target - self.scroll_y) * blend;
+            self.scroll_y = if (self.scroll_target - next).abs() < 0.5 { self.scroll_target } else { next };
+            moving |= self.scroll_y != self.scroll_target;
+        }
+        self.scroll_gliding = moving;
+    }
+
     /// Gives this frame's mouse wheel to the deepest scrolling element under the cursor that can still move that way.
     /// An element at the end of its scroll hands the wheel on to the one it is inside, and then the page, as a web page
     /// does. Whatever gets used is taken out of the input, so the page doesn't scroll as well.
@@ -476,11 +536,13 @@ impl Canvas {
         let (wheel_x, wheel_y) = (self.input.mouse.scroll_x, self.input.mouse.scroll_y);
         let step = self.scroll_step;
         let mut used = (false, false);
-        if wheel_y != 0.0 && scroll_under(&mut self.root, x, y, 0, (-wheel_y * step) as i32) {
+        let smooth = |wheel: f32| self.smooth_scroll && is_notches(wheel);
+        let (smooth_x, smooth_y) = (smooth(wheel_x), smooth(wheel_y));
+        if wheel_y != 0.0 && scroll_under(&mut self.root, x, y, 0, (-wheel_y * step) as i32, smooth_y) {
             self.input.mouse.scroll_y = 0.0;
             used.1 = true;
         }
-        if wheel_x != 0.0 && scroll_under(&mut self.root, x, y, (wheel_x * step) as i32, 0) {
+        if wheel_x != 0.0 && scroll_under(&mut self.root, x, y, (wheel_x * step) as i32, 0, smooth_x) {
             self.input.mouse.scroll_x = 0.0;
             used.0 = true;
         }
@@ -707,7 +769,7 @@ fn shift_rects(el: &mut Element, dy: i32) {
 
 /// Scrolls the deepest scrolling element under the point that can move by `(dx, dy)` pixels. Returns whether one did.
 /// An element that clips only has its children looked at if the point is inside it.
-fn scroll_under(el: &mut Element, x: f32, y: f32, dx: i32, dy: i32) -> bool {
+fn scroll_under(el: &mut Element, x: f32, y: f32, dx: i32, dy: i32, smooth: bool) -> bool {
     if !el.style.visible {
         return false;
     }
@@ -715,10 +777,19 @@ fn scroll_under(el: &mut Element, x: f32, y: f32, dx: i32, dy: i32) -> bool {
     if clips && !el.rect.contains(x, y) {
         return false;
     }
-    if el.children.iter_mut().rev().any(|child| scroll_under(child, x, y, dx, dy)) {
+    if el.children.iter_mut().rev().any(|child| scroll_under(child, x, y, dx, dy, smooth)) {
         return true;
     }
-    el.style.overflow == Overflow::Scroll && el.scroll_by(dx, dy)
+    el.style.overflow == Overflow::Scroll && if smooth { el.scroll_by_smooth(dx, dy) } else { el.scroll_by(dx, dy) }
+}
+
+/// Moves the smooth scrolls of `el` and everything in it along. Returns whether any is still going.
+fn glide_elements(el: &mut Element, dt: f32, duration: f32) -> bool {
+    let mut moving = el.glide_scroll(dt, duration);
+    for child in &mut el.children {
+        moving |= glide_elements(child, dt, duration);
+    }
+    moving
 }
 
 /// The deepest element under the point, or `None`. Later siblings are drawn on top, so they are checked first.

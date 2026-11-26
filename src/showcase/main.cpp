@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
 	static bool pixelFont = false;
 	const char* const shortcutNames[] = {"Auto", "Standard", "Mac"};
 
-	Element controls = Section(root, "Controls", "Scale and snapping first: everything below should stay the same size apart from sharpness.");
+	Element controls = Section(root, "Controls", "Scale and snapping first: everything below should stay the same size apart from sharpness. Scroll the page with a mouse wheel (eased) and a touchpad (exact) to compare.");
 	Element row = controls.AddStack(Orientation::Horizontal);
 	row.SetGap(8);
 	Element smaller = Button(row, "UI scale -");
@@ -126,6 +126,7 @@ int main(int argc, char** argv) {
 	Element snapButton = Button(row, "Snap to whole scale: off");
 	Element shortcutButton = Button(row, "Shortcuts: Auto");
 	Element remapButton = Button(row, "Ctrl acts as Cmd: off");
+	Element smoothButton = Button(row, "Smooth wheel: on");
 	smaller.OnClick([&] { if (scaleIndex > 0) window->SetUiScale(scales[--scaleIndex]); });
 	bigger.OnClick([&] { if (scaleIndex < 5) window->SetUiScale(scales[++scaleIndex]); });
 	snapButton.OnClick([&] {
@@ -142,6 +143,13 @@ int main(int argc, char** argv) {
 		controlAsSuper = !controlAsSuper;
 		window->SetControlAsSuper(controlAsSuper);
 		remapButton.SetText(std::string("Ctrl acts as Cmd: ") + (controlAsSuper ? "on" : "off"));
+	});
+
+	static bool smoothWheel = true;
+	smoothButton.OnClick([&] {
+		smoothWheel = !smoothWheel;
+		canvas->SetSmoothScroll(smoothWheel);
+		smoothButton.SetText(std::string("Smooth wheel: ") + (smoothWheel ? "on" : "off"));
 	});
 
 	// ---- State styles.

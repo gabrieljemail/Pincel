@@ -108,6 +108,7 @@ Window::Window(const WindowOptions& options) {
 	width  = options.width;
 	height = options.height;
 	vsync  = options.vsync;
+	smoothScroll = options.smoothScroll;
 	// GLFW isn't initialized yet, so the monitor is looked up in Init().
 }
 Window::~Window() { Shutdown(); }
@@ -219,6 +220,7 @@ bool Window::Init() {
 
 	// This window draws the library's one canvas, and its inputs use the operating system's clipboard through GLFW.
 	canvas = Pincel::GetCanvas();
+	canvas->SetSmoothScroll(smoothScroll);
 	GLFWwindow* handle = window;
 	canvas->SetClipboard(
 		[handle] { const char* text = glfwGetClipboardString(handle); return std::string(text ? text : ""); },

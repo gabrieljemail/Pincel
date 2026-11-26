@@ -119,6 +119,11 @@ public:
 	/// Takes effect, clamped to the content, at the next Draw().
 	void SetScroll(float y);
 	void SetScrollStep(float pixels);
+	/// Makes the mouse wheel ease instead of jumping a notch at a time: each notch glides to its place over about `seconds`,
+	/// and quick notches pile up into one movement. Only whole notches are eased. A touchpad reports fractions of a notch and
+	/// moves the page exactly with the fingers, so it is never delayed. Keep drawing while IsAnimating() is true. Off by
+	/// default on a Canvas; Pincel::Window turns it on.
+	void SetSmoothScroll(bool enabled, float seconds = 0.18f);
 	/// The height of all the content as of the last Draw(), which can be more than the canvas's height.
 	/// The most you can scroll is this minus the height.
 	std::int32_t ContentHeight() const;

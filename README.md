@@ -3,6 +3,9 @@ Pincel (Spanish for 'paintbrush') is a performant retained-mode UI rendering eng
 
 This project was created to replace Dear ImGui in Volcano Client, my Minecraft client also written in C++.
 
+## Documentation
+Guides for display scale (DPI/Retina), state styles (`hover:` and friends), fonts and TrueType Collections, cursors and shortcuts, smooth scrolling, and headless testing are in [`docs/`](docs/README.md).
+
 ## How does it work?
 First, there are three concepts you'll need to understand:
 - Texture: An image stored on your GPU (Graphics Processing Unit) and shown on your screen in some way.

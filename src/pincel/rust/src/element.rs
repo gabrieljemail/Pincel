@@ -100,7 +100,7 @@ impl ElementKind {
 }
 
 /// How far a scrolling element is scrolled, and how far it can be.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScrollState {
     /// How far the content is moved left and up, in pixels.
     pub x: i32,
@@ -108,6 +108,15 @@ pub struct ScrollState {
     /// The most it can be scrolled on each axis, as of the last layout: how much of the content doesn't fit.
     pub max_x: i32,
     pub max_y: i32,
+    /// Where smooth scrolling is taking `x` and `y`, while it is (see [`Element::scroll_by_smooth`]).
+    pub(crate) glide: Option<Glide>,
+}
+
+/// A smooth scroll in progress: the position as a fraction of a pixel, and where it is heading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Glide {
+    pos: (f32, f32),
+    target: (f32, f32),
 }
 
 /// The colors an element is showing right now, which differ from its style's while a transition is under way.
@@ -432,6 +441,7 @@ impl Element {
     /// Scrolls to `(x, y)` pixels. Layout keeps it within what the content allows, so asking for too much (a
     /// huge `y` to go to the end) is fine. Setting where it already is changes nothing.
     pub fn set_scroll(&mut self, x: i32, y: i32) {
+        self.scroll.glide = None;
         let target = ScrollState { x: x.max(0), y: y.max(0), ..self.scroll };
         if target != self.scroll {
             self.scroll = target;
@@ -440,7 +450,9 @@ impl Element {
     }
 
     /// Moves the scroll by `(dx, dy)` pixels, within what the content allows. Returns whether it moved.
+    /// Any smooth scroll under way stops where it is.
     pub fn scroll_by(&mut self, dx: i32, dy: i32) -> bool {
+        self.scroll.glide = None;
         let x = (self.scroll.x + dx).clamp(0, self.scroll.max_x);
         let y = (self.scroll.y + dy).clamp(0, self.scroll.max_y);
         let moved = (x, y) != (self.scroll.x, self.scroll.y);
@@ -450,6 +462,52 @@ impl Element {
             invalidate();
         }
         moved
+    }
+
+    /// Like [`Element::scroll_by`], but the scroll eases to the new place over the next frames (see
+    /// [`Element::glide_scroll`]) instead of jumping. Scrolling again while it is under way adds to where it is heading, so
+    /// quick notches of a wheel pile up into one smooth movement. Returns whether there was room to go further, which is
+    /// what decides whether the wheel is passed on to whatever this is inside.
+    pub fn scroll_by_smooth(&mut self, dx: i32, dy: i32) -> bool {
+        let from = self.scroll.glide.map_or((self.scroll.x as f32, self.scroll.y as f32), |g| g.target);
+        let target = (
+            (from.0 + dx as f32).clamp(0.0, self.scroll.max_x as f32),
+            (from.1 + dy as f32).clamp(0.0, self.scroll.max_y as f32),
+        );
+        if target == from {
+            return false;
+        }
+        let pos = self.scroll.glide.map_or((self.scroll.x as f32, self.scroll.y as f32), |g| g.pos);
+        self.scroll.glide = Some(Glide { pos, target });
+        true
+    }
+
+    /// Moves a smooth scroll along by `dt` seconds, easing so that it covers all but 2% of what is left in `duration`
+    /// seconds (and settles exactly soon after). Returns whether it is still moving. Does nothing for an element that
+    /// isn't scrolling smoothly.
+    pub fn glide_scroll(&mut self, dt: f32, duration: f32) -> bool {
+        let Some(mut glide) = self.scroll.glide else { return false };
+        // Layout may have moved or limited the scroll since last frame (content shrank, stick to end), which wins.
+        if (glide.pos.0.round() as i32, glide.pos.1.round() as i32) != (self.scroll.x, self.scroll.y) {
+            glide.pos = (self.scroll.x as f32, self.scroll.y as f32);
+        }
+        glide.target = (glide.target.0.clamp(0.0, self.scroll.max_x as f32), glide.target.1.clamp(0.0, self.scroll.max_y as f32));
+
+        let blend = if duration > 0.0 { 1.0 - (-4.0 * dt / duration).exp() } else { 1.0 };
+        let step = |pos: f32, target: f32| {
+            let next = pos + (target - pos) * blend;
+            if (target - next).abs() < 0.5 { target } else { next }
+        };
+        glide.pos = (step(glide.pos.0, glide.target.0), step(glide.pos.1, glide.target.1));
+        let (x, y) = (glide.pos.0.round() as i32, glide.pos.1.round() as i32);
+        if (x, y) != (self.scroll.x, self.scroll.y) {
+            self.scroll.x = x;
+            self.scroll.y = y;
+            invalidate();
+        }
+        let arrived = glide.pos == glide.target;
+        self.scroll.glide = if arrived { None } else { Some(glide) };
+        !arrived
     }
 
     /// Asks for this element to get keyboard focus at the next draw, as if it had been clicked.

@@ -248,6 +248,9 @@ bool pincel_canvas_wants_keyboard(const PincelCanvas* canvas);
 float pincel_canvas_get_scroll(const PincelCanvas* canvas);
 // Takes effect, clamped to the content, at the next draw.
 void pincel_canvas_set_scroll(PincelCanvas* canvas, float y);
+// Smooth scrolling for the mouse wheel: whole notches ease over about `seconds` (0 or less keeps the default, 0.18), and
+// quick notches pile up. A touchpad (fractions of a notch) is never eased. is_animating is true while it moves.
+void pincel_canvas_set_smooth_scroll(PincelCanvas* canvas, bool enabled, float seconds);
 // Pixels scrolled per notch of the mouse wheel, for the page and for scrolling elements.
 void pincel_canvas_set_scroll_step(PincelCanvas* canvas, float pixels);
 // The height of all the content as of the last draw, which can be more than the canvas's height.
