@@ -57,6 +57,8 @@ The older spelling `background:hover` is kept on purpose; the XML-style `prop:ke
 | `width`, `height` | | pixels (0 is auto) | layout |
 | `font_size` | | pixels | layout |
 | `font_weight` | | 1-1000 | layout |
+| `opacity` | | 0 to 1, or a percentage | paint-only |
+| `translate_x`, `translate_y` | `translateX`, `translateY` | pixels (may be fractional or negative) | paint-only |
 | `cursor` | | cursor name (no states) | see [Input](input.md#cursors) |
 
 **Colors:** `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)`, `rgba(r, g, b, a)` or `transparent`.
@@ -71,6 +73,21 @@ The older spelling `background:hover` is kept on purpose; the XML-style `prop:ke
 | `8 12 4 2` | top, right, bottom, left |
 
 A single side is picked with `padding:top`, `:right`, `:bottom`, `:left`, `:x`, `:y` or `:base` (all).
+
+## In XML
+
+The same keys work as attributes in an [XML layout](XML.md#states), in either order, with any spelling of the property:
+
+```xml
+<Button background="#0060cb" transition="0.15s"
+        hover:background="#2282ed" active:background="#00498f"
+        borderWidth:hover="3" hover:opacity="0.9" hover:translateY="-1"/>
+```
+
+`SetStyle` and the XML loader share one parser: a key the XML attribute table doesn't list (such as `hover:opacity`) is
+handled by the state-style system, and `SetStyle` accepts every XML attribute (`shadow`, `anchor:left`, `animation`...) when
+no state is involved. Opacity and translation come from the XML work: they fade with the transition like the other
+numbers, never relayout anything, and shadows, gradients and anchors have no states yet.
 
 ## Which rule wins
 

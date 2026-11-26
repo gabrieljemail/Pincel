@@ -135,3 +135,9 @@ canvas.smooth_scroll_time = 0.18;   // seconds to cover all but 2% of the distan
 ```
 
 `Element::scroll_by_smooth` and `glide_scroll` are the per-element pieces.
+
+## In XML
+
+`cursor="pointer"` (or any cursor name from the table above, in any spelling) sets an element's cursor, `cursor="auto"` goes
+back to the automatic one, and `pointerEvents="none"` lets the mouse through. Hover, focus and pressed looks are written as
+[state keys](state-styles.md#in-xml). See [XML layouts](XML.md).

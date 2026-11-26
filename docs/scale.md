@@ -126,3 +126,10 @@ the conversion applied to each layout command.
 - Border widths in the draw commands are whole physical pixels, so a border-width transition from 1px to 2px logical is
   a single step rather than a fade across intermediate pixels.
 - There is no per-element snapping (an integer-scaled subtree inside a fractionally scaled canvas).
+
+## In XML
+
+Every size in an [XML layout](XML.md) is in logical pixels, and the scale is the host's: `Canvas::SetScale` is not something a
+layout file sets, because a file describes the UI and the display decides how many pixels it takes. Percentages, `fill`,
+docking and anchors to `screen` all use the logical size (`Canvas::GetLogicalSize()`), so a bar docked to the bottom of the
+window stays there at 100%, 125% and 200%, and the per-corner radii, gradients and opacity in a layout scale with it.

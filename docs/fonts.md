@@ -119,3 +119,17 @@ let key = font::FontKey::new(inter, 600, FontStyle::Normal);
 - Only `family`, `weight` and `italic` select a face: no stretch/width axis.
 - Text shaping (ligatures, complex scripts, bidirectional text) is not implemented; text is laid out one code point
   at a time with kerning.
+
+## In XML
+
+`fontFamily` takes `sans`, `mono`, or the name of any family you loaded (ignoring case), and `fontWeight` a number from 1 to
+1000 or a word (thin 100, light 300, normal 400, medium 500, semibold 600, bold 700, black 900). The closest weight the
+family has is drawn.
+
+```xml
+<Text fontFamily="Inter" fontWeight="semibold">Load the family first, then the layout</Text>
+<RichText>Plain and <Span fontWeight="700" fontStyle="italic">bold italic</Span></RichText>
+```
+
+Families must be registered before the layout that names them is loaded, or the load reports `there is no font family
+named ...`. See [XML layouts](XML.md).

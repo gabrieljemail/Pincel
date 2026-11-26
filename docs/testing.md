@@ -101,3 +101,20 @@ cargo test real_collection -- --ignored --nocapture
 
 Golden images do not depend on the language that produced them. If the core is ever ported, rendering the same scenes and
 comparing against these PNGs verifies the port.
+
+## Testing an XML layout
+
+A layout loads into a headless canvas like any tree, so it can be driven and compared the same way:
+
+```rust
+let mut canvas = Canvas::new();
+canvas.width = 400;
+canvas.height = 300;
+canvas.load_xml(include_str!("page.xml"), std::path::Path::new("."))?;   // or load_xml_file
+canvas.draw();
+move_mouse(&mut canvas, 50.0, 20.0);                                      // hover states, cursors, transitions
+let button = canvas.root.find("go").unwrap();
+```
+
+`tests/xml_and_states.rs` does this for states, display scale and fonts. A page's pixels can go in a golden image as
+usual, and a layout with a mistake fails to load with every problem listed (`LoadError`), which a test can assert on.

@@ -126,3 +126,50 @@ fn the_xml_state_errors_say_what_is_wrong() {
     let e = canvas.load_xml(r##"<Canvas><Stack hover:nonsense="1"/></Canvas>"##, Path::new(".")).unwrap_err();
     assert!(e.to_string().contains("unknown"), "{e}");
 }
+
+// ---- Display scale, fonts and the other things main added ----
+
+#[test]
+fn docking_to_the_screen_follows_the_logical_size_at_any_display_scale() {
+    let xml = r##"<Canvas><Stack id="dock" position="fixed" dock="bottom right" width="50" height="20" margin="0 10 10 0" background="#ffffff"/></Canvas>"##;
+    for scale in [1.0f32, 1.5, 2.0] {
+        let mut canvas = Canvas::new();
+        canvas.scale = scale;
+        // A 400x300 logical canvas, given in physical pixels as a host would.
+        canvas.width = (400.0 * scale) as u32;
+        canvas.height = (300.0 * scale) as u32;
+        canvas.load_xml(xml, Path::new(".")).unwrap();
+        canvas.draw();
+        let r = canvas.root.find("dock").unwrap().rect;
+        assert_eq!((r.x, r.y, r.w, r.h), (400 - 10 - 50, 300 - 10 - 20, 50, 20), "scale {scale}: the tree is in logical pixels");
+    }
+}
+
+#[test]
+fn xml_layouts_draw_at_the_scale_the_canvas_has() {
+    let mut canvas = Canvas::new();
+    canvas.scale = 2.0;
+    canvas.width = 400;
+    canvas.height = 200;
+    canvas.load_xml(r##"<Canvas><Stack id="s" width="50" height="20" cornerRadius="4 0 0 0" opacity="0.5" background="#ffffff" gradient="#000000 #ffffff 90"/></Canvas>"##, Path::new(".")).unwrap();
+    canvas.draw();
+    // `commands()` are logical; the physical ones a renderer gets are these scaled.
+    let logical = canvas.commands().iter().find(|c| matches!(c, DrawCmd::Box { .. })).unwrap();
+    let DrawCmd::Box { rect, radii, gradient, background, .. } = logical.scaled(canvas.effective_scale()) else { unreachable!() };
+    assert_eq!((rect.w, rect.h), (100, 40), "physical pixels");
+    assert_eq!(radii, [8, 0, 0, 0], "each corner scaled on its own");
+    let g = gradient.expect("the gradient survives scaling");
+    assert!((g.from.a - 0.5).abs() < 1e-3 && (background.a - 0.5).abs() < 1e-3, "opacity too");
+}
+
+#[test]
+fn font_weights_in_xml_reach_the_fonts_main_added() {
+    use pincel_core::element::ElementKind;
+    let mut canvas = Canvas::new();
+    canvas.load_xml(r##"<Canvas><Text id="a" fontFamily="mono" fontWeight="800">x</Text><Text id="b" fontWeight="1000">y</Text><Text id="c" fontWeight="semibold">z</Text></Canvas>"##, Path::new(".")).unwrap();
+    let weights: Vec<_> = ["a", "b", "c"].iter().map(|id| canvas.root.find(id).unwrap().style.font_weight).collect();
+    assert_eq!(weights, [Some(800), Some(1000), Some(600)]);
+    assert!(matches!(canvas.root.find("a").unwrap().kind, ElementKind::Text(_)));
+    // Past the CSS range is a mistake, not a silent clamp.
+    assert!(Canvas::new().load_xml(r##"<Canvas><Text fontWeight="1200">x</Text></Canvas>"##, Path::new(".")).is_err());
+}
