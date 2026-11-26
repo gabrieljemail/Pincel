@@ -11,6 +11,7 @@ pages document the desktop-application features added on top of the core.
 | [Input](input.md) | Per-element cursors, platform shortcuts (Ctrl vs. Cmd), smooth mouse-wheel scrolling |
 | [Testing](testing.md) | Headless rendering, golden-image tests, driving input from tests |
 | [Showcase app](showcase.md) | A window for trying all of the above by hand |
+| [TODO](TODO.md) | Planned features and known limits |
 
 ## Conventions
 
