@@ -110,6 +110,9 @@ void Canvas::SetSize(std::uint32_t width, std::uint32_t height) {
 	pincel_canvas_set_size(handle, width, height);
 }
 
+Cursor Canvas::GetCursor() const { return static_cast<Cursor>(pincel_canvas_get_cursor(handle)); }
+void Canvas::SetShortcutStyle(ShortcutStyle style) { pincel_canvas_set_shortcut_style(handle, static_cast<std::uint8_t>(style)); }
+
 void Canvas::SetScale(float scale) { pincel_canvas_set_scale(handle, scale); }
 void Canvas::SetSnapScale(bool snap) { pincel_canvas_set_snap_scale(handle, snap); }
 float Canvas::GetScale() const { return pincel_canvas_get_scale(handle); }

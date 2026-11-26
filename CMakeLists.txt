@@ -177,6 +177,14 @@ elseif(PINCEL_BUILD_EXAMPLE)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/build")
 endif()
 
+# The showcase (src/showcase): one window that exercises scale, state styles, fonts, cursors and shortcuts, for testing by hand.
+if(PINCEL_BUILD_EXAMPLE AND PINCEL_BUILD_RENDERER)
+    file(GLOB_RECURSE PINCEL_SHOWCASE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/showcase/*.cpp")
+    add_executable(PincelShowcase ${PINCEL_SHOWCASE_SOURCES})
+    target_link_libraries(PincelShowcase PRIVATE Pincel::Pincel)
+    set_target_properties(PincelShowcase PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/build")
+endif()
+
 # =============================================================================
 # 4. Benchmark (src/bench): headless timing of layout and rasterizing, no window or GPU needed
 # =============================================================================

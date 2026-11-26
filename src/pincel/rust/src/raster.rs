@@ -902,7 +902,7 @@ mod tests {
     #[test]
     fn bold_text_has_more_ink_than_regular() {
         let regular = FontKey::regular(FontFamily::Sans);
-        let bold = FontKey { bold: true, ..regular };
+        let bold = FontKey::bold(FontFamily::Sans);
         assert!(ink(bold).0 > ink(regular).0 * 11 / 10, "bold strokes are noticeably heavier");
     }
 

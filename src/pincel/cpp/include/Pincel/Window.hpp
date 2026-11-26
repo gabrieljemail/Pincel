@@ -97,6 +97,10 @@ public:
 	/// The user's own UI scale on top of the display's, such as a GUI scale setting. 1 by default.
 	void SetUiScale(float scale) { uiScale = scale; }
 
+	/// Reports the Control key as Super (Cmd) instead, and not as Control. For trying a Mac's shortcuts on a keyboard
+	/// without a Cmd key: with Canvas::SetShortcutStyle(ShortcutStyle::Mac), Ctrl+C then copies the way Cmd+C does on a Mac.
+	void SetControlAsSuper(bool remap) { controlAsSuper = remap; }
+
 	/// Rounds the scale down to a whole number, for pixel art and bitmap fonts. See Canvas::SetSnapScale().
 	void SetSnapScale(bool snap) { snapScale = snap; }
 
@@ -207,6 +211,12 @@ void main() {
 	int height;
 	float uiScale = 1.0f;
 	bool snapScale = false;
+	bool controlAsSuper = false;
+	/// GLFW's standard cursors by Cursor value, made when first needed (GLFWcursor*, kept opaque like the window), and which
+	/// is showing now so the window is only told when it changes.
+	void* cursors[14] = {};
+	int appliedCursor = -1;
+	void ApplyCursor(Cursor cursor);
 	/// VSync: Waits for display refresh cycles to present, limiting FPS to the monitor's refresh rate.
 	bool vsync = true;
 	/// The target FPS. This is always the refresh rate when VSync is on.

@@ -86,6 +86,16 @@ public:
 	/// can leave the game clickable. A press that began on the canvas is still the canvas's, including its release.
 	bool WantsMouse() const;
 
+	/// The mouse cursor the canvas wants as of the last Draw(): the one set on the element under the mouse (see
+	/// Element::SetCursor()), or the one a held press began on, so a drag keeps its cursor. Apply it to your window only while
+	/// WantsMouse() is true; over nothing, the cursor is yours.
+	Cursor GetCursor() const;
+
+	/// Which platform's conventions text editing follows: which modifier is for copy and paste (Ctrl, or Cmd on a Mac), how
+	/// the caret moves by word and to line ends, and what Home and End do. Auto, the default, is the Mac's on macOS and the
+	/// standard ones elsewhere. Report the Super key (Cmd) in KeyboardInput::modifiers for the Mac ones to work.
+	void SetShortcutStyle(ShortcutStyle style);
+
 	/// What the last Draw() did with the mouse wheel.
 	struct WheelUse { bool horizontal = false; bool vertical = false; };
 	/// The wheel is used by a scrolling element under the cursor that could still move (or the page, if the cursor is

@@ -73,6 +73,31 @@ enum class Align : std::uint8_t {
 	End = 2,   ///< Right, or bottom.
 };
 
+/// The mouse cursor to show over an element. The values are part of the ABI and match PincelCursor.
+enum class Cursor : std::uint8_t {
+	Default = 0,
+	Pointer = 1, ///< A hand, for something clickable.
+	Text = 2,    ///< An I-beam. An Input has this unless told otherwise.
+	Grab = 3,
+	Grabbing = 4,
+	NotAllowed = 5,
+	Crosshair = 6,
+	ResizeHorizontal = 7,
+	ResizeVertical = 8,
+	ResizeNwse = 9,  ///< The diagonal from top-left to bottom-right.
+	ResizeNesw = 10, ///< The diagonal from top-right to bottom-left.
+	Move = 11,
+	Wait = 12,
+	Hidden = 13,
+};
+
+/// Which platform's keyboard conventions text editing follows. See Canvas::SetShortcutStyle().
+enum class ShortcutStyle : std::uint8_t {
+	Auto = 0,     ///< Mac conventions on macOS, standard ones elsewhere. The default.
+	Standard = 1, ///< Ctrl+C copies, Ctrl+Left moves by word, Home and End go to the ends of the line.
+	Mac = 2,      ///< Cmd+C copies, Option+Left moves by word, Cmd+Left goes to the start of the line.
+};
+
 /// Whether an element can be the target of the mouse. See Element::SetPointerEvents().
 enum class PointerEvents : std::uint8_t {
 	Auto = 0, ///< The element is a target wherever it is. The default.

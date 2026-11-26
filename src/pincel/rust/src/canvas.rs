@@ -3,13 +3,13 @@ use std::cell::Cell;
 use crate::clipboard::Clipboard;
 use crate::dirty;
 use crate::draw_cmd::{text_px, DrawCmd, DrawCmdFfi, DrawCmdFontAtlas, DrawCmdGlyphQuad, Rect};
-use crate::element::{Element, Orientation};
+use crate::element::{Element, ElementKind, Orientation};
 use crate::font::{glyph_origin, FontKey, Fonts};
-use crate::input::{Input, UpdateCtx, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
+use crate::input::{Input, ShortcutStyle, UpdateCtx, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 use crate::layout::{layout, outer_size, View};
 use crate::raster::{cmd_bounds, Texture};
 use crate::registry;
-use crate::style::{Color, Overflow, PointerEvents, Position, TextShadow, TextStyle};
+use crate::style::{Color, Cursor, Overflow, PointerEvents, Position, TextShadow, TextStyle};
 
 /// The mouse buttons that are tracked, in the order of `press_targets`.
 const BUTTONS: [u8; 3] = [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE];
@@ -52,6 +52,12 @@ pub struct Canvas {
     /// What inputs copy to and paste from. Give it the host's clipboard with [`Clipboard::set_hooks`]; without one it
     /// keeps text in the canvas, so copying and pasting between its inputs still works.
     pub clipboard: Clipboard,
+
+    /// Which platform's conventions text editing follows: whether Ctrl or Cmd is the modifier for copy and paste, and how
+    /// the caret moves by word and to the ends of lines. `Auto` is the Mac's on macOS and the standard ones elsewhere.
+    pub shortcut_style: ShortcutStyle,
+    /// The cursor to show as of the last draw. See [`Canvas::cursor`].
+    cursor: Cursor,
 
     /// What the host told the canvas about this frame. The per-frame parts (wheel, button edges, key events,
     /// typed text) are cleared by `draw`, once every element has seen them.
@@ -135,6 +141,8 @@ impl Canvas {
             scroll_step: DEFAULT_SCROLL_STEP,
             content_height: 0,
             clipboard: Clipboard::default(),
+            shortcut_style: ShortcutStyle::Auto,
+            cursor: Cursor::Default,
             input: Input::default(),
             press_targets: [None; 3],
             wants_mouse: false,
@@ -190,6 +198,13 @@ impl Canvas {
         self.wants_mouse
     }
 
+    /// The mouse cursor the canvas wants as of the last draw: the one set on (or inherited by) the element under the
+    /// mouse, or on the one a held button was pressed on, so a drag keeps its cursor. Apply it only when
+    /// [`Canvas::wants_mouse`] is true. Over nothing the mouse is the host's, and so is its cursor.
+    pub fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
     /// Whether the last draw used the mouse wheel, as `(horizontal, vertical)`. It is used by a scrolling element under
     /// the cursor that could still move, or by the page when the cursor is in the canvas and the page could. A wheel the
     /// canvas didn't use (nothing could scroll, or everything is at its end, or the cursor is outside) is the host's,
@@ -219,6 +234,12 @@ impl Canvas {
     /// should keep drawing while this is true.
     pub fn is_animating(&self) -> bool {
         self.animating
+    }
+
+    /// The draw commands from the last layout, in logical pixels and before scrolling, which is how layout produced them.
+    /// For tests and tools that want to look at what a tree turned into; renderers use [`Canvas::draw_commands`].
+    pub fn commands(&self) -> &[DrawCmd] {
+        &self.cmds
     }
 
     /// The scale the canvas is really drawn at: `scale`, unless it isn't a positive number (then 1), and rounded down to
@@ -252,6 +273,7 @@ impl Canvas {
     /// pixels and everything inside works in logical ones, so it is converted for the duration and put back.
     fn prepare_draw(&mut self) -> bool {
         let scale = self.effective_scale();
+        self.input.keyboard.mac_style = self.shortcut_style.is_mac();
         let physical = (self.input.mouse.x, self.input.mouse.y);
         self.input.mouse.x /= scale;
         self.input.mouse.y /= scale;
@@ -263,7 +285,7 @@ impl Canvas {
     fn prepare_draw_logical(&mut self) -> bool {
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
-        let (colors_changed, moving) = advance_colors(&mut self.root, now);
+        let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text);
         self.animating = moving;
         // The wheel goes to a scrolling element under the mouse first, and only what it leaves goes to the page, which
         // takes it anywhere the cursor is in the canvas (not only over an element) if it has something to scroll.
@@ -284,10 +306,11 @@ impl Canvas {
         self.apply_scroll();
 
         self.update_elements();
+        self.cursor = self.resolve_cursor();
 
         // What the mouse did to each element this draw (hovered, pressed) decides its color, so take the colors again
         // now, or a hover would only show on the draw after the one that saw the mouse.
-        let (colors_changed, moving) = advance_colors(&mut self.root, now);
+        let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text);
         self.animating = moving;
 
         // An element that changed itself while reacting to input, or whose color just moved, needs the layout redone
@@ -474,6 +497,8 @@ impl Canvas {
         }
 
         let avail_w = self.logical_width();
+        // Layout reads the style that state styles (hover, focus...) resolved to, and the elements get their own back.
+        enter_layout_styles(&mut self.root);
         self.content_height = outer_size(&self.root, avail_w, &self.text, &mut self.fonts).1;
         self.cmds.clear();
         self.fixed_cmds.clear();
@@ -481,6 +506,7 @@ impl Canvas {
         let mut view = View::new(viewport, &mut self.fixed_cmds);
         layout(&mut self.root, 0, 0, avail_w, &self.text, &mut self.fonts, &mut self.cmds, &mut view);
         self.layout_uses_viewport = view.uses_viewport;
+        exit_layout_styles(&mut self.root);
 
         // Layout was in logical pixels. Everything drawn from here is in physical ones.
         self.uses_scaled = scale != 1.0;
@@ -509,6 +535,12 @@ impl Canvas {
             shift_rects(&mut self.root, self.applied_scroll - target);
             self.applied_scroll = target;
         }
+    }
+
+    /// The cursor for the element under the mouse, or for the one a held press began on.
+    fn resolve_cursor(&self) -> Cursor {
+        let held = self.press_targets[0].and_then(|uid| cursor_of(&self.root, uid, Cursor::Default));
+        held.or_else(|| cursor_at(&self.root, self.input.mouse.x, self.input.mouse.y, Cursor::Default)).unwrap_or_default()
     }
 
     /// Works out what the mouse is doing to each element, lets each one react to the input, then clears
@@ -640,14 +672,26 @@ fn push_glyph_quads(
 }
 
 /// Updates the colors every element is showing. Returns whether any changed, and whether any is still fading.
-fn advance_colors(el: &mut Element, now: f64) -> (bool, bool) {
-    let (mut changed, mut moving) = el.advance(now);
+fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle) -> (bool, bool) {
+    let (mut changed, mut moving) = el.advance(now, inherited);
+    let text = el.text_style(inherited);
     for child in &mut el.children {
-        let (child_changed, child_moving) = advance_colors(child, now);
+        let (child_changed, child_moving) = advance_colors(child, now, &text);
         changed |= child_changed;
         moving |= child_moving;
     }
     (changed, moving)
+}
+
+/// Puts each element's state-resolved style in place of its own for layout, and takes it out again.
+fn enter_layout_styles(el: &mut Element) {
+    el.enter_layout_style();
+    el.children.iter_mut().for_each(|child| enter_layout_styles(child));
+}
+
+fn exit_layout_styles(el: &mut Element) {
+    el.exit_layout_style();
+    el.children.iter_mut().for_each(|child| exit_layout_styles(child));
 }
 
 /// Moves `el` and everything below it down by `dy`.
@@ -692,6 +736,33 @@ fn hit_test(el: &Element, x: f32, y: f32) -> Option<u32> {
         .rev()
         .find_map(|child| hit_test(child, x, y))
         .or_else(|| (el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
+}
+
+/// The cursor an element shows: its own, or an I-beam for an Input, or what it is inside's.
+fn own_cursor(el: &Element, inherited: Cursor) -> Cursor {
+    el.style.cursor.unwrap_or(if matches!(el.kind, ElementKind::Input(_)) { Cursor::Text } else { inherited })
+}
+
+/// The cursor of the deepest element under the point (found the way `hit_test` does), or `None` if there is none.
+fn cursor_at(el: &Element, x: f32, y: f32, inherited: Cursor) -> Option<Cursor> {
+    if !el.style.visible || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y)) {
+        return None;
+    }
+    let own = own_cursor(el, inherited);
+    el.children
+        .iter()
+        .rev()
+        .find_map(|child| cursor_at(child, x, y, own))
+        .or_else(|| (el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(own))
+}
+
+/// The cursor of the element with this id, or `None` if it isn't in the tree.
+fn cursor_of(el: &Element, uid: u32, inherited: Cursor) -> Option<Cursor> {
+    let own = own_cursor(el, inherited);
+    if el.uid == uid {
+        return Some(own);
+    }
+    el.children.iter().find_map(|child| cursor_of(child, uid, own))
 }
 
 /// The deepest element under the point that takes keyboard input, or `None`.

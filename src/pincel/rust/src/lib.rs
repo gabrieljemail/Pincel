@@ -64,6 +64,7 @@ pub mod raster;
 pub mod rich;
 pub(crate) mod registry;
 pub mod tree;
+pub mod state_style;
 pub mod style;
 pub mod testing;
 pub mod text_input;

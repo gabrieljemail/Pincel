@@ -503,11 +503,13 @@ pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextSt
     // A radius can't be bigger than half the shorter side, or the corners would overlap.
     let radius = i32::from(el.style.corner_radius).min(w.min(h) / 2).max(0);
 
-    if el.background().a > 0.0 || (border.iter().any(|&b| b > 0) && el.border_color().a > 0.0) {
+    // The frame that is drawn can differ from the one layout reserved room for (a hover border), and is drawn inside.
+    let painted_border = el.painted_border(border);
+    if el.background().a > 0.0 || (painted_border.iter().any(|&b| b > 0) && el.border_color().a > 0.0) {
         out.push(DrawCmd::Box {
             rect,
             background: el.background(),
-            border,
+            border: painted_border,
             border_color: el.border_color(),
             radius,
             clip: view.clip,
@@ -958,8 +960,8 @@ mod tests {
         plain.style.font_family = Some(FontFamily::Mono);
 
         let cmds = run(&mut root, WIDE, &mut fonts);
-        let bold_italic = FontKey { family: FontFamily::Sans, bold: true, italic: true };
-        let mono_italic = FontKey { family: FontFamily::Mono, bold: false, italic: true };
+        let bold_italic = FontKey { family: FontFamily::Sans, weight: 700, italic: true };
+        let mono_italic = FontKey { family: FontFamily::Mono, weight: 400, italic: true };
         assert_eq!(text_styles(&cmds).iter().map(|t| t.2).collect::<Vec<_>>(), vec![bold_italic, mono_italic]);
         assert!(cmds.iter().all(|c| !matches!(c, DrawCmd::Text { font_size, .. } if *font_size != 30)));
     }

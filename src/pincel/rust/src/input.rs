@@ -193,6 +193,33 @@ pub struct Keyboard {
     pub text: String,
     /// Modifiers that are held now, as a mask of `MOD_*`.
     pub modifiers: u8,
+    /// Whether shortcuts follow the Mac's conventions: Cmd (Super) is the primary modifier instead of Ctrl, Option
+    /// moves by word, and Cmd moves to the start or end of a line. The canvas sets this each frame from its
+    /// [`ShortcutStyle`] before elements see the keyboard, so it doesn't need to be set by the host.
+    pub mac_style: bool,
+}
+
+/// Which platform's keyboard conventions text editing follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShortcutStyle {
+    /// Mac conventions on macOS, and the standard (Windows and Linux) ones everywhere else.
+    #[default]
+    Auto,
+    /// Ctrl is the primary modifier (Ctrl+C copies, Ctrl+Left moves by word, Home and End go to the line's ends).
+    Standard,
+    /// Cmd is the primary modifier (Cmd+C copies, Option+Left moves by word, Cmd+Left goes to the line's start).
+    Mac,
+}
+
+impl ShortcutStyle {
+    /// Whether this resolves to the Mac conventions.
+    pub fn is_mac(self) -> bool {
+        match self {
+            ShortcutStyle::Auto => cfg!(target_os = "macos"),
+            ShortcutStyle::Standard => false,
+            ShortcutStyle::Mac => true,
+        }
+    }
 }
 
 impl Keyboard {
@@ -209,6 +236,21 @@ impl Keyboard {
 
     pub fn control(&self) -> bool {
         self.modifiers & MOD_CONTROL != 0
+    }
+
+    pub fn alt(&self) -> bool {
+        self.modifiers & MOD_ALT != 0
+    }
+
+    /// The Super key: Windows or Cmd.
+    pub fn super_key(&self) -> bool {
+        self.modifiers & MOD_SUPER != 0
+    }
+
+    /// Whether the primary shortcut modifier is held: Cmd with Mac conventions, and Ctrl otherwise. This is the one that
+    /// goes with C, X, V, A and the other command shortcuts, so they are the platform's usual ones.
+    pub fn primary(&self) -> bool {
+        if self.mac_style { self.super_key() } else { self.control() }
     }
 }
 
@@ -240,6 +282,7 @@ impl Input {
             events,
             text,
             modifiers,
+            mac_style: self.keyboard.mac_style,
         };
     }
 }

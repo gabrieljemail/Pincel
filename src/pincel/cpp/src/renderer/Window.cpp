@@ -267,11 +267,13 @@ void Window::PollEvents() {
 
 	// Modifiers are also "held right now", so poll them rather than trusting the last key event's mods.
 	auto down = [&](int k) { return glfwGetKey(window, k) == GLFW_PRESS; };
+	const bool control = down(GLFW_KEY_LEFT_CONTROL) || down(GLFW_KEY_RIGHT_CONTROL);
+	const bool super_ = down(GLFW_KEY_LEFT_SUPER) || down(GLFW_KEY_RIGHT_SUPER);
 	keyboardInput.modifiers = static_cast<std::uint8_t>(
 		(down(GLFW_KEY_LEFT_SHIFT) || down(GLFW_KEY_RIGHT_SHIFT)     ? Modifier::Shift   : 0) |
-		(down(GLFW_KEY_LEFT_CONTROL) || down(GLFW_KEY_RIGHT_CONTROL) ? Modifier::Control : 0) |
+		(control && !controlAsSuper                                  ? Modifier::Control : 0) |
 		(down(GLFW_KEY_LEFT_ALT) || down(GLFW_KEY_RIGHT_ALT)         ? Modifier::Alt     : 0) |
-		(down(GLFW_KEY_LEFT_SUPER) || down(GLFW_KEY_RIGHT_SUPER)     ? Modifier::Super   : 0));
+		(super_ || (control && controlAsSuper)                       ? Modifier::Super   : 0));
 }
 
 void Window::Render() {
@@ -297,6 +299,8 @@ void Window::Render() {
 	canvas->SetSnapScale(snapScale);
 	canvas->SetInput(mouseInput, keyboardInput);
 	DrawData data = canvas->BuildDrawData();
+	// The canvas's cursor applies while the mouse is over something of its, and otherwise the plain arrow.
+	ApplyCursor(canvas->WantsMouse() ? canvas->GetCursor() : Cursor::Default);
 	double drawEnd = glfwGetTime();
 
 	glViewport(0, 0, width, height);
@@ -494,8 +498,44 @@ void Window::Run() {
 	}
 }
 
+void Window::ApplyCursor(Cursor cursor) {
+	const int index = static_cast<int>(cursor);
+	if (window == nullptr || index < 0 || index > static_cast<int>(Cursor::Hidden) || index == appliedCursor) return;
+	appliedCursor = index;
+	if (cursor == Cursor::Hidden) {
+		glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_HIDDEN);
+		return;
+	}
+	glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+	if (cursors[index] == nullptr) {
+		int shape = GLFW_ARROW_CURSOR;
+		switch (cursor) {
+			case Cursor::Pointer: shape = GLFW_POINTING_HAND_CURSOR; break;
+			case Cursor::Text: shape = GLFW_IBEAM_CURSOR; break;
+			case Cursor::Grab: case Cursor::Grabbing: shape = GLFW_RESIZE_ALL_CURSOR; break; // GLFW has no hand-grab shape.
+			case Cursor::NotAllowed: shape = GLFW_NOT_ALLOWED_CURSOR; break;
+			case Cursor::Crosshair: shape = GLFW_CROSSHAIR_CURSOR; break;
+			case Cursor::ResizeHorizontal: shape = GLFW_RESIZE_EW_CURSOR; break;
+			case Cursor::ResizeVertical: shape = GLFW_RESIZE_NS_CURSOR; break;
+			case Cursor::ResizeNwse: shape = GLFW_RESIZE_NWSE_CURSOR; break;
+			case Cursor::ResizeNesw: shape = GLFW_RESIZE_NESW_CURSOR; break;
+			case Cursor::Move: shape = GLFW_RESIZE_ALL_CURSOR; break;
+			case Cursor::Wait: shape = GLFW_ARROW_CURSOR; break; // GLFW has no busy cursor either.
+			default: break;
+		}
+		cursors[index] = glfwCreateStandardCursor(shape);
+	}
+	// A shape this platform doesn't have stays null, which is the arrow.
+	glfwSetCursor(window, static_cast<GLFWcursor*>(cursors[index]));
+}
+
 void Window::Shutdown() {
 	if (window != nullptr) {
+		for (void*& cursor : cursors) {
+			if (cursor != nullptr) glfwDestroyCursor(static_cast<GLFWcursor*>(cursor));
+			cursor = nullptr;
+		}
+		appliedCursor = -1;
 		// GL objects go while their context is still current.
 		glfwMakeContextCurrent(window);
 		if (drawProgram != 0) glDeleteProgram(drawProgram);

@@ -52,7 +52,7 @@ If using the XML approach, here is an example:
 		<!-- These tags don't actually make an element, they are base styles because they are inside a <Theme> tag. That's also why they are self-closing here. -->
 		<!-- Also, properties that have a colon after them are objects, and after the colon is the key. -->
 		<!-- Padding and margin have these keys, where right takes precedence over left: { u16 base, u16 x, u16 y, /* u16 top, right, bottom, left */ } -->
-		<!-- Lastly, the hover key for colors is implemented independently by the element, which the built-in Button does implement. -->
+		<!-- Lastly, a state like hover, active (or pressed) or focus can go on any property, in either order: background:hover and hover:background mean the same thing. They fade with the element's transition. Border width, colors and radius only repaint (the border draws inside the box, so nothing moves); padding, margin, gap, width, height and font size relayout. -->
 		<Button background="#0060cb" background:hover="#2282ed" foreground="#f7f7f7" margin:top="8" alignItems:x="center" alignItems:y="center" padding:base="8" padding:x="12" cornerRadius="8" />
 	</Theme>
 	<Stack orientation="vertical">

@@ -99,7 +99,8 @@ pub struct DrawCmdBox {
 #[derive(Clone, Copy)]
 pub struct DrawCmdFont {
     pub family: u16,
-    pub bold: u8,
+    /// 1 to 1000, on the CSS scale.
+    pub weight: u16,
     pub italic: u8,
 }
 
@@ -328,7 +329,7 @@ impl DrawCmdFfi {
                         text_len: text.len(),
                         font: DrawCmdFont {
                             family: font.family.0,
-                            bold: u8::from(font.bold),
+                            weight: font.weight,
                             italic: u8::from(font.italic),
                         },
                         font_size: *font_size,

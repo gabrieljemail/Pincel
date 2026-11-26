@@ -13,28 +13,31 @@ use fontdue::{Font, FontSettings};
 
 use crate::style::{FontFamily, FontStyle};
 
-/// Weights from this up are drawn with the bold face of a family.
-const BOLD_FROM: u16 = 600;
+/// The weight of a regular face, and of a bold one, on the CSS scale (100 thin to 900 black).
+pub const WEIGHT_REGULAR: u16 = 400;
+pub const WEIGHT_BOLD: u16 = 700;
 
-/// A face to draw with: a family, and whether it is the bold and/or italic one.
+/// A face to draw with: a family, a weight and whether it is italic. The face drawn is the family's closest to this
+/// (see [`FamilyEntry::pick`]), so asking for 500 from a family with only regular and bold draws regular.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FontKey {
     pub family: FontFamily,
-    pub bold: bool,
+    /// 1 to 1000, on the CSS scale.
+    pub weight: u16,
     pub italic: bool,
 }
 
 impl FontKey {
     pub fn new(family: FontFamily, weight: u16, style: FontStyle) -> FontKey {
-        FontKey {
-            family,
-            bold: weight >= BOLD_FROM,
-            italic: style == FontStyle::Italic,
-        }
+        FontKey { family, weight: weight.clamp(1, 1000), italic: style == FontStyle::Italic }
     }
 
     pub const fn regular(family: FontFamily) -> FontKey {
-        FontKey { family, bold: false, italic: false }
+        FontKey { family, weight: WEIGHT_REGULAR, italic: false }
+    }
+
+    pub const fn bold(family: FontFamily) -> FontKey {
+        FontKey { family, weight: WEIGHT_BOLD, italic: false }
     }
 }
 
@@ -59,10 +62,20 @@ impl FaceData {
     }
 }
 
+/// One face of a family: its data (and which font in it, for a collection), and where it sits on the weight scale.
+#[derive(Clone)]
+struct FaceEntry {
+    data: FaceData,
+    /// Which font of a TrueType Collection. 0 for a plain font file.
+    index: u32,
+    weight: u16,
+    italic: bool,
+}
+
 struct FamilyEntry {
     name: String,
-    /// Regular, italic, bold, bold italic. Only the regular one has to be there.
-    faces: [Option<FaceData>; 4],
+    /// Every face of the family, in the order registered. There is always at least one.
+    faces: Vec<FaceEntry>,
     /// Another family to take glyphs from when this one doesn't have them.
     fallback: Option<FontFamily>,
     /// The pixel height this family was designed on if it is a pixel font, or 0 for an ordinary smooth one.
@@ -71,15 +84,37 @@ struct FamilyEntry {
 }
 
 impl FamilyEntry {
-    /// Which of the faces to draw for a request: the one asked for if the family has it, else the closest it has.
-    fn pick(&self, bold: bool, italic: bool) -> usize {
-        let preference: &[usize] = match (bold, italic) {
-            (false, false) => &[0],
-            (false, true) => &[1, 0],
-            (true, false) => &[2, 0],
-            (true, true) => &[3, 2, 1, 0],
+    /// Which face to draw for a request, as an index into `faces`. This is CSS's font matching:
+    ///
+    /// 1. Style first. An italic request takes the italic faces if there are any, and otherwise the upright ones
+    ///    (never made up). An upright request takes upright faces, and italic ones only if there are no others.
+    /// 2. Then weight among those. The exact weight if there is one. Otherwise, for 400 the nearest of 500, then
+    ///    lighter ones (closest first), then heavier ones; for 500 the same with 400 tried first; for lighter than 400,
+    ///    lighter ones first then heavier; and for heavier than 500, heavier ones first then lighter.
+    fn pick(&self, weight: u16, italic: bool) -> usize {
+        let styled = |want: bool| (0..self.faces.len()).filter(move |&i| self.faces[i].italic == want);
+        let pool: Vec<usize> = {
+            let wanted: Vec<usize> = styled(italic).collect();
+            if wanted.is_empty() { styled(!italic).collect() } else { wanted }
         };
-        preference.iter().copied().find(|&i| self.faces[i].is_some()).unwrap_or(0)
+        let weight_of = |i: usize| self.faces[i].weight;
+        let exact = |w: u16| pool.iter().copied().find(|&i| weight_of(i) == w);
+        // The nearest face on one side of `from`: lighter ones are searched from heaviest down, heavier from lightest up.
+        let lighter = |below: u16| pool.iter().copied().filter(|&i| weight_of(i) <= below).max_by_key(|&i| (weight_of(i), std::cmp::Reverse(i)));
+        let heavier = |above: u16| pool.iter().copied().filter(|&i| weight_of(i) >= above).min_by_key(|&i| (weight_of(i), i));
+
+        let found = if let Some(i) = exact(weight) {
+            Some(i)
+        } else if weight == 400 {
+            exact(500).or_else(|| lighter(399)).or_else(|| heavier(501))
+        } else if weight == 500 {
+            exact(400).or_else(|| lighter(399)).or_else(|| heavier(501))
+        } else if weight < 400 {
+            lighter(weight).or_else(|| heavier(weight))
+        } else {
+            heavier(weight).or_else(|| lighter(weight))
+        };
+        found.unwrap_or(0)
     }
 }
 
@@ -88,7 +123,7 @@ fn library() -> &'static RwLock<Vec<FamilyEntry>> {
     LIBRARY.get_or_init(|| {
         let built_in = |name: &str, faces: [&'static [u8]; 4]| FamilyEntry {
             name: name.to_string(),
-            faces: faces.map(|bytes| Some(FaceData::Static(bytes))),
+            faces: four_faces(faces.map(|bytes| Some(FaceData::Static(bytes)))),
             fallback: None,
             pixel_grid: 0,
         };
@@ -136,20 +171,114 @@ pub fn library_revision() -> u64 {
 
 static LIBRARY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The faces of the classic four-slot family (regular, italic, bold, bold italic) as entries on the weight scale.
+fn four_faces(faces: [Option<FaceData>; 4]) -> Vec<FaceEntry> {
+    let slots = [(WEIGHT_REGULAR, false), (WEIGHT_REGULAR, true), (WEIGHT_BOLD, false), (WEIGHT_BOLD, true)];
+    faces.into_iter().zip(slots).filter_map(|(data, (weight, italic))| data.map(|data| FaceEntry { data, index: 0, weight, italic })).collect()
+}
+
 pub fn register_family(name: &str, faces: [Option<Vec<u8>>; 4]) -> Result<FontFamily, String> {
-    if name.trim().is_empty() {
-        return Err("a font family needs a name".to_string());
-    }
     if faces[0].is_none() {
         return Err(format!("{name}: a font family needs at least a regular face"));
     }
     let faces = faces.map(|face| face.map(|bytes| FaceData::Owned(bytes.into())));
-    for (i, face) in faces.iter().enumerate() {
-        if let Some(face) = face {
-            ttf_parser::Face::parse(face.bytes(), 0).map_err(|e| format!("{name}: face {i} isn't a usable font: {e}"))?;
+    add_family(name, four_faces(faces))
+}
+
+/// A font file to put in a family, with where it sits on the weight scale if it isn't to be read from the file.
+pub struct FaceInput {
+    /// The file (or collection) contents.
+    pub bytes: Arc<[u8]>,
+    /// Which font of a TrueType Collection, 0 for a plain font.
+    pub index: u32,
+    /// 1 to 1000. `None` reads it from the font's OS/2 table, which is right for nearly every font.
+    pub weight: Option<u16>,
+    /// `None` reads it from the font.
+    pub italic: Option<bool>,
+}
+
+/// Adds a family made of any number of faces at any weights, such as Thin through Black, regular and italic. The weight
+/// and italic of each is read from the font unless given. What is asked for is matched to the closest face (see
+/// [`FamilyEntry::pick`]'s rules: CSS's), so a family doesn't need every weight. Two faces at the same weight and
+/// style: the first wins.
+pub fn register_family_faces(name: &str, inputs: Vec<FaceInput>) -> Result<FontFamily, String> {
+    if inputs.is_empty() {
+        return Err(format!("{name}: a font family needs at least one face"));
+    }
+    let mut faces = Vec::with_capacity(inputs.len());
+    for (i, input) in inputs.into_iter().enumerate() {
+        let parsed = ttf_parser::Face::parse(&input.bytes, input.index).map_err(|e| format!("{name}: face {i} isn't a usable font: {e}"))?;
+        let weight = input.weight.unwrap_or_else(|| parsed.weight().to_number()).clamp(1, 1000);
+        let italic = input.italic.unwrap_or_else(|| parsed.is_italic());
+        faces.push(FaceEntry { data: FaceData::Owned(input.bytes), index: input.index, weight, italic });
+    }
+    add_family(name, faces)
+}
+
+/// The name a font's family goes by in a collection: its typographic family if it has one (name ID 16, which is what
+/// makes "Inter Black" part of "Inter"), else the plain family name (ID 1).
+fn family_name_of(face: &ttf_parser::Face) -> Option<String> {
+    let find = |id: u16| face.names().into_iter().find(|n| n.name_id == id && n.is_unicode()).and_then(|n| n.to_string());
+    find(16).or_else(|| find(1))
+}
+
+/// The families inside a font file and how many faces each has: a collection often holds several (Inter's holds
+/// "Inter" and "Inter Display", 18 faces each). A plain font file is a collection of one.
+pub fn collection_families(bytes: &[u8]) -> Result<Vec<(String, usize)>, String> {
+    let count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
+    let mut families: Vec<(String, usize)> = Vec::new();
+    for index in 0..count {
+        let face = ttf_parser::Face::parse(bytes, index).map_err(|e| format!("font {index} isn't usable: {e}"))?;
+        let name = family_name_of(&face).unwrap_or_default();
+        match families.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            Some((_, n)) => *n += 1,
+            None => families.push((name, 1)),
         }
     }
+    Ok(families)
+}
 
+/// Adds a family from a TrueType Collection (`.ttc`), or a plain font, taking all its faces that belong to one
+/// family. `source_family` says which (see [`collection_families`]); `None` takes the family of the first font. Every
+/// face of the collection is shared in memory, so Thin to Black in regular and italic costs one copy of the file, and
+/// each face is only parsed when first drawn.
+pub fn register_family_collection(name: &str, bytes: Vec<u8>, source_family: Option<&str>) -> Result<FontFamily, String> {
+    let bytes: Arc<[u8]> = bytes.into();
+    let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+    let wanted = match source_family {
+        Some(family) => family.to_string(),
+        None => {
+            let first = ttf_parser::Face::parse(&bytes, 0).map_err(|e| format!("{name}: not a usable font: {e}"))?;
+            family_name_of(&first).unwrap_or_default()
+        }
+    };
+    let mut inputs = Vec::new();
+    for index in 0..count {
+        let Ok(face) = ttf_parser::Face::parse(&bytes, index) else { continue };
+        if family_name_of(&face).is_some_and(|n| n.eq_ignore_ascii_case(&wanted)) {
+            inputs.push(FaceInput { bytes: Arc::clone(&bytes), index, weight: None, italic: None });
+        }
+    }
+    if inputs.is_empty() {
+        let available = collection_families(&bytes).map(|f| f.into_iter().map(|(n, _)| n).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        return Err(format!("{name}: no font family `{wanted}` in the file (it has: {available})"));
+    }
+    register_family_faces(name, inputs)
+}
+
+/// Like [`register_family_collection`], reading the file.
+pub fn register_family_collection_file(name: &str, path: &str, source_family: Option<&str>) -> Result<FontFamily, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    register_family_collection(name, bytes, source_family)
+}
+
+fn add_family(name: &str, faces: Vec<FaceEntry>) -> Result<FontFamily, String> {
+    if name.trim().is_empty() {
+        return Err("a font family needs a name".to_string());
+    }
+    for (i, face) in faces.iter().enumerate() {
+        ttf_parser::Face::parse(face.data.bytes(), face.index).map_err(|e| format!("{name}: face {i} isn't a usable font: {e}"))?;
+    }
     let mut library = library().write().unwrap_or_else(|e| e.into_inner());
     if library.iter().any(|entry| entry.name.eq_ignore_ascii_case(name)) {
         return Err(format!("a font family named {name} already exists"));
@@ -397,16 +526,17 @@ impl Fonts {
         let library = read_library();
         let id = if usize::from(key.family.0) < library.len() { key.family.0 } else { 0 };
         let entry = &library[usize::from(id)];
-        let face = entry.pick(key.bold, key.italic);
+        let face = entry.pick(key.weight, key.italic);
         let slot = (id, face);
         if !self.faces.contains_key(&slot) {
-            let bytes = entry.faces[face].as_ref().expect("the pick is a face that exists").bytes();
-            let font = match Font::from_bytes(bytes, FontSettings::default()) {
+            let entry_face = &entry.faces[face];
+            let settings = FontSettings { collection_index: entry_face.index, ..FontSettings::default() };
+            let font = match Font::from_bytes(entry_face.data.bytes(), settings) {
                 Ok(font) => font,
                 Err(_) => {
                     // Passed the quick check at registration but can't be read, so draw with the built-in face
                     // rather than fail. (Built-in fonts are known good.)
-                    let built_in = read_library()[0].faces[0].as_ref().expect("the built-in family has a regular face").bytes().to_vec();
+                    let built_in = read_library()[0].faces[0].data.bytes().to_vec();
                     Font::from_bytes(built_in, FontSettings::default()).expect("the built-in font is valid")
                 }
             };
@@ -630,21 +760,172 @@ mod tests {
     const MONO: FontKey = FontKey::regular(FontFamily::Mono);
 
     #[test]
-    fn weight_and_style_pick_the_face() {
+    fn weight_and_style_make_distinct_keys() {
         let key = |weight, style| FontKey::new(FontFamily::Sans, weight, style);
         assert_eq!(key(400, FontStyle::Normal), SANS);
-        assert!(!key(500, FontStyle::Normal).bold);
-        assert!(key(600, FontStyle::Normal).bold);
-        assert!(key(900, FontStyle::Normal).bold);
+        assert_eq!(key(700, FontStyle::Normal), FontKey::bold(FontFamily::Sans));
+        assert_eq!(key(0, FontStyle::Normal).weight, 1, "clamped");
+        assert_eq!(key(5000, FontStyle::Normal).weight, 1000);
         assert!(key(400, FontStyle::Italic).italic);
-        // All eight faces map to distinct slots.
-        let mut seen = std::collections::HashSet::new();
-        for family in [FontFamily::Sans, FontFamily::Mono] {
-            for (weight, style) in [(400, FontStyle::Normal), (400, FontStyle::Italic), (700, FontStyle::Normal), (700, FontStyle::Italic)] {
-                assert!(seen.insert(FontKey::new(family, weight, style)));
-            }
+        assert_ne!(key(500, FontStyle::Normal), key(400, FontStyle::Normal), "every weight is its own key");
+    }
+
+    /// A family entry with faces at these `(weight, italic)`s, for testing which one a request picks.
+    fn entry(faces: &[(u16, bool)]) -> FamilyEntry {
+        FamilyEntry {
+            name: String::new(),
+            faces: faces.iter().map(|&(weight, italic)| FaceEntry { data: FaceData::Static(&[]), index: 0, weight, italic }).collect(),
+            fallback: None,
+            pixel_grid: 0,
         }
-        assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn requests_pick_the_closest_face_the_way_css_does() {
+        // Index = position in the list, so each answer says which face.
+        let e = entry(&[(300, false), (400, false), (500, false), (600, false), (700, false), (900, false)]);
+        assert_eq!(e.pick(500, false), 2, "exact");
+        assert_eq!(e.pick(900, false), 5, "exact");
+        assert_eq!(e.pick(800, false), 5, "over: the next heavier");
+        assert_eq!(e.pick(650, false), 4, "over: the next heavier is 700");
+        assert_eq!(e.pick(100, false), 0, "under 400: nothing lighter than 300 so the next heavier");
+        assert_eq!(e.pick(350, false), 0, "under 400: lighter first");
+
+        // 400 prefers 500 before going lighter, and 500 prefers 400 before going heavier.
+        let no_400 = entry(&[(300, false), (500, false), (700, false)]);
+        assert_eq!(no_400.pick(400, false), 1);
+        let no_500 = entry(&[(300, false), (400, false), (700, false)]);
+        assert_eq!(no_500.pick(500, false), 1);
+        // And without either, lighter beats heavier for both.
+        let neither = entry(&[(300, false), (700, false)]);
+        assert_eq!(neither.pick(400, false), 0);
+        assert_eq!(neither.pick(500, false), 0);
+        assert_eq!(entry(&[(700, false), (900, false)]).pick(400, false), 0, "only heavier ones: the lightest of them");
+        // Heavy requests go heavier first, then lighter.
+        assert_eq!(entry(&[(300, false), (400, false)]).pick(800, false), 1);
+    }
+
+    #[test]
+    fn style_is_chosen_before_weight() {
+        let e = entry(&[(400, false), (400, true), (700, false), (700, true)]);
+        assert_eq!(e.pick(700, true), 3);
+        assert_eq!(e.pick(600, true), 3, "italic pool first, then weight");
+        assert_eq!(e.pick(400, false), 0);
+        // No italic faces at all: upright is used, never made up.
+        let upright = entry(&[(400, false), (700, false)]);
+        assert_eq!(upright.pick(700, true), 1);
+        // No upright ones: an upright request takes what there is.
+        assert_eq!(entry(&[(400, true)]).pick(400, false), 0);
+        // Only italic at some weights: italic at the weight it has, even if upright has a closer weight.
+        let mixed = entry(&[(400, false), (500, false), (400, true)]);
+        assert_eq!(mixed.pick(500, true), 2);
+    }
+
+    #[test]
+    fn four_face_families_pick_regular_up_to_500_and_bold_above() {
+        let four = entry(&[(400, false), (400, true), (700, false), (700, true)]);
+        for (weight, italic, expected) in [(100, false, 0), (400, false, 0), (500, false, 0), (501, false, 2), (600, false, 2), (700, false, 2), (900, false, 2), (400, true, 1), (500, true, 1), (600, true, 3), (900, true, 3)] {
+            assert_eq!(four.pick(weight, italic), expected, "{weight} {italic}");
+        }
+    }
+
+    /// Builds a TrueType Collection out of plain font files, so collections can be tested without a big one on disk.
+    /// A collection is a small header of offsets to ordinary fonts whose table records point at absolute file offsets,
+    /// so each font is copied in with those offsets moved to where it ended up.
+    fn make_ttc(fonts: &[&[u8]]) -> Vec<u8> {
+        let header = 12 + 4 * fonts.len();
+        let mut out = vec![0u8; header];
+        out[..4].copy_from_slice(b"ttcf");
+        out[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        out[8..12].copy_from_slice(&(fonts.len() as u32).to_be_bytes());
+        for (i, font) in fonts.iter().enumerate() {
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            let base = out.len() as u32;
+            out[12 + 4 * i..16 + 4 * i].copy_from_slice(&base.to_be_bytes());
+            let mut copy = font.to_vec();
+            let tables = u16::from_be_bytes([copy[4], copy[5]]) as usize;
+            for t in 0..tables {
+                let at = 12 + 16 * t + 8; // The record's offset field.
+                let offset = u32::from_be_bytes(copy[at..at + 4].try_into().unwrap()) + base;
+                copy[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+            }
+            out.extend_from_slice(&copy);
+        }
+        out
+    }
+
+    const LATO_BOLD: &[u8] = include_bytes!("../assets/Lato-Bold.ttf");
+    const LATO_ITALIC: &[u8] = include_bytes!("../assets/Lato-Italic.ttf");
+
+    #[test]
+    fn a_collection_becomes_one_family_with_weights_read_from_the_fonts() {
+        let ttc = make_ttc(&[LATO, LATO_BOLD, LATO_ITALIC, JETBRAINS]);
+        assert_eq!(ttf_parser::fonts_in_collection(&ttc), Some(4), "a real collection");
+        let families = collection_families(&ttc).unwrap();
+        assert_eq!(families.iter().map(|(n, c)| (n.as_str(), *c)).collect::<Vec<_>>(), vec![("Lato", 3), ("JetBrains Mono", 1)]);
+
+        let lato = register_family_collection("Test Collection Lato", ttc.clone(), None).unwrap();
+        let (regular, bold, italic) = (FontKey::regular(lato), FontKey::bold(lato), FontKey::new(lato, 400, FontStyle::Italic));
+        let mut fonts = Fonts::new();
+        // Each face is the right font from the collection, not just the first: they measure like the standalone files.
+        let alone = family("Test Lato Alone", [Some(LATO), Some(LATO_ITALIC), Some(LATO_BOLD), None]);
+        let alone_bold = FontKey::bold(alone);
+        for text in ["Hamburgefonstiv", "Quick brown fox"] {
+            assert_eq!(fonts.text_width(regular, 20, text), fonts.text_width(FontKey::regular(alone), 20, text));
+            assert_eq!(fonts.text_width(bold, 20, text), fonts.text_width(alone_bold, 20, text));
+            assert_eq!(fonts.text_width(italic, 20, text), fonts.text_width(FontKey::new(alone, 400, FontStyle::Italic), 20, text));
+        }
+        assert!(fonts.text_width(bold, 20, "Hamburgefonstiv") > fonts.text_width(regular, 20, "Hamburgefonstiv"));
+        // 600 has no face of its own, so goes to the next heavier one.
+        assert_eq!(fonts.text_width(FontKey::new(lato, 600, FontStyle::Normal), 20, "Hamburg"), fonts.text_width(bold, 20, "Hamburg"));
+    }
+
+    #[test]
+    fn a_collection_can_be_asked_for_one_of_its_families() {
+        let ttc = make_ttc(&[LATO, JETBRAINS, LATO_BOLD]);
+        let mono = register_family_collection("Test Collection Mono", ttc.clone(), Some("jetbrains mono")).unwrap();
+        let mut fonts = Fonts::new();
+        assert_eq!(fonts.text_width(FontKey::regular(mono), 16, "iiMM"), fonts.text_width(MONO, 16, "iiMM"), "ignoring case, and the font at index 1");
+        let error = register_family_collection("Test Collection Missing", ttc, Some("Nope")).err().unwrap();
+        assert!(error.contains("Nope") && error.contains("Lato"), "says what it has: {error}");
+        assert!(register_family_collection("Test Collection Junk", b"not a font".to_vec(), None).is_err());
+    }
+
+    #[test]
+    fn explicit_weights_override_the_fonts_and_every_face_is_reachable() {
+        // Thin to Black from two files, by saying where each goes.
+        let face = |bytes: &'static [u8], weight| FaceInput { bytes: Arc::from(bytes), index: 0, weight: Some(weight), italic: Some(false) };
+        let faces = register_family_faces("Test Weights", vec![face(LATO, 300), face(LATO_BOLD, 800)]).unwrap();
+        let mut fonts = Fonts::new();
+        let width = |fonts: &mut Fonts, weight| fonts.text_width(FontKey::new(faces, weight, FontStyle::Normal), 20, "Hamburgefonstiv");
+        assert_eq!(width(&mut fonts, 300), width(&mut fonts, 100), "lighter than anything: the lightest");
+        assert_eq!(width(&mut fonts, 400), width(&mut fonts, 300), "400 goes to the nearest lighter, 300");
+        assert_eq!(width(&mut fonts, 700), width(&mut fonts, 800));
+        assert!(width(&mut fonts, 800) > width(&mut fonts, 300));
+        assert!(register_family_faces("Test No Faces", vec![]).is_err());
+    }
+
+    /// Not a test of the repository: checks a real collection. Run with the path in `PINCEL_TTC`:
+    /// `PINCEL_TTC=C:/Users/me/Downloads/Inter.ttc cargo test real_collection -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_collection_has_every_weight() {
+        let path = std::env::var("PINCEL_TTC").expect("set PINCEL_TTC to a .ttc file");
+        let bytes = std::fs::read(&path).unwrap();
+        println!("{:?}", collection_families(&bytes).unwrap());
+        let inter = register_family_collection("Real Collection", bytes, None).unwrap();
+        let mut fonts = Fonts::new();
+        let mut widths = Vec::new();
+        for weight in [100, 200, 300, 400, 500, 600, 700, 800, 900] {
+            let w = fonts.text_width(FontKey::new(inter, weight, FontStyle::Normal), 24, "Hamburgefonstiv");
+            println!("{weight}: {w:.2}");
+            widths.push(w);
+        }
+        assert!(widths.windows(2).all(|p| p[1] > p[0]), "heavier is wider in Inter, and every weight is its own face: {widths:?}");
+        let italic = fonts.text_width(FontKey::new(inter, 500, FontStyle::Italic), 24, "Hamburgefonstiv");
+        println!("500 italic: {italic:.2}");
     }
 
     #[test]
@@ -715,13 +996,13 @@ mod tests {
         let with_bold = family("Test With Bold", [Some(JETBRAINS), None, Some(JETBRAINS_BOLD), None]);
         let mut fonts = Fonts::new();
 
-        let bold = |family| FontKey { family, bold: true, italic: false };
+        let bold = |family| FontKey::bold(family);
         let regular = |family| FontKey::regular(family);
         assert_eq!(fonts.glyph(bold(regular_only), 'M', 16).face, bold(regular_only), "asked for, so named, but");
         let width = |fonts: &mut Fonts, key| fonts.glyph(key, 'M', 24).height * 1000 + fonts.glyph(key, 'M', 24).width;
         assert_eq!(width(&mut fonts, bold(regular_only)), width(&mut fonts, regular(regular_only)), "drawn with the regular face");
         assert_ne!(width(&mut fonts, bold(with_bold)), width(&mut fonts, regular(with_bold)), "while this one has a real bold");
-        let italic_bold = FontKey { family: with_bold, bold: true, italic: true };
+        let italic_bold = FontKey { family: with_bold, weight: 700, italic: true };
         assert_eq!(width(&mut fonts, italic_bold), width(&mut fonts, bold(with_bold)), "bold italic falls back to bold");
     }
 

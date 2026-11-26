@@ -122,3 +122,44 @@ fn pixel_font_at_whole_scales() {
         golden().check(&format!("pixel_font_{scale}x"), canvas.draw());
     }
 }
+
+#[test]
+fn hovered_and_pressed_state_styles_at_2x() {
+    use pincel_core::input::BUTTON_LEFT;
+    use pincel_core::testing::{move_mouse, press};
+
+    let build = || {
+        let mut canvas = canvas_at(2.0);
+        canvas.set_time(0.0);
+        canvas.root.style.padding.base = 12;
+        canvas.root.style.gap = 8;
+        for label in ["Normal", "Hovered", "Pressed"] {
+            let button = canvas.root.add_child(Element::button(Orientation::Vertical));
+            button.style.transition.duration = 0.0;
+            button.style.padding.base = 10;
+            button.style.background = hex(0x00, 0x60, 0xcb);
+            button.style.border_size.base = 1;
+            button.style.border_color = hex(0x9a, 0xc8, 0xff);
+            button.style.corner_radius = 8;
+            button.style.hover_background = None;
+            button.style.pressed_background = None;
+            for (key, value) in [("hover:border_width", "3"), ("hover:background", "#2282ed"), ("active:background", "#00498f"), ("hover:corner_radius", "14")] {
+                button.set_style(key, value).unwrap();
+            }
+            button.add_child(Element::text(label));
+        }
+        canvas.draw();
+        canvas
+    };
+    // Each state is its own render, with the cursor over the button that should show it.
+    let mut hovered = build();
+    let target = hovered.root.children[1].rect;
+    move_mouse(&mut hovered, (target.x + 10) as f32 * 2.0, (target.y + 10) as f32 * 2.0);
+    golden().check("states_hovered_2x", hovered.draw());
+
+    let mut pressed = build();
+    let target = pressed.root.children[2].rect;
+    move_mouse(&mut pressed, (target.x + 10) as f32 * 2.0, (target.y + 10) as f32 * 2.0);
+    press(&mut pressed, BUTTON_LEFT);
+    golden().check("states_pressed_2x", pressed.draw());
+}

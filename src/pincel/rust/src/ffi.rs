@@ -32,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -695,6 +695,25 @@ pub unsafe extern "C" fn pincel_element_set_pressed_background(
     }
 }
 
+/// Sets a style property by name, from text, such as `("hover:border_width", "2")` or `("padding:top", "8")`. The key
+/// is a property with optional states (`hover`, `active`/`pressed`, `focus`) in any order, so `border_width:hover` works
+/// too, and the value `unset` removes it. Returns false, setting `pincel_last_error`, if the key or value isn't
+/// understood, and then changes nothing. See the `state_style` module for the properties.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_style(el: u64, key: *const c_char, value: *const c_char) -> bool {
+    let Some(el) = element(el) else {
+        set_last_error("no such element");
+        return false;
+    };
+    match el.set_style(&string(key), &string(value)) {
+        Ok(()) => true,
+        Err(message) => {
+            set_last_error(&message);
+            false
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pincel_element_set_corner_radius(el: u64, radius: u16) {
     if let Some(el) = element(el) {
@@ -908,6 +927,70 @@ pub unsafe extern "C" fn pincel_font_register_files(
         &string(name),
         paths.each_ref().map(|p| p.as_deref()),
     ))
+}
+
+/// One font file for `pincel_font_register_faces`.
+#[repr(C)]
+pub struct PincelFontFace {
+    pub data: *const u8,
+    pub len: usize,
+    /// Which font of a TrueType Collection (`.ttc`); 0 for a plain font file.
+    pub index: u32,
+    /// 1 to 1000, or 0 to read it from the font.
+    pub weight: u16,
+    /// 0 upright, 1 italic, anything else (such as -1) to read it from the font.
+    pub italic: i8,
+}
+
+/// Adds a family of any number of faces at any weights (Thin to Black, regular and italic), copying the data. The weight
+/// and italic of each are read from the font unless given. A request is matched to the closest face the way CSS does, so
+/// the family doesn't need every weight. Returns the family id, or -1 with the last error set.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_font_register_faces(name: *const c_char, faces: *const PincelFontFace, count: usize) -> i32 {
+    if faces.is_null() && count > 0 {
+        set_last_error("no font faces given");
+        return -1;
+    }
+    let inputs = (0..count)
+        .map(|i| {
+            let face = &*faces.add(i);
+            if face.data.is_null() {
+                return Err(format!("face {i} has no data"));
+            }
+            Ok(font::FaceInput {
+                bytes: std::slice::from_raw_parts(face.data, face.len).into(),
+                index: face.index,
+                weight: (face.weight != 0).then_some(face.weight),
+                italic: match face.italic {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, String>>();
+    family_result(inputs.and_then(|inputs| font::register_family_faces(&string(name), inputs)))
+}
+
+/// Adds a family from a TrueType Collection (or a plain font) in memory, taking every face that belongs to one family,
+/// each at the weight and style the font says. `source_family` picks which family of the collection (Inter's holds
+/// "Inter" and "Inter Display"), ignoring case; NULL takes the first font's. The data is copied once, shared by
+/// all faces. Returns the family id, or -1 with the last error set.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_font_register_collection(name: *const c_char, data: *const u8, len: usize, source_family: *const c_char) -> i32 {
+    if data.is_null() {
+        set_last_error("no font data given");
+        return -1;
+    }
+    let source = (!source_family.is_null()).then(|| string(source_family));
+    family_result(font::register_family_collection(&string(name), std::slice::from_raw_parts(data, len).to_vec(), source.as_deref()))
+}
+
+/// The same, reading the file at `path` (NUL-terminated UTF-8).
+#[no_mangle]
+pub unsafe extern "C" fn pincel_font_register_collection_file(name: *const c_char, path: *const c_char, source_family: *const c_char) -> i32 {
+    let source = (!source_family.is_null()).then(|| string(source_family));
+    family_result(font::register_family_collection_file(&string(name), &string(path), source.as_deref()))
 }
 
 /// The id of the family with this name (ignoring case), or -1.
@@ -1240,6 +1323,34 @@ pub unsafe extern "C" fn pincel_element_clicked_buttons(el: u64) -> u8 {
 #[no_mangle]
 pub unsafe extern "C" fn pincel_canvas_wants_mouse(canvas: *const Canvas) -> bool {
     (*canvas).wants_mouse()
+}
+
+/// Sets the mouse cursor over an element (and what is inside it, unless that sets its own): a `PincelCursor`. `has_cursor`
+/// false goes back to automatic, which is the cursor of what the element is inside, and an I-beam for an Input.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_cursor(el: u64, cursor: u8, has_cursor: bool) {
+    if let Some(el) = element(el) {
+        let cursor = if has_cursor { crate::style::Cursor::from_u8(cursor) } else { None };
+        set(&mut el.style.cursor, cursor);
+    }
+}
+
+/// The cursor the canvas wants as of the last draw, as a `PincelCursor`. Apply it only while `pincel_canvas_wants_mouse`
+/// is true: over nothing the mouse, and its cursor, are the host's.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_get_cursor(canvas: *const Canvas) -> u8 {
+    (*canvas).cursor() as u8
+}
+
+/// Which platform's keyboard conventions text editing follows: 0 automatic (the Mac's on macOS, the standard ones
+/// elsewhere), 1 standard (Ctrl is the shortcut modifier), 2 Mac (Cmd is, Option moves by word, Cmd by line).
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_shortcut_style(canvas: *mut Canvas, style: u8) {
+    (*canvas).shortcut_style = match style {
+        1 => crate::input::ShortcutStyle::Standard,
+        2 => crate::input::ShortcutStyle::Mac,
+        _ => crate::input::ShortcutStyle::Auto,
+    };
 }
 
 /// Whether the last draw used the mouse wheel, as a mask: 1 horizontal, 2 vertical. A wheel the canvas didn't use is
