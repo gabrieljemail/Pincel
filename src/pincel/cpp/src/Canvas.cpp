@@ -110,6 +110,16 @@ void Canvas::SetSize(std::uint32_t width, std::uint32_t height) {
 	pincel_canvas_set_size(handle, width, height);
 }
 
+void Canvas::SetScale(float scale) { pincel_canvas_set_scale(handle, scale); }
+void Canvas::SetSnapScale(bool snap) { pincel_canvas_set_snap_scale(handle, snap); }
+float Canvas::GetScale() const { return pincel_canvas_get_scale(handle); }
+
+Canvas::LogicalSize Canvas::GetLogicalSize() const {
+	LogicalSize size;
+	pincel_canvas_get_logical_size(handle, &size.width, &size.height);
+	return size;
+}
+
 // These match the C structs field for field, so the arrays can be handed over without copying.
 static_assert(sizeof(KeyEvent) == sizeof(PincelKeyEvent));
 static_assert(sizeof(char32_t) == sizeof(std::uint32_t));
@@ -181,6 +191,7 @@ DrawData Canvas::BuildDrawData() {
 	DrawData data;
 	data.width = frame.width;
 	data.height = frame.height;
+	data.scale = frame.scale;
 	data.background = ConvertColor(frame.background);
 	data.fontAtlas = {
 		frame.font_atlas.width,

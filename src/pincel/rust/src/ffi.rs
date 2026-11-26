@@ -32,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -152,6 +152,37 @@ pub unsafe extern "C" fn pincel_canvas_set_background(canvas: *mut Canvas, color
 pub unsafe extern "C" fn pincel_canvas_set_size(canvas: *mut Canvas, width: u32, height: u32) {
     (*canvas).width = width;
     (*canvas).height = height;
+}
+
+/// Sets the display scale: physical pixels per logical pixel (2.0 for Retina, 1.25 for 125%, times the user's own UI
+/// scale if the program has one). The tree is in logical pixels; the size and the mouse given to the canvas are in
+/// physical ones. Anything that isn't a positive number counts as 1.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_scale(canvas: *mut Canvas, scale: f32) {
+    (*canvas).scale = scale;
+}
+
+/// The scale the canvas is drawn at, which is the set one unless snapping rounded it down.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_get_scale(canvas: *const Canvas) -> f32 {
+    (*canvas).effective_scale()
+}
+
+/// Rounds the scale down to a whole number (at least 1), for pixel art and bitmap fonts that blur at fractions.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_snap_scale(canvas: *mut Canvas, snap: bool) {
+    (*canvas).snap_scale = snap;
+}
+
+/// The size of the canvas in logical pixels, which is what the tree is laid out to fit.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_get_logical_size(canvas: *const Canvas, width: *mut i32, height: *mut i32) {
+    if !width.is_null() {
+        *width = (*canvas).logical_width();
+    }
+    if !height.is_null() {
+        *height = (*canvas).logical_height();
+    }
 }
 
 /// The text color that elements inherit when nothing between them and the canvas sets one.
@@ -337,7 +368,7 @@ pub unsafe extern "C" fn pincel_canvas_draw(canvas: *mut Canvas) -> PincelTextur
 #[no_mangle]
 pub unsafe extern "C" fn pincel_canvas_draw_commands(canvas: *mut Canvas) -> DrawCmdList {
     let canvas = &mut *canvas;
-    let (width, height, background) = (canvas.width, canvas.height, canvas.background);
+    let (width, height, background, scale) = (canvas.width, canvas.height, canvas.background, canvas.effective_scale());
     let (commands, glyphs, font_atlas) = canvas.draw_command_frame();
     DrawCmdList {
         width,
@@ -348,6 +379,7 @@ pub unsafe extern "C" fn pincel_canvas_draw_commands(canvas: *mut Canvas) -> Dra
         glyphs: glyphs.as_ptr(),
         glyph_count: glyphs.len(),
         font_atlas,
+        scale,
     }
 }
 
@@ -897,6 +929,14 @@ pub extern "C" fn pincel_font_set_fallback(family: u16, fallback: i32) -> bool {
         }
     };
     font::set_fallback(FontFamily(family), fallback)
+}
+
+/// Marks a family as a pixel font drawn on a grid of `native_size` pixels (0 for an ordinary smooth one): glyphs are
+/// rasterized at that size with hard edges and enlarged by whole numbers. See `font::set_pixel_grid`.
+/// Returns false if the family doesn't exist.
+#[no_mangle]
+pub extern "C" fn pincel_font_set_pixel_grid(family: u16, native_size: u16) -> bool {
+    font::set_pixel_grid(FontFamily(family), native_size)
 }
 
 // ---- Images ----------------------------------------------------------------------------------

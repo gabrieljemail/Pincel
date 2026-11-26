@@ -74,8 +74,8 @@ struct FontAtlasView {
 	std::uint32_t dirtyHeight = 0;
 };
 
-/// Vertex/index data plus borrowed source textures for a custom renderer. Coordinates and clip rectangles are in
-/// canvas pixels with the origin at top-left; glyph atlas UVs are normalized from the atlas's top-left.
+/// Vertex/index data plus borrowed source textures for a custom renderer. Coordinates and clip rectangles are in physical pixels (the canvas size, with the display scale already applied), with
+/// the origin at top-left; glyph atlas UVs are normalized from the atlas's top-left.
 /// Commands are in paint order and must not be reordered across overlapping elements.
 /// Image and atlas pixels remain valid until the next Canvas draw or the Canvas is destroyed. Consumers own texture
 /// creation/uploads, clip/scissor setup, and drawing. Vertex and texture colors are straight-alpha; premultiply shader
@@ -83,8 +83,11 @@ struct FontAtlasView {
 /// and refresh the font texture when `FontAtlasView::version` changes; upload the whole atlas unless every intervening
 /// BuildDrawData() frame was consumed.
 struct DrawData {
-	std::uint32_t width = 0;
+	std::uint32_t width = 0;  // Physical pixels, like everything below.
 	std::uint32_t height = 0;
+	/// The display scale the commands were made at. Informational: coordinates, radii, borders and clips are already
+	/// in physical pixels, so draw them as they are. Use it for anything of your own that should match the UI's size.
+	float scale = 1.0f;
 	DrawColor background;
 	std::vector<DrawVertex> vertices;
 	std::vector<std::uint32_t> indices;

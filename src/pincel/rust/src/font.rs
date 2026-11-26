@@ -65,6 +65,9 @@ struct FamilyEntry {
     faces: [Option<FaceData>; 4],
     /// Another family to take glyphs from when this one doesn't have them.
     fallback: Option<FontFamily>,
+    /// The pixel height this family was designed on if it is a pixel font, or 0 for an ordinary smooth one.
+    /// See [`set_pixel_grid`].
+    pixel_grid: u16,
 }
 
 impl FamilyEntry {
@@ -87,6 +90,7 @@ fn library() -> &'static RwLock<Vec<FamilyEntry>> {
             name: name.to_string(),
             faces: faces.map(|bytes| Some(FaceData::Static(bytes))),
             fallback: None,
+            pixel_grid: 0,
         };
         // The order has to match `FontFamily::Sans` and `FontFamily::Mono`.
         RwLock::new(vec![
@@ -151,7 +155,7 @@ pub fn register_family(name: &str, faces: [Option<Vec<u8>>; 4]) -> Result<FontFa
         return Err(format!("a font family named {name} already exists"));
     }
     let id = u16::try_from(library.len()).map_err(|_| "too many font families".to_string())?;
-    library.push(FamilyEntry { name: name.to_string(), faces, fallback: None });
+    library.push(FamilyEntry { name: name.to_string(), faces, fallback: None, pixel_grid: 0 });
     LIBRARY_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(FontFamily(id))
 }
@@ -185,6 +189,35 @@ pub fn set_fallback(family: FontFamily, fallback: Option<FontFamily>) -> bool {
     true
 }
 
+/// Marks a family as a pixel font: one drawn on a grid of `native_size` pixels per line (8 for a typical 8x8 bitmap
+/// font, say), which should look like hard-edged pixels at any size instead of like soft smooth text. This is the
+/// counterpart of Dear ImGui's font oversampling settings, taken to its end: where ImGui's oversample of 1 stops
+/// smoothing glyphs between pixels, this also stops the glyphs themselves being blurred when they are enlarged.
+///
+/// A glyph is rasterized once at `native_size`, with every pixel fully on or fully off, then enlarged by a whole
+/// number of times (`size / native_size` rounded down, and at least 1) by copying pixels. Advances, kerning and line
+/// metrics are whole native pixels times that number, so the text stays on the pixel grid. Text sizes that are a
+/// multiple of `native_size` fill it exactly; others round down to the multiple below. Pair it with
+/// [`crate::canvas::Canvas::snap_scale`] so the scale is a whole number too.
+///
+/// Pass 0 to go back to smooth rendering. Returns false if the family is unknown.
+pub fn set_pixel_grid(family: FontFamily, native_size: u16) -> bool {
+    let mut library = library().write().unwrap_or_else(|e| e.into_inner());
+    match library.get_mut(usize::from(family.0)) {
+        Some(entry) => {
+            entry.pixel_grid = native_size;
+            LIBRARY_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The pixel grid set with [`set_pixel_grid`], or 0 for a smooth family.
+pub fn pixel_grid(family: FontFamily) -> u16 {
+    read_library().get(usize::from(family.0)).map_or(0, |entry| entry.pixel_grid)
+}
+
 /// The most families a character is looked up through before giving up, which also stops a loop of fallbacks.
 const FALLBACK_DEPTH: usize = 4;
 
@@ -212,6 +245,31 @@ pub struct Glyph {
     pub advance: f32,
     /// The face the glyph came from, which isn't the one asked for if that family borrows it from a fallback.
     pub face: FontKey,
+    /// Kerning with the glyph before it is looked up at this size, then multiplied by `kern_scale` and, for a pixel
+    /// font, rounded to a whole pixel first. For a smooth font the size is the one drawn and the scale is 1.
+    kern_size: f32,
+    kern_scale: f32,
+    pixelated: bool,
+}
+
+/// Where a glyph's bitmap goes on screen: its top-left pixel, for a line whose pen starts at `x` and whose baseline is
+/// `baseline`, with the glyph `pen` along the line.
+///
+/// This is the one place text is snapped to the pixel grid. Every glyph is rasterized for a whole-pixel origin, so
+/// each is put at the nearest one, while `pen` itself keeps its fraction so spacing doesn't drift. Because the
+/// atlas then holds exactly one bitmap per glyph, and every glyph sits on whole pixels, this is also the contract
+/// subpixel (LCD) antialiasing needs: coverage per color channel can be added to the bitmap without changing where
+/// anything lands. The software rasterizer and the command frame's glyph quads both use this, so they agree.
+pub fn glyph_origin(x: i32, pen: f32, baseline: i32, glyph: &Glyph) -> (i32, i32) {
+    let left = (x as f32 + pen).round() as i32 + glyph.left;
+    let top = baseline - glyph.bottom - glyph.height as i32;
+    (left, top)
+}
+
+/// Sizes are kept in sixteenths of a pixel, which is fine enough that no one can tell, and lets a fractional size
+/// (a font size times a display scale) be a key.
+fn quantize(px: f32) -> u32 {
+    (px.max(1.0) * 16.0).round() as u32
 }
 
 /// A single-channel image that glyphs are packed into, row by row ("shelf" packing).
@@ -319,8 +377,8 @@ pub struct Fonts {
     /// faces, after the choice of face has been made, so two requests that end up at the same file share one.
     faces: HashMap<(u16, usize), Font>,
     pub atlas: Atlas,
-    glyphs: HashMap<(FontKey, char, u16), Glyph>,
-    lines: HashMap<(FontKey, u16), LineMetrics>,
+    glyphs: HashMap<(FontKey, char, u32), Glyph>,
+    lines: HashMap<(FontKey, u32), LineMetrics>,
 }
 
 impl Fonts {
@@ -364,17 +422,34 @@ impl Fonts {
     /// Vertical metrics for a font size in pixels. They come from the family itself, whatever its glyphs are
     /// borrowed from, so a line is the same height whichever characters are on it.
     pub fn line_metrics(&mut self, key: FontKey, size: u16) -> LineMetrics {
-        if let Some(&metrics) = self.lines.get(&(key, size)) {
+        self.line_metrics_px(key, f32::from(size.max(1)))
+    }
+
+    /// [`Fonts::line_metrics`] for a size that isn't a whole number of pixels, which is what a size drawn at a display
+    /// scale is. A pixel font's are its native ones times the whole-number enlargement.
+    pub fn line_metrics_px(&mut self, key: FontKey, px: f32) -> LineMetrics {
+        let q = quantize(px);
+        if let Some(&metrics) = self.lines.get(&(key, q)) {
             return metrics;
         }
         let slot = self.load(key);
-        let line = self.font(slot).horizontal_line_metrics(f32::from(size.max(1))).expect("font has horizontal metrics");
+        let (render_px, mul) = self.render_size(key.family, q as f32 / 16.0);
+        let line = self.font(slot).horizontal_line_metrics(render_px).expect("font has horizontal metrics");
         let metrics = LineMetrics {
-            height: line.new_line_size.round().max(1.0) as i32,
-            ascent: line.ascent.round() as i32,
+            height: (line.new_line_size.round().max(1.0) * mul) as i32,
+            ascent: (line.ascent.round() * mul) as i32,
         };
-        self.lines.insert((key, size), metrics);
+        self.lines.insert((key, q), metrics);
         metrics
+    }
+
+    /// The size to rasterize a family at and how much to enlarge the result by: the size itself and 1 for a smooth
+    /// family, its grid and a whole number for a pixel one.
+    fn render_size(&self, family: FontFamily, px: f32) -> (f32, f32) {
+        match pixel_grid(family) {
+            0 => (px, 1.0),
+            grid => (f32::from(grid), (px / f32::from(grid) + 1e-3).floor().max(1.0)),
+        }
     }
 
     /// The face to take the glyph for `c` from: `key`'s own, or the first of its family's fallbacks that has one.
@@ -397,26 +472,65 @@ impl Fonts {
 
     /// The atlas entry for a character, rasterizing it first if needed.
     pub fn glyph(&mut self, key: FontKey, c: char, size: u16) -> Glyph {
-        if let Some(&glyph) = self.glyphs.get(&(key, c, size)) {
+        self.glyph_px(key, c, f32::from(size.max(1)))
+    }
+
+    /// [`Fonts::glyph`] for a size that isn't a whole number of pixels, such as a font size drawn at a display scale.
+    pub fn glyph_px(&mut self, key: FontKey, c: char, px: f32) -> Glyph {
+        let q = quantize(px);
+        if let Some(&glyph) = self.glyphs.get(&(key, c, q)) {
             return glyph;
         }
 
         let face = self.face_for(key, c);
         let slot = self.load(face);
-        let (metrics, bitmap) = self.font(slot).rasterize(c, f32::from(size.max(1)));
-        let (x, y) = self.atlas.insert(metrics.width as u32, metrics.height as u32, &bitmap);
+        let px = q as f32 / 16.0;
+        let (render_px, mul) = self.render_size(face.family, px);
+        let pixelated = pixel_grid(face.family) != 0;
+        let (metrics, mut bitmap) = self.font(slot).rasterize(c, render_px);
+        let (mut width, mut height) = (metrics.width, metrics.height);
+        let (mut left, mut bottom, mut advance) = (metrics.xmin, metrics.ymin, metrics.advance_width);
+        if pixelated {
+            // Hard edges first, then enlarged by copying, so every drawn pixel is a whole block of the grid.
+            let k = mul as usize;
+            for coverage in &mut bitmap {
+                *coverage = if *coverage >= 128 { 255 } else { 0 };
+            }
+            if k > 1 {
+                let mut big = vec![0u8; width * k * height * k];
+                for row in 0..height * k {
+                    for col in 0..width * k {
+                        big[row * width * k + col] = bitmap[(row / k) * width + col / k];
+                    }
+                }
+                bitmap = big;
+                (width, height) = (width * k, height * k);
+            }
+            (left, bottom, advance) = (left * k as i32, bottom * k as i32, advance.round() * mul);
+        }
+        let (x, y) = self.atlas.insert(width as u32, height as u32, &bitmap);
         let glyph = Glyph {
             x,
             y,
-            width: metrics.width as u32,
-            height: metrics.height as u32,
-            left: metrics.xmin,
-            bottom: metrics.ymin,
-            advance: metrics.advance_width,
+            width: width as u32,
+            height: height as u32,
+            left,
+            bottom,
+            advance,
             face,
+            kern_size: render_px,
+            kern_scale: mul,
+            pixelated,
         };
-        self.glyphs.insert((key, c, size), glyph);
+        self.glyphs.insert((key, c, q), glyph);
         glyph
+    }
+
+    /// How far to move the pen for kerning between `prev` (from `prev_face`) and `next`, a glyph from the same face.
+    fn kern(&mut self, prev: char, next: char, glyph: &Glyph) -> f32 {
+        let slot = self.load(glyph.face);
+        let kern = self.font(slot).horizontal_kern(prev, next, glyph.kern_size).unwrap_or(0.0);
+        if glyph.pixelated { kern.round() * glyph.kern_scale } else { kern }
     }
 
     /// Positions each drawable character of a line, as the distance of its pen from the start of the line,
@@ -427,13 +541,17 @@ impl Fonts {
     /// It is never applied across a space, so the width of `a b` is exactly width(`a`) + width(` `) + width(`b`),
     /// which is what lets word wrapping add word widths up.
     pub fn place(&mut self, key: FontKey, size: u16, text: &str) -> (Vec<(char, f32)>, f32) {
-        let px = f32::from(size.max(1));
+        self.place_px(key, f32::from(size.max(1)), text)
+    }
+
+    /// [`Fonts::place`] for a size that isn't a whole number of pixels.
+    pub fn place_px(&mut self, key: FontKey, px: f32, text: &str) -> (Vec<(char, f32)>, f32) {
         let mut placed = Vec::with_capacity(text.len());
         let mut pen = 0.0;
         let mut prev: Option<(char, FontKey)> = None;
 
         for c in text.chars().filter(|c| !c.is_control()) {
-            let glyph = self.glyph(key, c, size);
+            let glyph = self.glyph_px(key, c, px);
             if c == ' ' {
                 pen += glyph.advance;
                 prev = None;
@@ -442,8 +560,7 @@ impl Fonts {
             // Kerning is a property of one font's glyph pairs, so it only applies between two from the same face.
             if let Some((p, face)) = prev {
                 if face == glyph.face {
-                    let slot = self.load(face);
-                    pen += self.font(slot).horizontal_kern(p, c, px).unwrap_or(0.0);
+                    pen += self.kern(p, c, &glyph);
                 }
             }
             placed.push((c, pen));
@@ -468,7 +585,7 @@ impl Fonts {
                 starts.push(pen);
                 continue;
             }
-            let glyph = self.glyph(key, c, size);
+            let glyph = self.glyph_px(key, c, px);
             if c == ' ' {
                 starts.push(pen);
                 pen += glyph.advance;
@@ -477,8 +594,7 @@ impl Fonts {
             }
             if let Some((p, face)) = prev {
                 if face == glyph.face {
-                    let slot = self.load(face);
-                    pen += self.font(slot).horizontal_kern(p, c, px).unwrap_or(0.0);
+                    pen += self.kern(p, c, &glyph);
                 }
             }
             starts.push(pen);
@@ -492,6 +608,11 @@ impl Fonts {
     /// The width in pixels of a line of text, as drawn.
     pub fn text_width(&mut self, key: FontKey, size: u16, text: &str) -> f32 {
         self.place(key, size, text).1
+    }
+
+    /// [`Fonts::text_width`] for a size that isn't a whole number of pixels.
+    pub fn text_width_px(&mut self, key: FontKey, px: f32, text: &str) -> f32 {
+        self.place_px(key, px, text).1
     }
 }
 
@@ -670,6 +791,86 @@ mod tests {
         let glyph = fonts.glyph(FontKey::regular(a), '\u{10FFFD}', 16);
         assert_eq!(glyph.face, FontKey::regular(a));
         assert!(!set_fallback(a, Some(FontFamily(60_000))), "an unknown family can't be a fallback");
+    }
+
+    #[test]
+    fn fractional_sizes_are_their_own_glyphs_and_whole_ones_match_the_integer_api() {
+        let mut fonts = Fonts::new();
+        let whole = fonts.glyph(SANS, 'M', 20);
+        let same = fonts.glyph_px(SANS, 'M', 20.0);
+        assert_eq!((whole.x, whole.y, whole.width), (same.x, same.y, same.width), "one glyph, not two");
+        let between = fonts.glyph_px(SANS, 'M', 22.5);
+        assert!(between.width > whole.width && between.advance > whole.advance);
+        assert!((fonts.text_width_px(SANS, 22.5, "Mmm") / fonts.text_width(SANS, 20, "Mmm") - 1.125).abs() < 0.02, "linear in the size");
+        let metrics = fonts.line_metrics_px(SANS, 22.5);
+        assert!(metrics.height > fonts.line_metrics(SANS, 20).height);
+    }
+
+    #[test]
+    fn glyphs_snap_to_whole_pixels_and_the_pen_keeps_its_fraction() {
+        let mut fonts = Fonts::new();
+        let glyph = fonts.glyph(SANS, 'x', 20);
+        let at = |pen: f32| glyph_origin(10, pen, 30, &glyph);
+        assert_eq!(at(0.0).0, 10 + glyph.left);
+        assert_eq!(at(0.4).0, 10 + glyph.left, "rounds down");
+        assert_eq!(at(0.6).0, 11 + glyph.left, "rounds up");
+        assert_eq!(at(0.0).1, 30 - glyph.bottom - glyph.height as i32);
+        // So spacing doesn't drift: each glyph is placed from the true pen, not from the one before it.
+        let (placed, width) = fonts.place(SANS, 20, "xxxxxxxxxx");
+        let origins: Vec<i32> = placed.iter().map(|&(_, pen)| glyph_origin(0, pen, 0, &glyph).0).collect();
+        let last = origins.last().unwrap() - origins[0];
+        assert!((last as f32 - placed.last().unwrap().1).abs() <= 1.0, "{last} vs {width}");
+    }
+
+    #[test]
+    fn a_pixel_font_has_hard_edges_and_scales_by_whole_numbers() {
+        let pixel = family("Test Pixel Font", [Some(JETBRAINS), None, None, None]);
+        assert!(!set_pixel_grid(FontFamily(60_000), 8), "an unknown family");
+        assert_eq!(pixel_grid(pixel), 0);
+        assert!(set_pixel_grid(pixel, 8));
+        assert_eq!(pixel_grid(pixel), 8);
+
+        let mut fonts = Fonts::new();
+        let key = FontKey::regular(pixel);
+        let (small, double, triple) = (fonts.glyph(key, 'M', 8), fonts.glyph(key, 'M', 16), fonts.glyph(key, 'M', 24));
+        for glyph in [small, double, triple] {
+            for row in 0..glyph.height {
+                for col in 0..glyph.width {
+                    let coverage = fonts.atlas.data[((glyph.y + row) * fonts.atlas.width + glyph.x + col) as usize];
+                    assert!(coverage == 0 || coverage == 255, "no antialiasing: {coverage}");
+                }
+            }
+        }
+        assert_eq!((double.width, double.height), (small.width * 2, small.height * 2));
+        assert_eq!((triple.width, triple.height), (small.width * 3, small.height * 3));
+        assert_eq!((double.left, double.bottom), (small.left * 2, small.bottom * 2));
+        assert_eq!(small.advance, small.advance.round(), "whole native pixels");
+        assert_eq!(triple.advance, small.advance * 3.0);
+
+        // Sizes between multiples round down, so 20 draws like 16, and nothing smaller than the grid goes below 1x.
+        assert_eq!(fonts.glyph(key, 'M', 20).width, double.width);
+        assert_eq!(fonts.glyph(key, 'M', 4).width, small.width);
+        // Enlarged by a scale the same way: 8 at 3x is 24.
+        assert_eq!(fonts.glyph_px(key, 'M', 8.0 * 3.0).width, triple.width);
+        // Lines are whole native lines times the enlargement.
+        let line = fonts.line_metrics(key, 8);
+        assert_eq!(fonts.line_metrics(key, 24).height, line.height * 3);
+        // And a smooth family is untouched by any of it.
+        let smooth = fonts.glyph(SANS, 'M', 16);
+        let soft = (0..smooth.height).flat_map(|row| (0..smooth.width).map(move |col| (col, row)))
+            .any(|(col, row)| !matches!(fonts.atlas.data[((smooth.y + row) * fonts.atlas.width + smooth.x + col) as usize], 0 | 255));
+        assert!(soft, "a smooth family is antialiased");
+    }
+
+    #[test]
+    fn pixel_font_text_stays_on_the_grid() {
+        let pixel = family("Test Pixel Grid Text", [Some(JETBRAINS), None, None, None]);
+        set_pixel_grid(pixel, 8);
+        let mut fonts = Fonts::new();
+        let key = FontKey::regular(pixel);
+        let (placed, width) = fonts.place(key, 16, "Pixels, pixels");
+        assert_eq!(width, width.round());
+        assert!(placed.iter().all(|&(_, pen)| pen == pen.round() && pen % 2.0 == 0.0), "whole pixels, in steps of the 2x block");
     }
 
     #[test]

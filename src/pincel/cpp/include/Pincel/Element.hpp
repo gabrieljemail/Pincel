@@ -138,7 +138,7 @@ public:
 	/// Scrolls to this many pixels. More than the content allows is fine, and goes to the end.
 	void SetScroll(int x, int y);
 
-	/// The element's border box as of the last Canvas::Draw(), in canvas pixels with scrolling applied.
+	/// The element's border box as of the last Canvas::Draw(), in logical pixels (see Canvas::SetScale()) with scrolling applied.
 	struct Rect { int x, y, w, h; };
 	Rect GetRect() const;
 

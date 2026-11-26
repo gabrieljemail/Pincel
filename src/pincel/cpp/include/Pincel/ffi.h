@@ -21,7 +21,7 @@ extern "C" {
 // headers. It goes up whenever any of that changes in a way that code built against the old headers can't use. The
 // library (pincel.dll) has the version it was built with, and Pincel::Init() (or pincel_init_checked) refuses to start if
 // that isn't the version of the headers the program was built with, which catches a DLL that wasn't rebuilt to match.
-#define PINCEL_ABI_VERSION 6u
+#define PINCEL_ABI_VERSION 7u
 
 uint32_t pincel_abi_version(void);
 // Like pincel_init, but first checks `header_version` (pass PINCEL_ABI_VERSION) against the library's. Returns false,
@@ -156,6 +156,9 @@ typedef struct PincelDrawCmdList {
 	size_t glyph_count;
 	// The glyph atlas those quads point into.
 	PincelFontAtlas font_atlas;
+	// The display scale the commands were made at. Everything above is already in physical pixels, width and height
+	// included, so draw it as it is.
+	float scale;
 } PincelDrawCmdList;
 
 // ---- Canvas ----
@@ -167,6 +170,12 @@ PincelElement pincel_canvas_root(PincelCanvas* canvas);
 PincelElement pincel_canvas_find(const PincelCanvas* canvas, const char* id);
 void pincel_canvas_set_background(PincelCanvas* canvas, PincelColor color);
 void pincel_canvas_set_size(PincelCanvas* canvas, uint32_t width, uint32_t height);
+// Physical pixels per logical pixel. The tree is in logical pixels, the size and mouse are in physical ones.
+void pincel_canvas_set_scale(PincelCanvas* canvas, float scale);
+// The scale actually drawn at: the set one, rounded down to a whole number if snapping is on.
+float pincel_canvas_get_scale(const PincelCanvas* canvas);
+void pincel_canvas_set_snap_scale(PincelCanvas* canvas, bool snap);
+void pincel_canvas_get_logical_size(const PincelCanvas* canvas, int32_t* width, int32_t* height);
 // The text color that elements inherit when nothing between them and the canvas sets one.
 void pincel_canvas_set_foreground(PincelCanvas* canvas, PincelColor color);
 // The text shadow that text inherits. A fully transparent color (the default) means no shadow, and none is drawn.
@@ -342,6 +351,8 @@ int32_t pincel_font_find(const char* name);
 // Draw characters `family` has no glyph for from `fallback` instead. -1 for `fallback` removes it. Returns false if
 // either family doesn't exist.
 bool pincel_font_set_fallback(uint16_t family, int32_t fallback);
+// Marks a pixel font drawn on a grid of native_size pixels (0 for smooth). Returns false if the family doesn't exist.
+bool pincel_font_set_pixel_grid(uint16_t family, uint16_t native_size);
 
 // ---- Images ----
 // Replaces the pixels of an Image element, such as with a new frame. Same buffer as pincel_element_add_image, copied.

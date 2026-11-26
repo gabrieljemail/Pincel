@@ -2,9 +2,9 @@ use std::cell::Cell;
 
 use crate::clipboard::Clipboard;
 use crate::dirty;
-use crate::draw_cmd::{DrawCmd, DrawCmdFfi, DrawCmdFontAtlas, DrawCmdGlyphQuad, Rect};
+use crate::draw_cmd::{text_px, DrawCmd, DrawCmdFfi, DrawCmdFontAtlas, DrawCmdGlyphQuad, Rect};
 use crate::element::{Element, Orientation};
-use crate::font::{FontKey, Fonts};
+use crate::font::{glyph_origin, FontKey, Fonts};
 use crate::input::{Input, UpdateCtx, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 use crate::layout::{layout, outer_size, View};
 use crate::raster::{cmd_bounds, Texture};
@@ -27,10 +27,22 @@ pub struct Canvas {
     pub text: TextStyle,
     /// The top of the element tree. Always a vertical stack.
     pub root: Box<Element>,
+    /// The size of the texture and of the screen it is for, in physical pixels (your framebuffer's size). Layout, and
+    /// everything else the elements see, is in logical pixels: this divided by [`Canvas::effective_scale`].
     pub width: u32,
     pub height: u32,
+    /// Physical pixels per logical pixel: the display's scale (2.0 for Retina, 1.25 for 125%) times whatever scale the
+    /// user asked of your UI. Everything in the tree (sizes, margins, font sizes, positions, scrolling, element rects)
+    /// is in logical pixels, and the mouse the host gives in `input` is in physical ones, which the canvas converts.
+    /// A scale that isn't a positive number counts as 1. It can change between frames, such as when a window is moved
+    /// to another display.
+    pub scale: f32,
+    /// Rounds the scale down to a whole number (and never below 1) for screens made of pixel art and bitmap fonts,
+    /// which blur at a scale like 1.25. At a scale of 1.5 everything is drawn at 1, and the canvas takes up the whole
+    /// texture, so there is more logical room rather than empty margin. See also [`crate::font::set_pixel_grid`].
+    pub snap_scale: bool,
 
-    /// How far the content is scrolled up, in pixels. Always between 0 and the content's overflow after a draw.
+    /// How far the content is scrolled up, in logical pixels. Always between 0 and the content's overflow after a draw.
     pub scroll_y: f32,
     /// Pixels scrolled per notch of the mouse wheel.
     pub scroll_step: f32,
@@ -69,12 +81,14 @@ pub struct Canvas {
     laid_out_revision: Option<u64>,
     laid_out_width: u32,
     laid_out_height: u32,
+    laid_out_scale: f32,
     /// Whether the last layout placed something against the canvas (a `Fixed` element), so it depends on the height.
     layout_uses_viewport: bool,
     /// How far the cached rects are shifted for scrolling, in whole pixels.
     applied_scroll: i32,
     painted_size: (u32, u32),
     painted_scroll: i32,
+    painted_scale: f32,
     painted_background: Color,
     painted_fonts: u64,
     /// The commands the texture currently shows, to find what a new set changes.
@@ -89,6 +103,11 @@ pub struct Canvas {
     cmds: Vec<DrawCmd>,
     /// Draw commands for `Fixed` elements, drawn over everything else and never scrolled.
     fixed_cmds: Vec<DrawCmd>,
+    /// `cmds` and `fixed_cmds` in physical pixels, when the scale isn't 1. At a scale of 1 these are unused and the
+    /// logical ones are drawn, so a canvas that doesn't scale pays nothing for scaling.
+    scaled_cmds: Vec<DrawCmd>,
+    scaled_fixed_cmds: Vec<DrawCmd>,
+    uses_scaled: bool,
     /// Ordered, C-compatible views of the commands from the most recent command draw.
     ffi_cmds: Vec<DrawCmdFfi>,
     /// Glyph quads for the text commands in `ffi_cmds`, in the same order.
@@ -110,6 +129,8 @@ impl Canvas {
             root,
             width: 0,
             height: 0,
+            scale: 1.0,
+            snap_scale: false,
             scroll_y: 0.0,
             scroll_step: DEFAULT_SCROLL_STEP,
             content_height: 0,
@@ -128,10 +149,12 @@ impl Canvas {
             laid_out_revision: None,
             laid_out_width: 0,
             laid_out_height: 0,
+            laid_out_scale: 1.0,
             layout_uses_viewport: false,
             applied_scroll: 0,
             painted_size: (0, 0),
             painted_scroll: 0,
+            painted_scale: 1.0,
             painted_background: Color::WHITE,
             painted_fonts: 0,
             painted_cmds: Vec::new(),
@@ -141,6 +164,9 @@ impl Canvas {
             fonts: Fonts::new(),
             cmds: Vec::new(),
             fixed_cmds: Vec::new(),
+            scaled_cmds: Vec::new(),
+            scaled_fixed_cmds: Vec::new(),
+            uses_scaled: false,
             ffi_cmds: Vec::new(),
             ffi_glyphs: Vec::new(),
             ffi_atlas: DrawCmdFontAtlas {
@@ -195,13 +221,46 @@ impl Canvas {
         self.animating
     }
 
-    /// The most the content can be scrolled: how far it overflows the canvas.
-    pub fn max_scroll(&self) -> f32 {
-        (self.content_height - self.height as i32).max(0) as f32
+    /// The scale the canvas is really drawn at: `scale`, unless it isn't a positive number (then 1), and rounded down to
+    /// a whole number if `snap_scale` is set.
+    pub fn effective_scale(&self) -> f32 {
+        let scale = if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 };
+        if self.snap_scale { scale.floor().max(1.0) } else { scale }
     }
 
-    /// Runs per-frame updates, input, and layout, returning whether layout changed.
+    /// The width of the canvas in logical pixels, which is what layout is given to fit into.
+    pub fn logical_width(&self) -> i32 {
+        logical_len(self.width, self.effective_scale())
+    }
+
+    /// The height of the canvas in logical pixels.
+    pub fn logical_height(&self) -> i32 {
+        logical_len(self.height, self.effective_scale())
+    }
+
+    /// The most the content can be scrolled: how far it overflows the canvas, in logical pixels.
+    pub fn max_scroll(&self) -> f32 {
+        (self.content_height - self.logical_height()).max(0) as f32
+    }
+
+    /// How far the paint commands are moved up for scrolling: the logical scroll in physical pixels.
+    fn paint_scroll(&self) -> i32 {
+        if self.uses_scaled { (self.applied_scroll as f32 * self.effective_scale()).round() as i32 } else { self.applied_scroll }
+    }
+
+    /// Runs per-frame updates, input, and layout, returning whether layout changed. The mouse is given in physical
+    /// pixels and everything inside works in logical ones, so it is converted for the duration and put back.
     fn prepare_draw(&mut self) -> bool {
+        let scale = self.effective_scale();
+        let physical = (self.input.mouse.x, self.input.mouse.y);
+        self.input.mouse.x /= scale;
+        self.input.mouse.y /= scale;
+        let laid_out = self.prepare_draw_logical();
+        (self.input.mouse.x, self.input.mouse.y) = physical;
+        laid_out
+    }
+
+    fn prepare_draw_logical(&mut self) -> bool {
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
         let (colors_changed, moving) = advance_colors(&mut self.root, now);
@@ -210,8 +269,9 @@ impl Canvas {
         // takes it anywhere the cursor is in the canvas (not only over an element) if it has something to scroll.
         let (elements_used_x, elements_used_y) = self.scroll_elements();
         let mut laid_out = self.layout_if_changed(colors_changed);
+        let (logical_w, logical_h) = (self.logical_width() as f32, self.logical_height() as f32);
         let mouse = &self.input.mouse;
-        let in_canvas = mouse.x >= 0.0 && mouse.x < self.width as f32 && mouse.y >= 0.0 && mouse.y < self.height as f32; // False for NaN.
+        let in_canvas = mouse.x >= 0.0 && mouse.x < logical_w && mouse.y >= 0.0 && mouse.y < logical_h; // False for NaN.
 
         // Scrolling moves the cached layout, so it needs no new layout.
         let wheel = self.input.mouse.scroll_y;
@@ -250,13 +310,14 @@ impl Canvas {
     /// valid until the next draw or command draw.
     pub fn draw_command_frame(&mut self) -> (&[DrawCmdFfi], &[DrawCmdGlyphQuad], DrawCmdFontAtlas) {
         self.prepare_draw();
-        let scroll = self.applied_scroll;
+        let scroll = self.paint_scroll();
         let view_height = self.height as i32;
         self.ffi_cmds.clear();
         self.ffi_glyphs.clear();
-        for (command, dy) in self.cmds.iter().map(|cmd| (cmd, -scroll)).chain(self.fixed_cmds.iter().map(|cmd| (cmd, 0))) {
+        let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+        for (command, dy) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))) {
             let mut ffi = DrawCmdFfi::from_command(command, dy);
-            if let DrawCmd::Text { x, y, text, font, font_size, shadow, .. } = command {
+            if let DrawCmd::Text { x, y, text, font, font_size, scale, shadow, .. } = command {
                 let (shadow_start, shadow_count, glyph_start, glyph_count) = text_glyph_ranges(
                     &mut self.fonts,
                     &mut self.ffi_glyphs,
@@ -264,7 +325,7 @@ impl Canvas {
                     *y + dy,
                     text,
                     *font,
-                    *font_size,
+                    text_px(*font_size, *scale),
                     *shadow,
                     view_height,
                 );
@@ -303,15 +364,16 @@ impl Canvas {
     /// and `version` stays the same, so the host can skip uploading.
     pub fn draw(&mut self) -> &Texture {
         let laid_out = self.prepare_draw();
-        let scroll = self.applied_scroll;
+        let scroll = self.paint_scroll();
+        let scale = self.effective_scale();
         let size = (self.width, self.height);
         let fonts_revision = crate::font::library_revision();
         let might_differ = laid_out || size != self.painted_size || scroll != self.painted_scroll || self.paints == 0
-            || self.background != self.painted_background || fonts_revision != self.painted_fonts;
+            || self.background != self.painted_background || fonts_revision != self.painted_fonts || scale != self.painted_scale;
         if might_differ {
             let whole = Rect { x: 0, y: 0, w: self.width as i32, h: self.height as i32 };
             let everything = size != self.painted_size || scroll != self.painted_scroll || self.paints == 0
-                || self.background != self.painted_background || fonts_revision != self.painted_fonts;
+                || self.background != self.painted_background || fonts_revision != self.painted_fonts || scale != self.painted_scale;
 
             // Only the part that differs from what the texture shows is drawn again, which is most of the cost of a
             // large canvas (clearing and filling it moves megabytes). A change that touches most of the canvas is
@@ -325,8 +387,9 @@ impl Canvas {
                 } else {
                     self.texture.reset_region(region, self.background);
                 }
-                self.texture.execute(&self.cmds, -scroll, &mut self.fonts);
-                self.texture.execute(&self.fixed_cmds, 0, &mut self.fonts); // Pinned to the canvas, so no scroll.
+                let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+                self.texture.execute(cmds, -scroll, &mut self.fonts);
+                self.texture.execute(fixed_cmds, 0, &mut self.fonts); // Pinned to the canvas, so no scroll.
                 self.texture.scissor = None;
                 self.dirty = region.intersect(whole);
                 self.paints += 1;
@@ -334,10 +397,12 @@ impl Canvas {
             }
             self.painted_size = size;
             self.painted_scroll = scroll;
+            self.painted_scale = scale;
             self.painted_background = self.background;
             self.painted_fonts = fonts_revision;
-            self.painted_cmds.clone_from(&self.cmds);
-            self.painted_fixed_cmds.clone_from(&self.fixed_cmds);
+            let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+            self.painted_cmds.clone_from(cmds);
+            self.painted_fixed_cmds.clone_from(fixed_cmds);
         }
         &self.texture
     }
@@ -362,7 +427,8 @@ impl Canvas {
                 }
             });
         };
-        for (now, before, dy) in [(&self.cmds, &self.painted_cmds, -scroll), (&self.fixed_cmds, &self.painted_fixed_cmds, 0)] {
+        let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+        for (now, before, dy) in [(cmds, &self.painted_cmds, -scroll), (fixed_cmds, &self.painted_fixed_cmds, 0)] {
             for i in 0..now.len().max(before.len()) {
                 let (a, b) = (now.get(i), before.get(i));
                 if a == b {
@@ -401,19 +467,29 @@ impl Canvas {
     /// Lays the tree out again if it changed since the last time. Returns whether it did.
     fn layout_if_changed(&mut self, force: bool) -> bool {
         let revision = dirty::revision();
-        let size_matches = self.laid_out_width == self.width && (!self.layout_uses_viewport || self.laid_out_height == self.height);
+        let scale = self.effective_scale();
+        let size_matches = self.laid_out_width == self.width && (!self.layout_uses_viewport || self.laid_out_height == self.height) && self.laid_out_scale == scale;
         if !force && self.laid_out_revision == Some(revision) && size_matches {
             return false;
         }
 
-        let avail_w = self.width as i32;
+        let avail_w = self.logical_width();
         self.content_height = outer_size(&self.root, avail_w, &self.text, &mut self.fonts).1;
         self.cmds.clear();
         self.fixed_cmds.clear();
-        let viewport = Rect { x: 0, y: 0, w: avail_w, h: self.height as i32 };
+        let viewport = Rect { x: 0, y: 0, w: avail_w, h: self.logical_height() };
         let mut view = View::new(viewport, &mut self.fixed_cmds);
         layout(&mut self.root, 0, 0, avail_w, &self.text, &mut self.fonts, &mut self.cmds, &mut view);
         self.layout_uses_viewport = view.uses_viewport;
+
+        // Layout was in logical pixels. Everything drawn from here is in physical ones.
+        self.uses_scaled = scale != 1.0;
+        self.scaled_cmds.clear();
+        self.scaled_fixed_cmds.clear();
+        if self.uses_scaled {
+            self.scaled_cmds.extend(self.cmds.iter().map(|cmd| cmd.scaled(scale)));
+            self.scaled_fixed_cmds.extend(self.fixed_cmds.iter().map(|cmd| cmd.scaled(scale)));
+        }
 
         // `layout` puts every rect at scroll 0, so the shift starts over.
         self.applied_scroll = 0;
@@ -421,6 +497,7 @@ impl Canvas {
         self.laid_out_revision = Some(revision);
         self.laid_out_width = self.width;
         self.laid_out_height = self.height;
+        self.laid_out_scale = scale;
         self.layouts += 1;
         true
     }
@@ -488,6 +565,12 @@ impl Default for Canvas {
     }
 }
 
+/// Logical pixels that cover `physical` ones at `scale`, rounded up so the canvas is covered, with a little slack so
+/// that 1100 / 1.1 is 1000 and not 1001.
+fn logical_len(physical: u32, scale: f32) -> i32 {
+    (physical as f32 / scale - 1e-3).ceil().max(0.0) as i32
+}
+
 /// The glyph ranges for one text command: shadow quads first, then the text's. `(x, y)` is the shifted line origin.
 /// Off-screen lines get empty ranges, matching what the rasterizer would draw.
 #[allow(clippy::too_many_arguments)]
@@ -498,11 +581,11 @@ fn text_glyph_ranges(
     y: i32,
     text: &str,
     font: FontKey,
-    font_size: u16,
+    px: f32,
     shadow: Option<TextShadow>,
     view_height: i32,
 ) -> (usize, usize, usize, usize) {
-    let metrics = fonts.line_metrics(font, font_size);
+    let metrics = fonts.line_metrics_px(font, px);
     let reach = shadow.map_or(0, |s| s.offset_y.abs());
     let top = y - reach;
     let height = metrics.height + 2 * reach;
@@ -511,18 +594,18 @@ fn text_glyph_ranges(
     }
 
     let baseline = y + metrics.ascent;
-    let (placed, _) = fonts.place(font, font_size, text);
+    let (placed, _) = fonts.place_px(font, px, text);
 
     let mut shadow_start = 0;
     let mut shadow_count = 0;
     if let Some(shadow) = shadow.filter(TextShadow::is_visible) {
         shadow_start = glyphs.len();
-        push_glyph_quads(fonts, glyphs, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, font_size);
+        push_glyph_quads(fonts, glyphs, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, px);
         shadow_count = glyphs.len() - shadow_start;
     }
 
     let glyph_start = glyphs.len();
-    push_glyph_quads(fonts, glyphs, &placed, x, baseline, font, font_size);
+    push_glyph_quads(fonts, glyphs, &placed, x, baseline, font, px);
     let glyph_count = glyphs.len() - glyph_start;
     (shadow_start, shadow_count, glyph_start, glyph_count)
 }
@@ -535,15 +618,14 @@ fn push_glyph_quads(
     x: i32,
     baseline: i32,
     font: FontKey,
-    font_size: u16,
+    px: f32,
 ) {
     for &(c, pen) in placed {
-        let glyph = fonts.glyph(font, c, font_size);
+        let glyph = fonts.glyph_px(font, c, px);
         if glyph.width == 0 || glyph.height == 0 {
             continue;
         }
-        let left = (x as f32 + pen).round() as i32 + glyph.left;
-        let top = baseline - glyph.bottom - glyph.height as i32;
+        let (left, top) = glyph_origin(x, pen, baseline, &glyph);
         glyphs.push(DrawCmdGlyphQuad {
             x: left,
             y: top,

@@ -145,7 +145,8 @@ pub struct KeyEvent {
 
 #[derive(Clone, Debug)]
 pub struct Mouse {
-    /// Position in canvas pixels, from the top-left. NaN when the cursor isn't over the canvas.
+    /// Position in physical pixels (the same space as the canvas's `width` and `height`), from the top-left. The canvas
+    /// divides by its scale to get logical pixels. NaN when the cursor isn't over the canvas.
     pub x: f32,
     pub y: f32,
     /// Buttons that are down now, as a mask of `BUTTON_*`.

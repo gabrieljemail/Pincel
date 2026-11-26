@@ -37,6 +37,14 @@ PINCEL_API std::optional<FontFamily> FindFontFamily(const std::string& name);
 /// font lacks. Pass nothing to remove it. Fallbacks can chain a few deep. Returns false if either family is unknown.
 PINCEL_API bool SetFontFallback(FontFamily family, std::optional<FontFamily> fallback);
 
+/// Marks `family` as a pixel font that was drawn on a grid of `nativeSize` pixels per line (8 for a typical 8x8 bitmap
+/// font), so it draws as hard-edged pixels at any size instead of soft smooth text. Glyphs are rasterized once at
+/// `nativeSize` with every pixel fully on or off, then enlarged by a whole number (font size / nativeSize, rounded down,
+/// at least 1) by copying pixels. Advances and line height are whole native pixels times that number. Font sizes that
+/// are multiples of `nativeSize` fill the grid exactly. Use it with Canvas::SetSnapScale(true), so the display scale
+/// is a whole number too. Pass 0 to go back to smooth rendering. Returns false if the family is unknown.
+PINCEL_API bool SetFontPixelGrid(FontFamily family, std::uint16_t nativeSize);
+
 } // namespace Pincel
 
 #endif

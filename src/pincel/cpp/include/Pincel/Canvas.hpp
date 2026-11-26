@@ -54,8 +54,28 @@ public:
 	/// Sets the size in pixels of the texture Draw() produces. Usually the size of your framebuffer.
 	void SetSize(std::uint32_t width, std::uint32_t height);
 
+	/// Physical pixels per logical pixel: your display's scale (2 on Retina, 1.25 at 125%) times the user's own UI scale if
+	/// you have one. Everything in the tree (sizes, margins, font sizes, scroll, Element::GetRect()) is in logical
+	/// pixels, while SetSize(), the mouse position in SetInput() and the draw data are in physical ones, so there is no
+	/// unit conversion to write. It can change between frames, such as when a window moves to another display.
+	/// 1 by default; anything that isn't a positive number counts as 1.
+	void SetScale(float scale);
+
+	/// Rounds the scale down to a whole number (never below 1), for screens of pixel art and bitmap fonts that blur at a
+	/// scale like 1.25. At 1.5 the canvas is drawn at 1 and takes the whole texture, so there is more room in it.
+	/// See also SetFontPixelGrid().
+	void SetSnapScale(bool snap);
+
+	/// The scale the canvas is drawn at: SetScale()'s, rounded down if snapping is on.
+	float GetScale() const;
+
+	/// The size of the canvas in logical pixels, which is what the tree is laid out to fit.
+	struct LogicalSize { std::int32_t width = 0; std::int32_t height = 0; };
+	LogicalSize GetLogicalSize() const;
+
 	/// Gives the canvas this frame's input. Call it once per frame, before Draw() or DrawCommands(). Mouse positions are in
-	/// canvas pixels, so if your canvas is your framebuffer they are the cursor position in framebuffer pixels.
+	/// physical pixels (the same space as SetSize()), so if your canvas is your framebuffer they are the cursor position in
+	/// framebuffer pixels; the canvas converts them to logical ones using the scale.
 	/// The wheel, button edges, key events and typed text only last one draw call, so there is no need to clear them.
 	void SetInput(const MouseInput& mouse, const KeyboardInput& keyboard);
 

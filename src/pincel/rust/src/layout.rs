@@ -258,6 +258,7 @@ fn emit_rich(rich: &RichLayout, x: i32, y: i32, text_style: &TextStyle, clip: Op
                     text: text.clone(),
                     font: style.font,
                     font_size: size,
+                    scale: 1.0,
                     color: style.color,
                     clip,
                     shadow,
@@ -414,6 +415,7 @@ fn layout_input(
         text: text.to_string(),
         font: key,
         font_size: size,
+        scale: 1.0,
         color,
         // Cut off at the edge of the box, and at whatever the box itself is cut off by.
         clip,
@@ -597,6 +599,7 @@ pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextSt
                     text: line,
                     font: font_key(&text_style),
                     font_size: text_style.font_size,
+                    scale: 1.0,
                     color: text_style.foreground,
                     clip: view.clip,
                     shadow: text_style.text_shadow.is_visible().then_some(text_style.text_shadow),

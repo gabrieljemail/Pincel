@@ -65,6 +65,7 @@ pub mod rich;
 pub(crate) mod registry;
 pub mod tree;
 pub mod style;
+pub mod testing;
 pub mod text_input;
 pub mod text;
 

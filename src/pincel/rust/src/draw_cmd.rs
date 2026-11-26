@@ -56,7 +56,11 @@ pub enum DrawCmd {
         y: i32,
         text: String,
         font: FontKey,
+        /// The size layout measured the text at, in logical pixels.
         font_size: u16,
+        /// How much to enlarge `font_size` to get the size drawn, which is the display scale for commands that have
+        /// been converted to physical pixels (see [`DrawCmd::scaled`]) and 1 for ones that haven't.
+        scale: f32,
         color: Color,
         /// If set, nothing is drawn outside this rect. Used by text that can overflow its box, and by anything inside a
         /// container that clips or scrolls.
@@ -206,6 +210,76 @@ pub struct DrawCmdList {
     pub glyph_count: usize,
     /// The glyph atlas those quads point into.
     pub font_atlas: DrawCmdFontAtlas,
+    /// The display scale the commands were made at. Every coordinate, size and clip above is already in physical
+    /// pixels (`width` and `height` are too), so a renderer draws them as they are. This is for a host that wants to
+    /// know, such as to scale something of its own to match.
+    pub scale: f32,
+}
+
+/// The size text is drawn at, in pixels, for a `font_size` at a display `scale`.
+pub fn text_px(font_size: u16, scale: f32) -> f32 {
+    f32::from(font_size.max(1)) * scale
+}
+
+/// A length in logical pixels as physical ones, rounded to the nearest.
+fn scale_len(value: i32, scale: f32) -> i32 {
+    (value as f32 * scale).round() as i32
+}
+
+/// A rect in logical pixels as physical ones. Each edge is rounded rather than the size, so rects that touch
+/// before scaling still touch after it, with no gaps and no overlaps.
+fn scale_rect(rect: Rect, scale: f32) -> Rect {
+    let (x0, y0) = (scale_len(rect.x, scale), scale_len(rect.y, scale));
+    let (x1, y1) = (scale_len(rect.x + rect.w, scale), scale_len(rect.y + rect.h, scale));
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// A stroke or offset that has to stay visible: scaled, but never rounded down to nothing if it wasn't.
+fn scale_stroke(value: i32, scale: f32) -> i32 {
+    match value {
+        0 => 0,
+        v => v.signum() * scale_len(v.abs(), scale).max(1),
+    }
+}
+
+impl DrawCmd {
+    /// This command in physical pixels, for a display `scale` (physical pixels per logical pixel). Layout works in
+    /// logical pixels, so scaling is the last step before drawing: nothing about a tree's layout depends on the
+    /// scale except how many pixels one unit is.
+    ///
+    /// Positions and sizes are rounded to the pixel grid, edge by edge. Borders and shadow offsets that exist stay at
+    /// least a pixel. Text keeps its logical `font_size`, with `scale` set so it is drawn at the scaled size.
+    pub fn scaled(&self, scale: f32) -> DrawCmd {
+        let clip = |clip: &Option<Rect>| clip.map(|c| scale_rect(c, scale));
+        match self {
+            DrawCmd::Box { rect, background, border, border_color, radius, clip: c } => DrawCmd::Box {
+                rect: scale_rect(*rect, scale),
+                background: *background,
+                border: border.map(|b| scale_stroke(b, scale)),
+                border_color: *border_color,
+                radius: scale_len(*radius, scale),
+                clip: clip(c),
+            },
+            DrawCmd::Text { x, y, text, font, font_size, scale: own, color, clip: c, shadow } => DrawCmd::Text {
+                x: scale_len(*x, scale),
+                y: scale_len(*y, scale),
+                text: text.clone(),
+                font: *font,
+                font_size: *font_size,
+                scale: own * scale,
+                color: *color,
+                clip: clip(c),
+                shadow: shadow.map(|s| TextShadow { offset_x: scale_stroke(s.offset_x, scale), offset_y: scale_stroke(s.offset_y, scale), ..s }),
+            },
+            DrawCmd::Image { rect, image, radius, filter, clip: c } => DrawCmd::Image {
+                rect: scale_rect(*rect, scale),
+                image: image.clone(),
+                radius: scale_len(*radius, scale),
+                filter: *filter,
+                clip: clip(c),
+            },
+        }
+    }
 }
 
 fn shifted(rect: Rect, dy: i32) -> Rect {
@@ -233,7 +307,7 @@ impl DrawCmdFfi {
                     },
                 })
             }
-            DrawCmd::Text { x, y, text, font, font_size, color, clip, shadow } => {
+            DrawCmd::Text { x, y, text, font, font_size, color, clip, shadow, .. } => {
                 let (has_clip, clip) = clip_fields(*clip, dy);
                 let (has_shadow, shadow) = shadow.map_or(
                     (0, DrawCmdTextShadow { color: Color::TRANSPARENT, offset_x: 0, offset_y: 0 }),

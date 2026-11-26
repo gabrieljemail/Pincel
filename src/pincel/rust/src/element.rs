@@ -137,7 +137,7 @@ pub struct Element {
 
     /// Identifies this element for the life of the program, so the canvas can remember which one a press began on.
     pub uid: u32,
-    /// The border box as of the last layout, in canvas pixels with scrolling applied (so it matches the mouse).
+    /// The border box as of the last layout, in logical pixels (see `Canvas::scale`) with scrolling applied.
     pub rect: Rect,
     /// Mouse state for this element as of the last frame. See [`UpdateCtx`].
     pub interaction: Interaction,

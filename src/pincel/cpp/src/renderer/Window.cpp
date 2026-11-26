@@ -290,6 +290,11 @@ void Window::Render() {
 
 	// Layout and build GPU data directly; this path does not rasterize or upload a CPU framebuffer.
 	canvas->SetSize(width, height);
+	// The display's scale comes from the window each frame, so moving it to another monitor changes it.
+	float contentScaleX = 1.0f, contentScaleY = 1.0f;
+	glfwGetWindowContentScale(window, &contentScaleX, &contentScaleY);
+	canvas->SetScale(std::max(contentScaleX, 0.0f) * uiScale);
+	canvas->SetSnapScale(snapScale);
 	canvas->SetInput(mouseInput, keyboardInput);
 	DrawData data = canvas->BuildDrawData();
 	double drawEnd = glfwGetTime();

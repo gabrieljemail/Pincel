@@ -34,4 +34,8 @@ bool SetFontFallback(FontFamily family, std::optional<FontFamily> fallback) {
 	return pincel_font_set_fallback(family.id, fallback ? fallback->id : -1);
 }
 
+bool SetFontPixelGrid(FontFamily family, std::uint16_t nativeSize) {
+	return pincel_font_set_pixel_grid(family.id, nativeSize);
+}
+
 } // namespace Pincel
