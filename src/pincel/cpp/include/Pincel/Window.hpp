@@ -43,6 +43,8 @@ struct WindowOptions {
 	int width = 854;
 	int height = 480;
 	bool vsync = true;
+	/// Whether the mouse wheel eases instead of jumping (a touchpad never does). See Canvas::SetSmoothScroll().
+	bool smoothScroll = true;
 };
 
 /// A window with an OpenGL 3.3 Compatibility context that draws a Canvas's commands for you. Get one from CreateWindow().
@@ -81,9 +83,28 @@ public:
 	/// The canvas this window draws: put your elements on it.
 	virtual Canvas* GetCanvas();
 
-	/// The size in pixels of the last frame rendered, which is the size of the canvas.
+	/// The size in physical pixels of the last frame rendered, which is the size of the canvas's texture and of the
+	/// mouse's space. Elements are sized in logical pixels instead: see LogicalWidth() and Scale().
 	int Width() const { return width; }
 	int Height() const { return height; }
+
+	/// The size of the window in logical pixels as of the last frame, which is what the element tree has to fit.
+	int LogicalWidth() const { return canvas ? canvas->GetLogicalSize().width : width; }
+	int LogicalHeight() const { return canvas ? canvas->GetLogicalSize().height : height; }
+
+	/// Physical pixels per logical pixel, as of the last frame: the display's content scale (2 on Retina, 1.25 at 125%)
+	/// times SetUiScale(). Each frame it is given to the canvas, so a window moved to another display follows it.
+	float Scale() const { return canvas ? canvas->GetScale() : 1.0f; }
+
+	/// The user's own UI scale on top of the display's, such as a GUI scale setting. 1 by default.
+	void SetUiScale(float scale) { uiScale = scale; }
+
+	/// Reports the Control key as Super (Cmd) instead, and not as Control. For trying a Mac's shortcuts on a keyboard
+	/// without a Cmd key: with Canvas::SetShortcutStyle(ShortcutStyle::Mac), Ctrl+C then copies the way Cmd+C does on a Mac.
+	void SetControlAsSuper(bool remap) { controlAsSuper = remap; }
+
+	/// Rounds the scale down to a whole number, for pixel art and bitmap fonts. See Canvas::SetSnapScale().
+	void SetSnapScale(bool snap) { snapScale = snap; }
 
 	const FrameStats& Stats() const { return stats; }
 
@@ -190,6 +211,15 @@ void main() {
 	int width;
 	/// Window/texture height.
 	int height;
+	float uiScale = 1.0f;
+	bool snapScale = false;
+	bool controlAsSuper = false;
+	bool smoothScroll = true;
+	/// GLFW's standard cursors by Cursor value, made when first needed (GLFWcursor*, kept opaque like the window), and which
+	/// is showing now so the window is only told when it changes.
+	void* cursors[14] = {};
+	int appliedCursor = -1;
+	void ApplyCursor(Cursor cursor);
 	/// VSync: Waits for display refresh cycles to present, limiting FPS to the monitor's refresh rate.
 	bool vsync = true;
 	/// The target FPS. This is always the refresh rate when VSync is on.

@@ -63,8 +63,28 @@ public:
 	/// Sets the size in pixels of the texture Draw() produces. Usually the size of your framebuffer.
 	void SetSize(std::uint32_t width, std::uint32_t height);
 
+	/// Physical pixels per logical pixel: your display's scale (2 on Retina, 1.25 at 125%) times the user's own UI scale if
+	/// you have one. Everything in the tree (sizes, margins, font sizes, scroll, Element::GetRect()) is in logical
+	/// pixels, while SetSize(), the mouse position in SetInput() and the draw data are in physical ones, so there is no
+	/// unit conversion to write. It can change between frames, such as when a window moves to another display.
+	/// 1 by default; anything that isn't a positive number counts as 1.
+	void SetScale(float scale);
+
+	/// Rounds the scale down to a whole number (never below 1), for screens of pixel art and bitmap fonts that blur at a
+	/// scale like 1.25. At 1.5 the canvas is drawn at 1 and takes the whole texture, so there is more room in it.
+	/// See also SetFontPixelGrid().
+	void SetSnapScale(bool snap);
+
+	/// The scale the canvas is drawn at: SetScale()'s, rounded down if snapping is on.
+	float GetScale() const;
+
+	/// The size of the canvas in logical pixels, which is what the tree is laid out to fit.
+	struct LogicalSize { std::int32_t width = 0; std::int32_t height = 0; };
+	LogicalSize GetLogicalSize() const;
+
 	/// Gives the canvas this frame's input. Call it once per frame, before Draw() or DrawCommands(). Mouse positions are in
-	/// canvas pixels, so if your canvas is your framebuffer they are the cursor position in framebuffer pixels.
+	/// physical pixels (the same space as SetSize()), so if your canvas is your framebuffer they are the cursor position in
+	/// framebuffer pixels; the canvas converts them to logical ones using the scale.
 	/// The wheel, button edges, key events and typed text only last one draw call, so there is no need to clear them.
 	void SetInput(const MouseInput& mouse, const KeyboardInput& keyboard);
 
@@ -74,6 +94,16 @@ public:
 	/// None (see Element::SetPointerEvents()), it is false and the mouse is yours, so a HUD that covers the whole screen
 	/// can leave the game clickable. A press that began on the canvas is still the canvas's, including its release.
 	bool WantsMouse() const;
+
+	/// The mouse cursor the canvas wants as of the last Draw(): the one set on the element under the mouse (see
+	/// Element::SetCursor()), or the one a held press began on, so a drag keeps its cursor. Apply it to your window only while
+	/// WantsMouse() is true; over nothing, the cursor is yours.
+	Cursor GetCursor() const;
+
+	/// Which platform's conventions text editing follows: which modifier is for copy and paste (Ctrl, or Cmd on a Mac), how
+	/// the caret moves by word and to line ends, and what Home and End do. Auto, the default, is the Mac's on macOS and the
+	/// standard ones elsewhere. Report the Super key (Cmd) in KeyboardInput::modifiers for the Mac ones to work.
+	void SetShortcutStyle(ShortcutStyle style);
 
 	/// What the last Draw() did with the mouse wheel.
 	struct WheelUse { bool horizontal = false; bool vertical = false; };
@@ -98,6 +128,11 @@ public:
 	/// Takes effect, clamped to the content, at the next Draw().
 	void SetScroll(float y);
 	void SetScrollStep(float pixels);
+	/// Makes the mouse wheel ease instead of jumping a notch at a time: each notch glides to its place over about `seconds`,
+	/// and quick notches pile up into one movement. Only whole notches are eased. A touchpad reports fractions of a notch and
+	/// moves the page exactly with the fingers, so it is never delayed. Keep drawing while IsAnimating() is true. Off by
+	/// default on a Canvas; Pincel::Window turns it on.
+	void SetSmoothScroll(bool enabled, float seconds = 0.18f);
 	/// The height of all the content as of the last Draw(), which can be more than the canvas's height.
 	/// The most you can scroll is this minus the height.
 	std::int32_t ContentHeight() const;

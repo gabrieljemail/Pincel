@@ -198,6 +198,10 @@ Element& Element::SetBackground(Color color) {
 	return *this;
 }
 
+bool Element::SetStyle(const std::string& key, const std::string& value) {
+	return pincel_element_set_style(id, key.c_str(), value.c_str());
+}
+
 Element& Element::SetCornerRadius(std::uint16_t radius) {
 	pincel_element_set_corner_radius(id, radius);
 	return *this;
@@ -294,6 +298,16 @@ bool Element::SetImage(const std::uint8_t* rgba, std::uint32_t width, std::uint3
 
 Element& Element::SetImageFilter(ImageFilter filter) {
 	pincel_element_set_image_filter(id, static_cast<std::uint8_t>(filter));
+	return *this;
+}
+
+Element& Element::SetCursor(Cursor cursor) {
+	pincel_element_set_cursor(id, static_cast<std::uint8_t>(cursor), true);
+	return *this;
+}
+
+Element& Element::ResetCursor() {
+	pincel_element_set_cursor(id, 0, false);
 	return *this;
 }
 

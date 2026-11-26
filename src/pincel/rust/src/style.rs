@@ -146,6 +146,80 @@ pub enum PointerEvents {
     None = 1,
 }
 
+/// The mouse cursor to show over an element. The numbers are part of the C ABI (see `PincelCursor` in ffi.h), so only
+/// ever append to this list.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Cursor {
+    /// The ordinary arrow.
+    #[default]
+    Default = 0,
+    /// A hand, for something that can be clicked like a link.
+    Pointer = 1,
+    /// An I-beam, for text. An Input has this unless told otherwise.
+    Text = 2,
+    Grab = 3,
+    Grabbing = 4,
+    NotAllowed = 5,
+    Crosshair = 6,
+    ResizeHorizontal = 7,
+    ResizeVertical = 8,
+    /// The diagonal from top-left to bottom-right.
+    ResizeNwse = 9,
+    /// The diagonal from top-right to bottom-left.
+    ResizeNesw = 10,
+    Move = 11,
+    Wait = 12,
+    /// No cursor at all.
+    Hidden = 13,
+}
+
+impl Cursor {
+    /// Anything that isn't a known cursor is `None`.
+    pub fn from_u8(value: u8) -> Option<Cursor> {
+        Some(match value {
+            0 => Cursor::Default,
+            1 => Cursor::Pointer,
+            2 => Cursor::Text,
+            3 => Cursor::Grab,
+            4 => Cursor::Grabbing,
+            5 => Cursor::NotAllowed,
+            6 => Cursor::Crosshair,
+            7 => Cursor::ResizeHorizontal,
+            8 => Cursor::ResizeVertical,
+            9 => Cursor::ResizeNwse,
+            10 => Cursor::ResizeNesw,
+            11 => Cursor::Move,
+            12 => Cursor::Wait,
+            13 => Cursor::Hidden,
+            _ => return None,
+        })
+    }
+
+    /// The cursor from its name, as written in a style (`pointer`, `text`, `not-allowed`, `ew-resize`...), ignoring case,
+    /// dashes and underscores. CSS's names are accepted.
+    pub fn from_name(name: &str) -> Option<Cursor> {
+        let normalized: String = name.chars().filter(|c| *c != '-' && *c != '_').flat_map(char::to_lowercase).collect();
+        Some(match normalized.as_str() {
+            "default" | "arrow" | "auto" => Cursor::Default,
+            "pointer" | "hand" => Cursor::Pointer,
+            "text" | "ibeam" => Cursor::Text,
+            "grab" => Cursor::Grab,
+            "grabbing" => Cursor::Grabbing,
+            "notallowed" | "nodrop" => Cursor::NotAllowed,
+            "crosshair" => Cursor::Crosshair,
+            "ewresize" | "colresize" | "resizehorizontal" | "horizontalresize" => Cursor::ResizeHorizontal,
+            "nsresize" | "rowresize" | "resizevertical" | "verticalresize" => Cursor::ResizeVertical,
+            "nwseresize" | "resizenwse" => Cursor::ResizeNwse,
+            "neswresize" | "resizenesw" => Cursor::ResizeNesw,
+            "move" | "allscroll" => Cursor::Move,
+            "wait" | "progress" => Cursor::Wait,
+            "none" | "hidden" => Cursor::Hidden,
+            _ => return None,
+        })
+    }
+}
+
 /// What happens to children that don't fit in an element's box.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -423,6 +497,10 @@ pub struct Style {
     /// canvas isn't something under the cursor.
     pub pointer_events: PointerEvents,
 
+    /// The mouse cursor over the element and what is inside it, unless something inside sets its own. `None` is automatic:
+    /// the cursor of what it is inside, an I-beam for an Input, and an arrow at the top. See `Canvas::cursor`.
+    pub cursor: Option<Cursor>,
+
     /// Whether the element is shown at all. A hidden element is as if it weren't in the tree: it takes no room,
     /// draws nothing, gets no input, and neither do the elements inside it. It keeps its place and its state.
     pub visible: bool,
@@ -511,6 +589,7 @@ impl Default for Style {
 
             selection_color: Color { r: 51, g: 144, b: 255, a: 0.45 },
             pointer_events: PointerEvents::Auto,
+            cursor: None,
 
             visible: true,
 

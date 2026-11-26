@@ -309,14 +309,26 @@ impl InputState {
     /// Applies one frame of keyboard input: the keys first, then what was typed. Returns whether Escape was pressed,
     /// which the caller decides what to do with (an input gives up focus). `changed` and `submitted` say what happened.
     ///
-    /// - Shift with a movement key extends the selection, and Ctrl moves by word (or to the start or end of the text).
-    /// - Ctrl+A selects everything, Ctrl+C and Ctrl+X copy the selection, and Ctrl+V pastes.
-    /// - Typing, Backspace, Delete, Enter and pasting replace the selection.
+    /// Shift with a movement key extends the selection. The shortcuts follow the platform (see
+    /// [`crate::input::ShortcutStyle`]):
+    ///
+    /// - Standard: Ctrl+Left and Ctrl+Right move by word, Home and End go to the ends of the line, Ctrl+Home and Ctrl+End
+    ///   to the ends of the text, Ctrl+Backspace and Ctrl+Delete delete a word.
+    /// - Mac: Option does the word movements and deletions, Cmd+Left and Cmd+Right go to the ends of the line, Cmd+Up
+    ///   and Cmd+Down (and Home and End) to the ends of the text, and Cmd+Backspace deletes to the start of the line.
+    /// - Both: the primary modifier (Ctrl, or Cmd on a Mac) with A selects everything, C and X copy the selection, and V
+    ///   pastes. Typing, Backspace, Delete, Enter and pasting replace the selection.
     pub fn edit(&mut self, keyboard: &Keyboard, clipboard: &Clipboard) -> bool {
         self.changed = false;
         self.submitted = false;
         let mut escape = false;
-        let (shift, ctrl) = (keyboard.shift(), keyboard.control());
+        let shift = keyboard.shift();
+        let mac = keyboard.mac_style;
+        let primary = keyboard.primary();
+        // What moves by word, and what goes to the start or end of the line or of everything.
+        let by_word = if mac { keyboard.alt() } else { keyboard.control() };
+        let to_line_edge = mac && keyboard.super_key();
+        let to_text_edge = !mac && keyboard.control();
 
         for event in keyboard.events.iter().filter(|e| e.action != KeyAction::Release) {
             let (line, column) = self.line_and_column();
@@ -326,7 +338,8 @@ impl InputState {
                     if self.delete_selection() {
                         self.changed = true;
                     } else if self.caret > 0 {
-                        let from = if ctrl { self.word_start(self.caret) } else { self.caret - 1 };
+                        // Cmd+Backspace deletes back to the start of the line, or the line break if already there.
+                        let from = if to_line_edge { if self.caret > line_start { line_start } else { self.caret - 1 } } else if by_word { self.word_start(self.caret) } else { self.caret - 1 };
                         self.delete_range(from, self.caret);
                         self.changed = true;
                     }
@@ -335,14 +348,15 @@ impl InputState {
                     if self.delete_selection() {
                         self.changed = true;
                     } else if self.caret < self.len() {
-                        let to = if ctrl { self.word_end(self.caret) } else { self.caret + 1 };
+                        let to = if by_word { self.word_end(self.caret) } else { self.caret + 1 };
                         self.delete_range(self.caret, to);
                         self.changed = true;
                     }
                 }
                 Key::Left => {
                     let target = match self.selection() {
-                        _ if ctrl => self.word_start(self.caret),
+                        _ if to_line_edge => line_start,
+                        _ if by_word => self.word_start(self.caret),
                         Some((start, _)) if !shift => start, // Collapses to where the selection began.
                         _ => self.caret.saturating_sub(1),
                     };
@@ -350,14 +364,18 @@ impl InputState {
                 }
                 Key::Right => {
                     let target = match self.selection() {
-                        _ if ctrl => self.word_end(self.caret),
+                        _ if to_line_edge => line_start + line_len,
+                        _ if by_word => self.word_end(self.caret),
                         Some((_, end)) if !shift => end,
                         _ => self.caret + 1,
                     };
                     self.move_to(target, shift);
                 }
-                Key::Home => self.move_to(if ctrl { 0 } else { line_start }, shift),
-                Key::End => self.move_to(if ctrl { self.len() } else { line_start + line_len }, shift),
+                // On a Mac, Home and End go to the ends of the text, as they do in its other text fields.
+                Key::Home => self.move_to(if to_text_edge || mac { 0 } else { line_start }, shift),
+                Key::End => self.move_to(if to_text_edge || mac { self.len() } else { line_start + line_len }, shift),
+                Key::Up if to_line_edge => self.move_to(0, shift),
+                Key::Down if to_line_edge => self.move_to(self.len(), shift),
                 Key::Up if self.kind == InputKind::Multiline && line > 0 => {
                     let (start, len) = self.line_bounds(line - 1);
                     self.move_to(start + column.min(len), shift);
@@ -369,19 +387,19 @@ impl InputState {
                 Key::Enter if self.kind == InputKind::Multiline => self.changed |= self.insert('\n'),
                 Key::Enter => self.submitted = true,
                 Key::Escape => escape = true,
-                Key::A if ctrl => self.select_all(),
-                Key::C if ctrl => {
+                Key::A if primary => self.select_all(),
+                Key::C if primary => {
                     if self.selection().is_some() {
                         clipboard.set(&self.selected_text());
                     }
                 }
-                Key::X if ctrl => {
+                Key::X if primary => {
                     if self.selection().is_some() {
                         clipboard.set(&self.selected_text());
                         self.changed |= self.delete_selection();
                     }
                 }
-                Key::V if ctrl => self.changed |= self.paste(&clipboard.get()),
+                Key::V if primary => self.changed |= self.paste(&clipboard.get()),
                 _ => {}
             }
         }
@@ -396,7 +414,7 @@ impl InputState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::{KeyEvent, MOD_CONTROL, MOD_SHIFT};
+    use crate::input::{KeyEvent, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_SUPER};
 
     fn keyboard(keys: &[Key], modifiers: u8) -> Keyboard {
         Keyboard {
@@ -571,7 +589,7 @@ mod tests {
     #[test]
     fn keys_apply_before_typed_text() {
         let mut input = with(InputKind::Text, "ab");
-        let both = Keyboard { events: vec![KeyEvent { key: Key::Backspace, action: KeyAction::Press }], text: "X".into(), modifiers: 0 };
+        let both = Keyboard { events: vec![KeyEvent { key: Key::Backspace, action: KeyAction::Press }], text: "X".into(), modifiers: 0, ..Keyboard::default() };
         press(&mut input, &both);
         assert_eq!(input.value, "aX");
     }
@@ -669,6 +687,93 @@ mod tests {
     }
 
     // ---- Words
+
+    /// A keyboard with Mac conventions.
+    fn mac(keys: &[Key], modifiers: u8) -> Keyboard {
+        Keyboard { mac_style: true, ..keyboard(keys, modifiers) }
+    }
+
+    #[test]
+    fn cmd_is_the_primary_modifier_on_a_mac_and_ctrl_is_not() {
+        let clipboard = Clipboard::default();
+        let mut input = with(InputKind::Text, "hello");
+        input.edit(&mac(&[Key::A], MOD_SUPER), &clipboard);
+        assert_eq!(input.selected_text(), "hello", "Cmd+A selects everything");
+        input.edit(&mac(&[Key::C], MOD_SUPER), &clipboard);
+        assert_eq!(clipboard.get(), "hello");
+        input.select(5, 5);
+        input.edit(&mac(&[Key::V], MOD_SUPER), &clipboard);
+        assert_eq!(input.value, "hellohello", "Cmd+V pastes");
+
+        // Ctrl does none of that there, and Cmd does nothing off a Mac.
+        let mut plain = with(InputKind::Text, "hello");
+        plain.edit(&mac(&[Key::A], MOD_CONTROL), &clipboard);
+        assert_eq!(plain.selection(), None);
+        let mut other = with(InputKind::Text, "hello");
+        other.edit(&keyboard(&[Key::A], MOD_SUPER), &clipboard);
+        assert_eq!(other.selection(), None, "Windows key + A is not select all");
+        other.edit(&keyboard(&[Key::A], MOD_CONTROL), &clipboard);
+        assert!(other.selection().is_some());
+    }
+
+    #[test]
+    fn option_moves_by_word_on_a_mac_and_cmd_to_the_line_edges() {
+        let mut input = with(InputKind::Multiline, "one two
+three four");
+        input.select(0, 0);
+        press(&mut input, &mac(&[Key::Right], MOD_ALT));
+        assert_eq!(input.caret, 3, "Option+Right: end of the word");
+        press(&mut input, &mac(&[Key::Right], MOD_ALT));
+        assert_eq!(input.caret, 7);
+        press(&mut input, &mac(&[Key::Left], MOD_ALT));
+        assert_eq!(input.caret, 4, "Option+Left: start of the word");
+
+        input.select(10, 10); // In "three".
+        press(&mut input, &mac(&[Key::Left], MOD_SUPER));
+        assert_eq!(input.caret, 8, "Cmd+Left: start of this line");
+        press(&mut input, &mac(&[Key::Right], MOD_SUPER));
+        assert_eq!(input.caret, 18, "Cmd+Right: end of this line");
+        press(&mut input, &mac(&[Key::Up], MOD_SUPER));
+        assert_eq!(input.caret, 0, "Cmd+Up: start of the text");
+        press(&mut input, &mac(&[Key::Down], MOD_SUPER));
+        assert_eq!(input.caret, 18, "Cmd+Down: end of the text");
+        // Shift extends, as ever.
+        press(&mut input, &mac(&[Key::Left], MOD_SUPER | MOD_SHIFT));
+        assert_eq!(input.selection(), Some((8, 18)));
+        // Ctrl+Left isn't a word jump there.
+        input.select(18, 18);
+        press(&mut input, &mac(&[Key::Left], MOD_CONTROL));
+        assert_eq!(input.caret, 17, "just a character");
+    }
+
+    #[test]
+    fn mac_deletions_and_home_end() {
+        let mut input = with(InputKind::Multiline, "one two
+three four");
+        input.select(13, 13); // After "three".
+        press(&mut input, &mac(&[Key::Backspace], MOD_SUPER));
+        assert_eq!(input.value, "one two
+ four", "Cmd+Backspace deletes back to the line's start");
+        let mut words = with(InputKind::Text, "alpha beta");
+        words.select(10, 10);
+        press(&mut words, &mac(&[Key::Backspace], MOD_ALT));
+        assert_eq!(words.value, "alpha ", "Option+Backspace deletes a word");
+        press(&mut words, &mac(&[Key::Home], 0));
+        assert_eq!(words.caret, 0, "Home goes to the start of the text on a Mac");
+        press(&mut words, &mac(&[Key::End], 0));
+        assert_eq!(words.caret, 6);
+    }
+
+    #[test]
+    fn standard_home_and_end_stay_on_the_line() {
+        let mut input = with(InputKind::Multiline, "one
+two");
+        input.select(5, 5);
+        press(&mut input, &keys(&[Key::Home]));
+        assert_eq!(input.caret, 4);
+        press(&mut input, &ctrl(&[Key::Home]));
+        assert_eq!(input.caret, 0, "Ctrl+Home goes to the start of the text");
+    }
 
     #[test]
     fn ctrl_moves_by_word() {

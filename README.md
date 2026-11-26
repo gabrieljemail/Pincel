@@ -3,6 +3,9 @@ Pincel (Spanish for 'paintbrush') is a performant retained-mode UI rendering eng
 
 This project was created to replace Dear ImGui in Volcano Client, my Minecraft client also written in C++.
 
+## Documentation
+Guides for display scale (DPI/Retina), state styles (`hover:` and friends), fonts and TrueType Collections, cursors and shortcuts, smooth scrolling, and headless testing are in [`docs/`](docs/README.md).
+
 ## How does it work?
 First, there are three concepts you'll need to understand:
 - Texture: An image stored on your GPU (Graphics Processing Unit) and shown on your screen in some way.
@@ -51,7 +54,7 @@ If using the XML approach, here is an example:
 	<Theme>
 		<!-- These tags don't actually make an element, they are base styles because they are inside a <Theme> tag. That's also why they are self-closing here. -->
 		<!-- Properties that have a colon after them are parts of the property before it: padding:base, padding:x, padding:y and padding:top/right/bottom/left. A part that is more specific wins (sides, then x and y, then base). -->
-		<!-- The hover key for colors is implemented independently by the element, which the built-in Button does implement. -->
+		<!-- A state like hover, active (or pressed) or focus can go on any property, in either order: background:hover and hover:background mean the same thing, and so does hover:opacity="0.8". They fade with the element's transition. Border width, colors, radius and opacity only repaint (the border draws inside the box, so nothing moves); padding, margin, gap, width, height and font size relayout. -->
 		<Button background="$accent" background:hover="#2282ed" foreground="#f7f7f7" margin:top="8" alignItems:x="center" alignItems:y="center" padding:base="8" padding:x="12" cornerRadius="8" transition="0.12s ease-out"/>
 		<!-- An element opts into a class with classes="..." (and the class can be limited to one element with for="Button"). -->
 		<Class name="muted" foreground="#a9a9a9"/>

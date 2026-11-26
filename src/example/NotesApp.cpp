@@ -112,8 +112,10 @@ void CreateInput(Element* root, Window* window) {
 		if (!ctxMenuOpen && ctxMenuElement.has_value()) {
 			const MouseInput& mouse = window->GetMouseInput();
 			if (!std::isfinite(mouse.x) || !std::isfinite(mouse.y)) return;
-			int cx = static_cast<int>(mouse.x);
-			int cy = static_cast<int>(mouse.y);
+			// The mouse is in physical pixels, and the menu is placed in logical ones.
+			const float scale = window->Scale();
+			int cx = static_cast<int>(mouse.x / scale);
+			int cy = static_cast<int>(mouse.y / scale);
 			ctxMenuElement->OpenAt(cx, cy);
 			ctxMenuOpen = true;
 		}
@@ -137,8 +139,9 @@ void CreateContextMenu(Element* root) {
 }
 
 void Update(Window* window) {
-	const int32_t windowWidth = window->Width();
-	const int32_t windowHeight = window->Height();
+	// Elements are sized in logical pixels, which are the window's pixels divided by the display scale.
+	const int32_t windowWidth = window->LogicalWidth();
+	const int32_t windowHeight = window->LogicalHeight();
 
 	// Pincel is polled: each flag below is true for the one frame after the user did it, so read them every frame.
 	if (inputElement) {

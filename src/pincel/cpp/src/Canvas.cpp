@@ -146,6 +146,19 @@ void Canvas::SetSize(std::uint32_t width, std::uint32_t height) {
 	pincel_canvas_set_size(handle, width, height);
 }
 
+Cursor Canvas::GetCursor() const { return static_cast<Cursor>(pincel_canvas_get_cursor(handle)); }
+void Canvas::SetShortcutStyle(ShortcutStyle style) { pincel_canvas_set_shortcut_style(handle, static_cast<std::uint8_t>(style)); }
+
+void Canvas::SetScale(float scale) { pincel_canvas_set_scale(handle, scale); }
+void Canvas::SetSnapScale(bool snap) { pincel_canvas_set_snap_scale(handle, snap); }
+float Canvas::GetScale() const { return pincel_canvas_get_scale(handle); }
+
+Canvas::LogicalSize Canvas::GetLogicalSize() const {
+	LogicalSize size;
+	pincel_canvas_get_logical_size(handle, &size.width, &size.height);
+	return size;
+}
+
 // These match the C structs field for field, so the arrays can be handed over without copying.
 static_assert(sizeof(KeyEvent) == sizeof(PincelKeyEvent));
 static_assert(sizeof(char32_t) == sizeof(std::uint32_t));
@@ -190,6 +203,7 @@ void Canvas::SetClipboard(std::function<std::string()> get, std::function<void(c
 float Canvas::GetScroll() const { return pincel_canvas_get_scroll(handle); }
 void Canvas::SetScroll(float y) { pincel_canvas_set_scroll(handle, y); }
 void Canvas::SetScrollStep(float pixels) { pincel_canvas_set_scroll_step(handle, pixels); }
+void Canvas::SetSmoothScroll(bool enabled, float seconds) { pincel_canvas_set_smooth_scroll(handle, enabled, seconds); }
 std::int32_t Canvas::ContentHeight() const { return pincel_canvas_content_height(handle); }
 
 Texture* Canvas::Draw() {
@@ -217,6 +231,7 @@ DrawData Canvas::BuildDrawData() {
 	DrawData data;
 	data.width = frame.width;
 	data.height = frame.height;
+	data.scale = frame.scale;
 	data.background = ConvertColor(frame.background);
 	data.fontAtlas = {
 		frame.font_atlas.width,

@@ -42,6 +42,16 @@ pub fn load(source: &str, base_dir: &Path, file: Option<&str>) -> Result<Page, L
 /// to. On a bad name or value nothing is changed for that attribute and the reason comes back. Attributes that go
 /// together, like `dock` and `dock:to`, are set one call at a time, so each call settles on its own.
 pub fn set_attribute(el: &mut crate::element::Element, name: &str, value: &str, base_dir: &Path) -> Result<(), String> {
+    set_attribute_with(el, name, value, base_dir, false)
+}
+
+/// [`set_attribute`] using only the attribute table, so a name the table doesn't have is an error rather than something the
+/// style system (state styles, other spellings) is asked about. The style system's own fallback uses this.
+pub fn set_attribute_from_table(el: &mut crate::element::Element, name: &str, value: &str, base_dir: &Path) -> Result<(), String> {
+    set_attribute_with(el, name, value, base_dir, true)
+}
+
+fn set_attribute_with(el: &mut crate::element::Element, name: &str, value: &str, base_dir: &Path, table_only: bool) -> Result<(), String> {
     use crate::element::ElementKind;
     let kinds = match el.kind {
         ElementKind::Stack(_) => attrs::STACK,
@@ -53,6 +63,7 @@ pub fn set_attribute(el: &mut crate::element::Element, name: &str, value: &str, 
     };
     let animations = std::collections::HashMap::new();
     let mut build = attrs::Build::new(el, kinds, base_dir, &animations);
+    build.table_only = table_only;
     attrs::apply(&mut build, name, value, true)?;
     build.finish()?;
     crate::dirty::invalidate();
@@ -87,6 +98,10 @@ const TAGS: &[TagInfo] = &[
     TagInfo { tag: "Animation", kinds: 0, contains: "Keyframe elements", doc: "A named keyframe animation, played by an element's `animation`. Goes directly inside Canvas (or a Theme).", own: &[("name", "What `animation` refers to it by."), ("duration", "How long one run takes (the default for elements that don't say)."), ("delay", "How long to wait before starting."), ("easing", "The easing between keyframes."), ("iterations", "How many runs, or `infinite`."), ("direction", "normal, reverse, alternate or alternate-reverse."), ("fill", "none, forwards, backwards or both.")] },
     TagInfo { tag: "Keyframe", kinds: 0, contains: "nothing", doc: "How an element looks at a point in an Animation.", own: &[("at", "Where in the run: `0%` to `100%`, `from` or `to`."), ("opacity", "The opacity at that point."), ("translateX", "How far right, in pixels."), ("translateY", "How far down, in pixels."), ("background", "The background color."), ("borderColor", "The border color."), ("foreground", "The text color.")] },
 ];
+
+/// The properties a state (`hover:`, `active:`, `focus:`) can change, written as in a layout (`hover:opacity="0.8"` or
+/// `opacity:hover="0.8"`). They are the ones the style system supports; see `docs/state-styles.md`.
+pub const STATE_PROPERTIES: &[&str] = &["background", "borderColor", "foreground", "cornerRadius", "borderWidth", "padding", "margin", "gap", "width", "height", "fontSize", "fontWeight", "opacity", "translateX", "translateY"];
 
 fn json_string(out: &mut String, text: &str) {
     out.push('"');
@@ -190,6 +205,13 @@ pub fn schema_json() -> String {
             out.push('}');
         }
         out.push_str("]}");
+    }
+    out.push_str("],\"states\":[\"hover\",\"active\",\"focus\"],\"stateProperties\":[");
+    for (i, name) in STATE_PROPERTIES.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_string(&mut out, name);
     }
     out.push_str("],\"attributes\":[");
     for (i, def) in attrs::table().defs.iter().enumerate() {

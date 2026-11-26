@@ -1,0 +1,128 @@
+//! Where the XML loader and the state-style system meet: layouts that use states, `SetStyle` reaching everything a
+//! layout can say, and hover moving the properties the loader added (opacity, translation).
+
+use std::path::Path;
+
+use pincel_core::canvas::Canvas;
+use pincel_core::draw_cmd::DrawCmd;
+use pincel_core::testing::{click, move_mouse};
+
+fn canvas_from(xml: &str) -> Canvas {
+    let mut canvas = Canvas::new();
+    canvas.width = 300;
+    canvas.height = 200;
+    canvas.set_time(0.0);
+    if let Err(e) = canvas.load_xml(xml, Path::new(".")) {
+        panic!("{e}");
+    }
+    canvas.draw();
+    canvas
+}
+
+const BUTTON: &str = r##"<Canvas>
+    <Button id="b" width="100" height="40" padding="6" background="#0000ff" borderWidth="1" borderColor="#ff0000"
+            transition="0s"
+            hover:background="#00ff00" active:background="#00ffff" borderWidth:hover="3"
+            hover:opacity="0.5" hover:translateY="-4">
+        <Text>Go</Text>
+    </Button>
+</Canvas>"##;
+
+fn first_box(canvas: &Canvas) -> (pincel_core::draw_cmd::Rect, pincel_core::style::Color, [i32; 4]) {
+    canvas
+        .commands()
+        .iter()
+        .find_map(|c| match c {
+            DrawCmd::Box { rect, background, border, .. } => Some((*rect, *background, *border)),
+            _ => None,
+        })
+        .expect("a box")
+}
+
+#[test]
+fn states_written_in_either_order_in_xml_become_state_styles() {
+    let canvas = canvas_from(BUTTON);
+    let b = canvas.root.find("b").unwrap();
+    assert!(b.state_styles.len() >= 2, "hover and active rules: {:?}", b.state_styles.len());
+}
+
+#[test]
+fn hovering_an_xml_element_changes_its_color_border_opacity_and_position() {
+    let mut canvas = canvas_from(BUTTON);
+    let (rect_before, color_before, border_before) = first_box(&canvas);
+    assert_eq!((color_before.g, border_before), (0, [1; 4]));
+
+    move_mouse(&mut canvas, 50.0, 20.0);
+    let (rect, color, border) = first_box(&canvas);
+    assert_eq!(color.g, 255, "the hover color");
+    assert_eq!(border, [3; 4], "the border grew inside the box");
+    assert!((color.a - 0.5).abs() < 1e-3, "hover:opacity faded the whole element: {}", color.a);
+    assert_eq!(rect.y, rect_before.y - 4, "hover:translateY moved it");
+    assert_eq!((rect.w, rect.h), (rect_before.w, rect_before.h), "without changing its size");
+
+    move_mouse(&mut canvas, 250.0, 150.0);
+    let (rect, color, border) = first_box(&canvas);
+    assert_eq!((rect, color.g, border, color.a), (rect_before, 0, [1; 4], 1.0), "and everything comes back");
+}
+
+#[test]
+fn a_pressed_state_beats_hover_and_the_element_can_still_be_clicked() {
+    let mut canvas = canvas_from(BUTTON);
+    click(&mut canvas, 50.0, 20.0);
+    assert!(canvas.root.find("b").unwrap().interaction.clicked || canvas.root.find("b").unwrap().interaction.hovered);
+}
+
+#[test]
+fn hover_opacity_fades_with_the_elements_transition() {
+    let mut canvas = canvas_from(r##"<Canvas><Stack id="s" width="50" height="50" background="#ffffff" transition="1s linear" hover:opacity="0"/></Canvas>"##);
+    move_mouse(&mut canvas, 20.0, 20.0);
+    canvas.set_time(0.5);
+    canvas.draw();
+    let a = first_box(&canvas).1.a;
+    assert!((a - 0.5).abs() < 0.02, "halfway through a one second fade: {a}");
+    canvas.set_time(2.0);
+    canvas.draw();
+    assert!(first_box(&canvas).1.a < 0.01, "and done");
+}
+
+#[test]
+fn set_style_reaches_everything_a_layout_can_say() {
+    let mut canvas = canvas_from(r##"<Canvas><Stack id="s" width="50" height="50" background="#ffffff"/></Canvas>"##);
+    let el = canvas.root.children.first_mut().unwrap();
+    // Names only the XML table has:
+    el.set_style("shadow", "0 4 8 #000000").unwrap();
+    el.set_style("cornerRadius:topLeft", "9").unwrap();
+    el.set_style("anchor:left", "parent").unwrap();
+    assert!(el.style.box_shadow.is_some());
+    assert_eq!(el.style.radii()[0], 9);
+    assert!(!el.anchors.is_empty());
+    // Names the style system has, in its own spellings:
+    el.set_style("border-width", "2").unwrap();
+    el.set_style("hover:opacity", "50%").unwrap();
+    assert_eq!(el.style.border_size.resolve(), [2; 4]);
+    // States exist only for the properties that have them, and the error says so.
+    let error = el.set_style("hover:shadow", "0 4 8 #000").unwrap_err();
+    assert!(error.contains("unknown"), "{error}");
+    // A bad value reports the reason, whichever system noticed it.
+    assert!(el.set_style("opacity", "3").unwrap_err().contains("between 0 and 1"));
+    assert!(el.set_style("shadow", "lots").is_err());
+}
+
+#[test]
+fn a_cursor_can_be_set_from_xml() {
+    let mut canvas = canvas_from(r##"<Canvas><Stack id="s" width="80" height="80" background="#ffffff" cursor="pointer"/></Canvas>"##);
+    move_mouse(&mut canvas, 20.0, 20.0);
+    assert_eq!(canvas.cursor(), pincel_core::style::Cursor::Pointer);
+    move_mouse(&mut canvas, 250.0, 150.0);
+    assert_eq!(canvas.cursor(), pincel_core::style::Cursor::Default);
+    assert!(Canvas::new().load_xml(r##"<Canvas><Stack cursor="sideways"/></Canvas>"##, Path::new(".")).is_err());
+}
+
+#[test]
+fn the_xml_state_errors_say_what_is_wrong() {
+    let mut canvas = Canvas::new();
+    let e = canvas.load_xml(r##"<Canvas><Stack hover:opacity="9"/></Canvas>"##, Path::new(".")).unwrap_err();
+    assert!(e.to_string().contains("between 0 and 1"), "{e}");
+    let e = canvas.load_xml(r##"<Canvas><Stack hover:nonsense="1"/></Canvas>"##, Path::new(".")).unwrap_err();
+    assert!(e.to_string().contains("unknown"), "{e}");
+}

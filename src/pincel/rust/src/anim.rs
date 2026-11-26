@@ -360,6 +360,61 @@ pub fn find(name: &str) -> Option<Arc<Keyframes>> {
     named().get(name).cloned()
 }
 
+/// [`ColorAnim`] for a set of numbers that change together (widths, paddings, a radius), each eased the same way.
+#[derive(Clone, Copy, Debug)]
+pub struct NumAnim<const N: usize> {
+    from: Option<[f32; N]>,
+    to: Option<[f32; N]>,
+    started: f64,
+}
+
+impl<const N: usize> Default for NumAnim<N> {
+    fn default() -> Self {
+        NumAnim { from: None, to: None, started: 0.0 }
+    }
+}
+
+impl<const N: usize> NumAnim<N> {
+    /// What is showing at `now`. Works like [`ColorAnim::update`]: the first call shows `target` at once, and a new
+    /// target starts a change from whatever was showing.
+    pub fn update(&mut self, target: [f32; N], now: f64, transition: &Transition) -> [f32; N] {
+        let Some(to) = self.to else {
+            *self = NumAnim { from: Some(target), to: Some(target), started: now };
+            return target;
+        };
+        if to != target {
+            let showing = self.value(now, transition);
+            *self = NumAnim { from: Some(if transition.duration > 0.0 { showing } else { target }), to: Some(target), started: now };
+        }
+        self.value(now, transition)
+    }
+
+    pub fn reset(&mut self) {
+        *self = NumAnim::default();
+    }
+
+    fn progress(&self, now: f64, transition: &Transition) -> f32 {
+        if transition.duration <= 0.0 {
+            return 1.0;
+        }
+        (((now - self.started) / f64::from(transition.duration)) as f32).clamp(0.0, 1.0)
+    }
+
+    fn value(&self, now: f64, transition: &Transition) -> [f32; N] {
+        let (Some(from), Some(to)) = (self.from, self.to) else { return [0.0; N] };
+        let t = self.progress(now, transition);
+        if t >= 1.0 {
+            return to;
+        }
+        let eased = ease(transition.easing, t);
+        std::array::from_fn(|i| from[i] + (to[i] - from[i]) * eased)
+    }
+
+    pub fn is_moving(&self, now: f64, transition: &Transition) -> bool {
+        self.from != self.to && self.progress(now, transition) < 1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

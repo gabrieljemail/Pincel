@@ -13,28 +13,31 @@ use fontdue::{Font, FontSettings};
 
 use crate::style::{FontFamily, FontStyle};
 
-/// Weights from this up are drawn with the bold face of a family.
-const BOLD_FROM: u16 = 600;
+/// The weight of a regular face, and of a bold one, on the CSS scale (100 thin to 900 black).
+pub const WEIGHT_REGULAR: u16 = 400;
+pub const WEIGHT_BOLD: u16 = 700;
 
-/// A face to draw with: a family, and whether it is the bold and/or italic one.
+/// A face to draw with: a family, a weight and whether it is italic. The face drawn is the family's closest to this
+/// (see [`FamilyEntry::pick`]), so asking for 500 from a family with only regular and bold draws regular.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FontKey {
     pub family: FontFamily,
-    pub bold: bool,
+    /// 1 to 1000, on the CSS scale.
+    pub weight: u16,
     pub italic: bool,
 }
 
 impl FontKey {
     pub fn new(family: FontFamily, weight: u16, style: FontStyle) -> FontKey {
-        FontKey {
-            family,
-            bold: weight >= BOLD_FROM,
-            italic: style == FontStyle::Italic,
-        }
+        FontKey { family, weight: weight.clamp(1, 1000), italic: style == FontStyle::Italic }
     }
 
     pub const fn regular(family: FontFamily) -> FontKey {
-        FontKey { family, bold: false, italic: false }
+        FontKey { family, weight: WEIGHT_REGULAR, italic: false }
+    }
+
+    pub const fn bold(family: FontFamily) -> FontKey {
+        FontKey { family, weight: WEIGHT_BOLD, italic: false }
     }
 }
 
@@ -59,24 +62,59 @@ impl FaceData {
     }
 }
 
+/// One face of a family: its data (and which font in it, for a collection), and where it sits on the weight scale.
+#[derive(Clone)]
+struct FaceEntry {
+    data: FaceData,
+    /// Which font of a TrueType Collection. 0 for a plain font file.
+    index: u32,
+    weight: u16,
+    italic: bool,
+}
+
 struct FamilyEntry {
     name: String,
-    /// Regular, italic, bold, bold italic. Only the regular one has to be there.
-    faces: [Option<FaceData>; 4],
+    /// Every face of the family, in the order registered. There is always at least one.
+    faces: Vec<FaceEntry>,
     /// Another family to take glyphs from when this one doesn't have them.
     fallback: Option<FontFamily>,
+    /// The pixel height this family was designed on if it is a pixel font, or 0 for an ordinary smooth one.
+    /// See [`set_pixel_grid`].
+    pixel_grid: u16,
 }
 
 impl FamilyEntry {
-    /// Which of the faces to draw for a request: the one asked for if the family has it, else the closest it has.
-    fn pick(&self, bold: bool, italic: bool) -> usize {
-        let preference: &[usize] = match (bold, italic) {
-            (false, false) => &[0],
-            (false, true) => &[1, 0],
-            (true, false) => &[2, 0],
-            (true, true) => &[3, 2, 1, 0],
+    /// Which face to draw for a request, as an index into `faces`. This is CSS's font matching:
+    ///
+    /// 1. Style first. An italic request takes the italic faces if there are any, and otherwise the upright ones
+    ///    (never made up). An upright request takes upright faces, and italic ones only if there are no others.
+    /// 2. Then weight among those. The exact weight if there is one. Otherwise, for 400 the nearest of 500, then
+    ///    lighter ones (closest first), then heavier ones; for 500 the same with 400 tried first; for lighter than 400,
+    ///    lighter ones first then heavier; and for heavier than 500, heavier ones first then lighter.
+    fn pick(&self, weight: u16, italic: bool) -> usize {
+        let styled = |want: bool| (0..self.faces.len()).filter(move |&i| self.faces[i].italic == want);
+        let pool: Vec<usize> = {
+            let wanted: Vec<usize> = styled(italic).collect();
+            if wanted.is_empty() { styled(!italic).collect() } else { wanted }
         };
-        preference.iter().copied().find(|&i| self.faces[i].is_some()).unwrap_or(0)
+        let weight_of = |i: usize| self.faces[i].weight;
+        let exact = |w: u16| pool.iter().copied().find(|&i| weight_of(i) == w);
+        // The nearest face on one side of `from`: lighter ones are searched from heaviest down, heavier from lightest up.
+        let lighter = |below: u16| pool.iter().copied().filter(|&i| weight_of(i) <= below).max_by_key(|&i| (weight_of(i), std::cmp::Reverse(i)));
+        let heavier = |above: u16| pool.iter().copied().filter(|&i| weight_of(i) >= above).min_by_key(|&i| (weight_of(i), i));
+
+        let found = if let Some(i) = exact(weight) {
+            Some(i)
+        } else if weight == 400 {
+            exact(500).or_else(|| lighter(399)).or_else(|| heavier(501))
+        } else if weight == 500 {
+            exact(400).or_else(|| lighter(399)).or_else(|| heavier(501))
+        } else if weight < 400 {
+            lighter(weight).or_else(|| heavier(weight))
+        } else {
+            heavier(weight).or_else(|| lighter(weight))
+        };
+        found.unwrap_or(0)
     }
 }
 
@@ -85,8 +123,9 @@ fn library() -> &'static RwLock<Vec<FamilyEntry>> {
     LIBRARY.get_or_init(|| {
         let built_in = |name: &str, faces: [&'static [u8]; 4]| FamilyEntry {
             name: name.to_string(),
-            faces: faces.map(|bytes| Some(FaceData::Static(bytes))),
+            faces: four_faces(faces.map(|bytes| Some(FaceData::Static(bytes)))),
             fallback: None,
+            pixel_grid: 0,
         };
         // The order has to match `FontFamily::Sans` and `FontFamily::Mono`.
         RwLock::new(vec![
@@ -132,26 +171,120 @@ pub fn library_revision() -> u64 {
 
 static LIBRARY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The faces of the classic four-slot family (regular, italic, bold, bold italic) as entries on the weight scale.
+fn four_faces(faces: [Option<FaceData>; 4]) -> Vec<FaceEntry> {
+    let slots = [(WEIGHT_REGULAR, false), (WEIGHT_REGULAR, true), (WEIGHT_BOLD, false), (WEIGHT_BOLD, true)];
+    faces.into_iter().zip(slots).filter_map(|(data, (weight, italic))| data.map(|data| FaceEntry { data, index: 0, weight, italic })).collect()
+}
+
 pub fn register_family(name: &str, faces: [Option<Vec<u8>>; 4]) -> Result<FontFamily, String> {
-    if name.trim().is_empty() {
-        return Err("a font family needs a name".to_string());
-    }
     if faces[0].is_none() {
         return Err(format!("{name}: a font family needs at least a regular face"));
     }
     let faces = faces.map(|face| face.map(|bytes| FaceData::Owned(bytes.into())));
-    for (i, face) in faces.iter().enumerate() {
-        if let Some(face) = face {
-            ttf_parser::Face::parse(face.bytes(), 0).map_err(|e| format!("{name}: face {i} isn't a usable font: {e}"))?;
+    add_family(name, four_faces(faces))
+}
+
+/// A font file to put in a family, with where it sits on the weight scale if it isn't to be read from the file.
+pub struct FaceInput {
+    /// The file (or collection) contents.
+    pub bytes: Arc<[u8]>,
+    /// Which font of a TrueType Collection, 0 for a plain font.
+    pub index: u32,
+    /// 1 to 1000. `None` reads it from the font's OS/2 table, which is right for nearly every font.
+    pub weight: Option<u16>,
+    /// `None` reads it from the font.
+    pub italic: Option<bool>,
+}
+
+/// Adds a family made of any number of faces at any weights, such as Thin through Black, regular and italic. The weight
+/// and italic of each is read from the font unless given. What is asked for is matched to the closest face (see
+/// [`FamilyEntry::pick`]'s rules: CSS's), so a family doesn't need every weight. Two faces at the same weight and
+/// style: the first wins.
+pub fn register_family_faces(name: &str, inputs: Vec<FaceInput>) -> Result<FontFamily, String> {
+    if inputs.is_empty() {
+        return Err(format!("{name}: a font family needs at least one face"));
+    }
+    let mut faces = Vec::with_capacity(inputs.len());
+    for (i, input) in inputs.into_iter().enumerate() {
+        let parsed = ttf_parser::Face::parse(&input.bytes, input.index).map_err(|e| format!("{name}: face {i} isn't a usable font: {e}"))?;
+        let weight = input.weight.unwrap_or_else(|| parsed.weight().to_number()).clamp(1, 1000);
+        let italic = input.italic.unwrap_or_else(|| parsed.is_italic());
+        faces.push(FaceEntry { data: FaceData::Owned(input.bytes), index: input.index, weight, italic });
+    }
+    add_family(name, faces)
+}
+
+/// The name a font's family goes by in a collection: its typographic family if it has one (name ID 16, which is what
+/// makes "Inter Black" part of "Inter"), else the plain family name (ID 1).
+fn family_name_of(face: &ttf_parser::Face) -> Option<String> {
+    let find = |id: u16| face.names().into_iter().find(|n| n.name_id == id && n.is_unicode()).and_then(|n| n.to_string());
+    find(16).or_else(|| find(1))
+}
+
+/// The families inside a font file and how many faces each has: a collection often holds several (Inter's holds
+/// "Inter" and "Inter Display", 18 faces each). A plain font file is a collection of one.
+pub fn collection_families(bytes: &[u8]) -> Result<Vec<(String, usize)>, String> {
+    let count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
+    let mut families: Vec<(String, usize)> = Vec::new();
+    for index in 0..count {
+        let face = ttf_parser::Face::parse(bytes, index).map_err(|e| format!("font {index} isn't usable: {e}"))?;
+        let name = family_name_of(&face).unwrap_or_default();
+        match families.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            Some((_, n)) => *n += 1,
+            None => families.push((name, 1)),
         }
     }
+    Ok(families)
+}
 
+/// Adds a family from a TrueType Collection (`.ttc`), or a plain font, taking all its faces that belong to one
+/// family. `source_family` says which (see [`collection_families`]); `None` takes the family of the first font. Every
+/// face of the collection is shared in memory, so Thin to Black in regular and italic costs one copy of the file, and
+/// each face is only parsed when first drawn.
+pub fn register_family_collection(name: &str, bytes: Vec<u8>, source_family: Option<&str>) -> Result<FontFamily, String> {
+    let bytes: Arc<[u8]> = bytes.into();
+    let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+    let wanted = match source_family {
+        Some(family) => family.to_string(),
+        None => {
+            let first = ttf_parser::Face::parse(&bytes, 0).map_err(|e| format!("{name}: not a usable font: {e}"))?;
+            family_name_of(&first).unwrap_or_default()
+        }
+    };
+    let mut inputs = Vec::new();
+    for index in 0..count {
+        let Ok(face) = ttf_parser::Face::parse(&bytes, index) else { continue };
+        if family_name_of(&face).is_some_and(|n| n.eq_ignore_ascii_case(&wanted)) {
+            inputs.push(FaceInput { bytes: Arc::clone(&bytes), index, weight: None, italic: None });
+        }
+    }
+    if inputs.is_empty() {
+        let available = collection_families(&bytes).map(|f| f.into_iter().map(|(n, _)| n).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        return Err(format!("{name}: no font family `{wanted}` in the file (it has: {available})"));
+    }
+    register_family_faces(name, inputs)
+}
+
+/// Like [`register_family_collection`], reading the file.
+pub fn register_family_collection_file(name: &str, path: &str, source_family: Option<&str>) -> Result<FontFamily, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    register_family_collection(name, bytes, source_family)
+}
+
+fn add_family(name: &str, faces: Vec<FaceEntry>) -> Result<FontFamily, String> {
+    if name.trim().is_empty() {
+        return Err("a font family needs a name".to_string());
+    }
+    for (i, face) in faces.iter().enumerate() {
+        ttf_parser::Face::parse(face.data.bytes(), face.index).map_err(|e| format!("{name}: face {i} isn't a usable font: {e}"))?;
+    }
     let mut library = library().write().unwrap_or_else(|e| e.into_inner());
     if library.iter().any(|entry| entry.name.eq_ignore_ascii_case(name)) {
         return Err(format!("a font family named {name} already exists"));
     }
     let id = u16::try_from(library.len()).map_err(|_| "too many font families".to_string())?;
-    library.push(FamilyEntry { name: name.to_string(), faces, fallback: None });
+    library.push(FamilyEntry { name: name.to_string(), faces, fallback: None, pixel_grid: 0 });
     LIBRARY_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(FontFamily(id))
 }
@@ -185,6 +318,35 @@ pub fn set_fallback(family: FontFamily, fallback: Option<FontFamily>) -> bool {
     true
 }
 
+/// Marks a family as a pixel font: one drawn on a grid of `native_size` pixels per line (8 for a typical 8x8 bitmap
+/// font, say), which should look like hard-edged pixels at any size instead of like soft smooth text. This is the
+/// counterpart of Dear ImGui's font oversampling settings, taken to its end: where ImGui's oversample of 1 stops
+/// smoothing glyphs between pixels, this also stops the glyphs themselves being blurred when they are enlarged.
+///
+/// A glyph is rasterized once at `native_size`, with every pixel fully on or fully off, then enlarged by a whole
+/// number of times (`size / native_size` rounded down, and at least 1) by copying pixels. Advances, kerning and line
+/// metrics are whole native pixels times that number, so the text stays on the pixel grid. Text sizes that are a
+/// multiple of `native_size` fill it exactly; others round down to the multiple below. Pair it with
+/// [`crate::canvas::Canvas::snap_scale`] so the scale is a whole number too.
+///
+/// Pass 0 to go back to smooth rendering. Returns false if the family is unknown.
+pub fn set_pixel_grid(family: FontFamily, native_size: u16) -> bool {
+    let mut library = library().write().unwrap_or_else(|e| e.into_inner());
+    match library.get_mut(usize::from(family.0)) {
+        Some(entry) => {
+            entry.pixel_grid = native_size;
+            LIBRARY_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The pixel grid set with [`set_pixel_grid`], or 0 for a smooth family.
+pub fn pixel_grid(family: FontFamily) -> u16 {
+    read_library().get(usize::from(family.0)).map_or(0, |entry| entry.pixel_grid)
+}
+
 /// The most families a character is looked up through before giving up, which also stops a loop of fallbacks.
 const FALLBACK_DEPTH: usize = 4;
 
@@ -212,6 +374,31 @@ pub struct Glyph {
     pub advance: f32,
     /// The face the glyph came from, which isn't the one asked for if that family borrows it from a fallback.
     pub face: FontKey,
+    /// Kerning with the glyph before it is looked up at this size, then multiplied by `kern_scale` and, for a pixel
+    /// font, rounded to a whole pixel first. For a smooth font the size is the one drawn and the scale is 1.
+    kern_size: f32,
+    kern_scale: f32,
+    pixelated: bool,
+}
+
+/// Where a glyph's bitmap goes on screen: its top-left pixel, for a line whose pen starts at `x` and whose baseline is
+/// `baseline`, with the glyph `pen` along the line.
+///
+/// This is the one place text is snapped to the pixel grid. Every glyph is rasterized for a whole-pixel origin, so
+/// each is put at the nearest one, while `pen` itself keeps its fraction so spacing doesn't drift. Because the
+/// atlas then holds exactly one bitmap per glyph, and every glyph sits on whole pixels, this is also the contract
+/// subpixel (LCD) antialiasing needs: coverage per color channel can be added to the bitmap without changing where
+/// anything lands. The software rasterizer and the command frame's glyph quads both use this, so they agree.
+pub fn glyph_origin(x: i32, pen: f32, baseline: i32, glyph: &Glyph) -> (i32, i32) {
+    let left = (x as f32 + pen).round() as i32 + glyph.left;
+    let top = baseline - glyph.bottom - glyph.height as i32;
+    (left, top)
+}
+
+/// Sizes are kept in sixteenths of a pixel, which is fine enough that no one can tell, and lets a fractional size
+/// (a font size times a display scale) be a key.
+fn quantize(px: f32) -> u32 {
+    (px.max(1.0) * 16.0).round() as u32
 }
 
 /// A single-channel image that glyphs are packed into, row by row ("shelf" packing).
@@ -367,8 +554,8 @@ pub struct Fonts {
     /// faces, after the choice of face has been made, so two requests that end up at the same file share one.
     faces: HashMap<(u16, usize), Font>,
     pub atlas: Atlas,
-    glyphs: HashMap<(FontKey, char, u16), Glyph>,
-    lines: HashMap<(FontKey, u16), LineMetrics>,
+    glyphs: HashMap<(FontKey, char, u32), Glyph>,
+    lines: HashMap<(FontKey, u32), LineMetrics>,
 }
 
 impl Fonts {
@@ -410,16 +597,17 @@ impl Fonts {
         let library = read_library();
         let id = if usize::from(key.family.0) < library.len() { key.family.0 } else { 0 };
         let entry = &library[usize::from(id)];
-        let face = entry.pick(key.bold, key.italic);
+        let face = entry.pick(key.weight, key.italic);
         let slot = (id, face);
         if !self.faces.contains_key(&slot) {
-            let bytes = entry.faces[face].as_ref().expect("the pick is a face that exists").bytes();
-            let font = match Font::from_bytes(bytes, FontSettings::default()) {
+            let entry_face = &entry.faces[face];
+            let settings = FontSettings { collection_index: entry_face.index, ..FontSettings::default() };
+            let font = match Font::from_bytes(entry_face.data.bytes(), settings) {
                 Ok(font) => font,
                 Err(_) => {
                     // Passed the quick check at registration but can't be read, so draw with the built-in face
                     // rather than fail. (Built-in fonts are known good.)
-                    let built_in = read_library()[0].faces[0].as_ref().expect("the built-in family has a regular face").bytes().to_vec();
+                    let built_in = read_library()[0].faces[0].data.bytes().to_vec();
                     Font::from_bytes(built_in, FontSettings::default()).expect("the built-in font is valid")
                 }
             };
@@ -435,17 +623,34 @@ impl Fonts {
     /// Vertical metrics for a font size in pixels. They come from the family itself, whatever its glyphs are
     /// borrowed from, so a line is the same height whichever characters are on it.
     pub fn line_metrics(&mut self, key: FontKey, size: u16) -> LineMetrics {
-        if let Some(&metrics) = self.lines.get(&(key, size)) {
+        self.line_metrics_px(key, f32::from(size.max(1)))
+    }
+
+    /// [`Fonts::line_metrics`] for a size that isn't a whole number of pixels, which is what a size drawn at a display
+    /// scale is. A pixel font's are its native ones times the whole-number enlargement.
+    pub fn line_metrics_px(&mut self, key: FontKey, px: f32) -> LineMetrics {
+        let q = quantize(px);
+        if let Some(&metrics) = self.lines.get(&(key, q)) {
             return metrics;
         }
         let slot = self.load(key);
-        let line = self.font(slot).horizontal_line_metrics(f32::from(size.max(1))).expect("font has horizontal metrics");
+        let (render_px, mul) = self.render_size(key.family, q as f32 / 16.0);
+        let line = self.font(slot).horizontal_line_metrics(render_px).expect("font has horizontal metrics");
         let metrics = LineMetrics {
-            height: line.new_line_size.round().max(1.0) as i32,
-            ascent: line.ascent.round() as i32,
+            height: (line.new_line_size.round().max(1.0) * mul) as i32,
+            ascent: (line.ascent.round() * mul) as i32,
         };
-        self.lines.insert((key, size), metrics);
+        self.lines.insert((key, q), metrics);
         metrics
+    }
+
+    /// The size to rasterize a family at and how much to enlarge the result by: the size itself and 1 for a smooth
+    /// family, its grid and a whole number for a pixel one.
+    fn render_size(&self, family: FontFamily, px: f32) -> (f32, f32) {
+        match pixel_grid(family) {
+            0 => (px, 1.0),
+            grid => (f32::from(grid), (px / f32::from(grid) + 1e-3).floor().max(1.0)),
+        }
     }
 
     /// The face to take the glyph for `c` from: `key`'s own, or the first of its family's fallbacks that has one.
@@ -468,26 +673,65 @@ impl Fonts {
 
     /// The atlas entry for a character, rasterizing it first if needed.
     pub fn glyph(&mut self, key: FontKey, c: char, size: u16) -> Glyph {
-        if let Some(&glyph) = self.glyphs.get(&(key, c, size)) {
+        self.glyph_px(key, c, f32::from(size.max(1)))
+    }
+
+    /// [`Fonts::glyph`] for a size that isn't a whole number of pixels, such as a font size drawn at a display scale.
+    pub fn glyph_px(&mut self, key: FontKey, c: char, px: f32) -> Glyph {
+        let q = quantize(px);
+        if let Some(&glyph) = self.glyphs.get(&(key, c, q)) {
             return glyph;
         }
 
         let face = self.face_for(key, c);
         let slot = self.load(face);
-        let (metrics, bitmap) = self.font(slot).rasterize(c, f32::from(size.max(1)));
-        let (x, y) = self.atlas.insert(metrics.width as u32, metrics.height as u32, &bitmap);
+        let px = q as f32 / 16.0;
+        let (render_px, mul) = self.render_size(face.family, px);
+        let pixelated = pixel_grid(face.family) != 0;
+        let (metrics, mut bitmap) = self.font(slot).rasterize(c, render_px);
+        let (mut width, mut height) = (metrics.width, metrics.height);
+        let (mut left, mut bottom, mut advance) = (metrics.xmin, metrics.ymin, metrics.advance_width);
+        if pixelated {
+            // Hard edges first, then enlarged by copying, so every drawn pixel is a whole block of the grid.
+            let k = mul as usize;
+            for coverage in &mut bitmap {
+                *coverage = if *coverage >= 128 { 255 } else { 0 };
+            }
+            if k > 1 {
+                let mut big = vec![0u8; width * k * height * k];
+                for row in 0..height * k {
+                    for col in 0..width * k {
+                        big[row * width * k + col] = bitmap[(row / k) * width + col / k];
+                    }
+                }
+                bitmap = big;
+                (width, height) = (width * k, height * k);
+            }
+            (left, bottom, advance) = (left * k as i32, bottom * k as i32, advance.round() * mul);
+        }
+        let (x, y) = self.atlas.insert(width as u32, height as u32, &bitmap);
         let glyph = Glyph {
             x,
             y,
-            width: metrics.width as u32,
-            height: metrics.height as u32,
-            left: metrics.xmin,
-            bottom: metrics.ymin,
-            advance: metrics.advance_width,
+            width: width as u32,
+            height: height as u32,
+            left,
+            bottom,
+            advance,
             face,
+            kern_size: render_px,
+            kern_scale: mul,
+            pixelated,
         };
-        self.glyphs.insert((key, c, size), glyph);
+        self.glyphs.insert((key, c, q), glyph);
         glyph
+    }
+
+    /// How far to move the pen for kerning between `prev` (from `prev_face`) and `next`, a glyph from the same face.
+    fn kern(&mut self, prev: char, next: char, glyph: &Glyph) -> f32 {
+        let slot = self.load(glyph.face);
+        let kern = self.font(slot).horizontal_kern(prev, next, glyph.kern_size).unwrap_or(0.0);
+        if glyph.pixelated { kern.round() * glyph.kern_scale } else { kern }
     }
 
     /// Positions each drawable character of a line, as the distance of its pen from the start of the line,
@@ -498,13 +742,17 @@ impl Fonts {
     /// It is never applied across a space, so the width of `a b` is exactly width(`a`) + width(` `) + width(`b`),
     /// which is what lets word wrapping add word widths up.
     pub fn place(&mut self, key: FontKey, size: u16, text: &str) -> (Vec<(char, f32)>, f32) {
-        let px = f32::from(size.max(1));
+        self.place_px(key, f32::from(size.max(1)), text)
+    }
+
+    /// [`Fonts::place`] for a size that isn't a whole number of pixels.
+    pub fn place_px(&mut self, key: FontKey, px: f32, text: &str) -> (Vec<(char, f32)>, f32) {
         let mut placed = Vec::with_capacity(text.len());
         let mut pen = 0.0;
         let mut prev: Option<(char, FontKey)> = None;
 
         for c in text.chars().filter(|c| !c.is_control()) {
-            let glyph = self.glyph(key, c, size);
+            let glyph = self.glyph_px(key, c, px);
             if c == ' ' {
                 pen += glyph.advance;
                 prev = None;
@@ -513,8 +761,7 @@ impl Fonts {
             // Kerning is a property of one font's glyph pairs, so it only applies between two from the same face.
             if let Some((p, face)) = prev {
                 if face == glyph.face {
-                    let slot = self.load(face);
-                    pen += self.font(slot).horizontal_kern(p, c, px).unwrap_or(0.0);
+                    pen += self.kern(p, c, &glyph);
                 }
             }
             placed.push((c, pen));
@@ -539,7 +786,7 @@ impl Fonts {
                 starts.push(pen);
                 continue;
             }
-            let glyph = self.glyph(key, c, size);
+            let glyph = self.glyph_px(key, c, px);
             if c == ' ' {
                 starts.push(pen);
                 pen += glyph.advance;
@@ -548,8 +795,7 @@ impl Fonts {
             }
             if let Some((p, face)) = prev {
                 if face == glyph.face {
-                    let slot = self.load(face);
-                    pen += self.font(slot).horizontal_kern(p, c, px).unwrap_or(0.0);
+                    pen += self.kern(p, c, &glyph);
                 }
             }
             starts.push(pen);
@@ -563,6 +809,11 @@ impl Fonts {
     /// The width in pixels of a line of text, as drawn.
     pub fn text_width(&mut self, key: FontKey, size: u16, text: &str) -> f32 {
         self.place(key, size, text).1
+    }
+
+    /// [`Fonts::text_width`] for a size that isn't a whole number of pixels.
+    pub fn text_width_px(&mut self, key: FontKey, px: f32, text: &str) -> f32 {
+        self.place_px(key, px, text).1
     }
 }
 
@@ -580,21 +831,172 @@ mod tests {
     const MONO: FontKey = FontKey::regular(FontFamily::Mono);
 
     #[test]
-    fn weight_and_style_pick_the_face() {
+    fn weight_and_style_make_distinct_keys() {
         let key = |weight, style| FontKey::new(FontFamily::Sans, weight, style);
         assert_eq!(key(400, FontStyle::Normal), SANS);
-        assert!(!key(500, FontStyle::Normal).bold);
-        assert!(key(600, FontStyle::Normal).bold);
-        assert!(key(900, FontStyle::Normal).bold);
+        assert_eq!(key(700, FontStyle::Normal), FontKey::bold(FontFamily::Sans));
+        assert_eq!(key(0, FontStyle::Normal).weight, 1, "clamped");
+        assert_eq!(key(5000, FontStyle::Normal).weight, 1000);
         assert!(key(400, FontStyle::Italic).italic);
-        // All eight faces map to distinct slots.
-        let mut seen = std::collections::HashSet::new();
-        for family in [FontFamily::Sans, FontFamily::Mono] {
-            for (weight, style) in [(400, FontStyle::Normal), (400, FontStyle::Italic), (700, FontStyle::Normal), (700, FontStyle::Italic)] {
-                assert!(seen.insert(FontKey::new(family, weight, style)));
-            }
+        assert_ne!(key(500, FontStyle::Normal), key(400, FontStyle::Normal), "every weight is its own key");
+    }
+
+    /// A family entry with faces at these `(weight, italic)`s, for testing which one a request picks.
+    fn entry(faces: &[(u16, bool)]) -> FamilyEntry {
+        FamilyEntry {
+            name: String::new(),
+            faces: faces.iter().map(|&(weight, italic)| FaceEntry { data: FaceData::Static(&[]), index: 0, weight, italic }).collect(),
+            fallback: None,
+            pixel_grid: 0,
         }
-        assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn requests_pick_the_closest_face_the_way_css_does() {
+        // Index = position in the list, so each answer says which face.
+        let e = entry(&[(300, false), (400, false), (500, false), (600, false), (700, false), (900, false)]);
+        assert_eq!(e.pick(500, false), 2, "exact");
+        assert_eq!(e.pick(900, false), 5, "exact");
+        assert_eq!(e.pick(800, false), 5, "over: the next heavier");
+        assert_eq!(e.pick(650, false), 4, "over: the next heavier is 700");
+        assert_eq!(e.pick(100, false), 0, "under 400: nothing lighter than 300 so the next heavier");
+        assert_eq!(e.pick(350, false), 0, "under 400: lighter first");
+
+        // 400 prefers 500 before going lighter, and 500 prefers 400 before going heavier.
+        let no_400 = entry(&[(300, false), (500, false), (700, false)]);
+        assert_eq!(no_400.pick(400, false), 1);
+        let no_500 = entry(&[(300, false), (400, false), (700, false)]);
+        assert_eq!(no_500.pick(500, false), 1);
+        // And without either, lighter beats heavier for both.
+        let neither = entry(&[(300, false), (700, false)]);
+        assert_eq!(neither.pick(400, false), 0);
+        assert_eq!(neither.pick(500, false), 0);
+        assert_eq!(entry(&[(700, false), (900, false)]).pick(400, false), 0, "only heavier ones: the lightest of them");
+        // Heavy requests go heavier first, then lighter.
+        assert_eq!(entry(&[(300, false), (400, false)]).pick(800, false), 1);
+    }
+
+    #[test]
+    fn style_is_chosen_before_weight() {
+        let e = entry(&[(400, false), (400, true), (700, false), (700, true)]);
+        assert_eq!(e.pick(700, true), 3);
+        assert_eq!(e.pick(600, true), 3, "italic pool first, then weight");
+        assert_eq!(e.pick(400, false), 0);
+        // No italic faces at all: upright is used, never made up.
+        let upright = entry(&[(400, false), (700, false)]);
+        assert_eq!(upright.pick(700, true), 1);
+        // No upright ones: an upright request takes what there is.
+        assert_eq!(entry(&[(400, true)]).pick(400, false), 0);
+        // Only italic at some weights: italic at the weight it has, even if upright has a closer weight.
+        let mixed = entry(&[(400, false), (500, false), (400, true)]);
+        assert_eq!(mixed.pick(500, true), 2);
+    }
+
+    #[test]
+    fn four_face_families_pick_regular_up_to_500_and_bold_above() {
+        let four = entry(&[(400, false), (400, true), (700, false), (700, true)]);
+        for (weight, italic, expected) in [(100, false, 0), (400, false, 0), (500, false, 0), (501, false, 2), (600, false, 2), (700, false, 2), (900, false, 2), (400, true, 1), (500, true, 1), (600, true, 3), (900, true, 3)] {
+            assert_eq!(four.pick(weight, italic), expected, "{weight} {italic}");
+        }
+    }
+
+    /// Builds a TrueType Collection out of plain font files, so collections can be tested without a big one on disk.
+    /// A collection is a small header of offsets to ordinary fonts whose table records point at absolute file offsets,
+    /// so each font is copied in with those offsets moved to where it ended up.
+    fn make_ttc(fonts: &[&[u8]]) -> Vec<u8> {
+        let header = 12 + 4 * fonts.len();
+        let mut out = vec![0u8; header];
+        out[..4].copy_from_slice(b"ttcf");
+        out[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        out[8..12].copy_from_slice(&(fonts.len() as u32).to_be_bytes());
+        for (i, font) in fonts.iter().enumerate() {
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            let base = out.len() as u32;
+            out[12 + 4 * i..16 + 4 * i].copy_from_slice(&base.to_be_bytes());
+            let mut copy = font.to_vec();
+            let tables = u16::from_be_bytes([copy[4], copy[5]]) as usize;
+            for t in 0..tables {
+                let at = 12 + 16 * t + 8; // The record's offset field.
+                let offset = u32::from_be_bytes(copy[at..at + 4].try_into().unwrap()) + base;
+                copy[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+            }
+            out.extend_from_slice(&copy);
+        }
+        out
+    }
+
+    const LATO_BOLD: &[u8] = include_bytes!("../assets/Lato-Bold.ttf");
+    const LATO_ITALIC: &[u8] = include_bytes!("../assets/Lato-Italic.ttf");
+
+    #[test]
+    fn a_collection_becomes_one_family_with_weights_read_from_the_fonts() {
+        let ttc = make_ttc(&[LATO, LATO_BOLD, LATO_ITALIC, JETBRAINS]);
+        assert_eq!(ttf_parser::fonts_in_collection(&ttc), Some(4), "a real collection");
+        let families = collection_families(&ttc).unwrap();
+        assert_eq!(families.iter().map(|(n, c)| (n.as_str(), *c)).collect::<Vec<_>>(), vec![("Lato", 3), ("JetBrains Mono", 1)]);
+
+        let lato = register_family_collection("Test Collection Lato", ttc.clone(), None).unwrap();
+        let (regular, bold, italic) = (FontKey::regular(lato), FontKey::bold(lato), FontKey::new(lato, 400, FontStyle::Italic));
+        let mut fonts = Fonts::new();
+        // Each face is the right font from the collection, not just the first: they measure like the standalone files.
+        let alone = family("Test Lato Alone", [Some(LATO), Some(LATO_ITALIC), Some(LATO_BOLD), None]);
+        let alone_bold = FontKey::bold(alone);
+        for text in ["Hamburgefonstiv", "Quick brown fox"] {
+            assert_eq!(fonts.text_width(regular, 20, text), fonts.text_width(FontKey::regular(alone), 20, text));
+            assert_eq!(fonts.text_width(bold, 20, text), fonts.text_width(alone_bold, 20, text));
+            assert_eq!(fonts.text_width(italic, 20, text), fonts.text_width(FontKey::new(alone, 400, FontStyle::Italic), 20, text));
+        }
+        assert!(fonts.text_width(bold, 20, "Hamburgefonstiv") > fonts.text_width(regular, 20, "Hamburgefonstiv"));
+        // 600 has no face of its own, so goes to the next heavier one.
+        assert_eq!(fonts.text_width(FontKey::new(lato, 600, FontStyle::Normal), 20, "Hamburg"), fonts.text_width(bold, 20, "Hamburg"));
+    }
+
+    #[test]
+    fn a_collection_can_be_asked_for_one_of_its_families() {
+        let ttc = make_ttc(&[LATO, JETBRAINS, LATO_BOLD]);
+        let mono = register_family_collection("Test Collection Mono", ttc.clone(), Some("jetbrains mono")).unwrap();
+        let mut fonts = Fonts::new();
+        assert_eq!(fonts.text_width(FontKey::regular(mono), 16, "iiMM"), fonts.text_width(MONO, 16, "iiMM"), "ignoring case, and the font at index 1");
+        let error = register_family_collection("Test Collection Missing", ttc, Some("Nope")).err().unwrap();
+        assert!(error.contains("Nope") && error.contains("Lato"), "says what it has: {error}");
+        assert!(register_family_collection("Test Collection Junk", b"not a font".to_vec(), None).is_err());
+    }
+
+    #[test]
+    fn explicit_weights_override_the_fonts_and_every_face_is_reachable() {
+        // Thin to Black from two files, by saying where each goes.
+        let face = |bytes: &'static [u8], weight| FaceInput { bytes: Arc::from(bytes), index: 0, weight: Some(weight), italic: Some(false) };
+        let faces = register_family_faces("Test Weights", vec![face(LATO, 300), face(LATO_BOLD, 800)]).unwrap();
+        let mut fonts = Fonts::new();
+        let width = |fonts: &mut Fonts, weight| fonts.text_width(FontKey::new(faces, weight, FontStyle::Normal), 20, "Hamburgefonstiv");
+        assert_eq!(width(&mut fonts, 300), width(&mut fonts, 100), "lighter than anything: the lightest");
+        assert_eq!(width(&mut fonts, 400), width(&mut fonts, 300), "400 goes to the nearest lighter, 300");
+        assert_eq!(width(&mut fonts, 700), width(&mut fonts, 800));
+        assert!(width(&mut fonts, 800) > width(&mut fonts, 300));
+        assert!(register_family_faces("Test No Faces", vec![]).is_err());
+    }
+
+    /// Not a test of the repository: checks a real collection. Run with the path in `PINCEL_TTC`:
+    /// `PINCEL_TTC=C:/Users/me/Downloads/Inter.ttc cargo test real_collection -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_collection_has_every_weight() {
+        let path = std::env::var("PINCEL_TTC").expect("set PINCEL_TTC to a .ttc file");
+        let bytes = std::fs::read(&path).unwrap();
+        println!("{:?}", collection_families(&bytes).unwrap());
+        let inter = register_family_collection("Real Collection", bytes, None).unwrap();
+        let mut fonts = Fonts::new();
+        let mut widths = Vec::new();
+        for weight in [100, 200, 300, 400, 500, 600, 700, 800, 900] {
+            let w = fonts.text_width(FontKey::new(inter, weight, FontStyle::Normal), 24, "Hamburgefonstiv");
+            println!("{weight}: {w:.2}");
+            widths.push(w);
+        }
+        assert!(widths.windows(2).all(|p| p[1] > p[0]), "heavier is wider in Inter, and every weight is its own face: {widths:?}");
+        let italic = fonts.text_width(FontKey::new(inter, 500, FontStyle::Italic), 24, "Hamburgefonstiv");
+        println!("500 italic: {italic:.2}");
     }
 
     #[test]
@@ -665,13 +1067,13 @@ mod tests {
         let with_bold = family("Test With Bold", [Some(JETBRAINS), None, Some(JETBRAINS_BOLD), None]);
         let mut fonts = Fonts::new();
 
-        let bold = |family| FontKey { family, bold: true, italic: false };
+        let bold = |family| FontKey::bold(family);
         let regular = |family| FontKey::regular(family);
         assert_eq!(fonts.glyph(bold(regular_only), 'M', 16).face, bold(regular_only), "asked for, so named, but");
         let width = |fonts: &mut Fonts, key| fonts.glyph(key, 'M', 24).height * 1000 + fonts.glyph(key, 'M', 24).width;
         assert_eq!(width(&mut fonts, bold(regular_only)), width(&mut fonts, regular(regular_only)), "drawn with the regular face");
         assert_ne!(width(&mut fonts, bold(with_bold)), width(&mut fonts, regular(with_bold)), "while this one has a real bold");
-        let italic_bold = FontKey { family: with_bold, bold: true, italic: true };
+        let italic_bold = FontKey { family: with_bold, weight: 700, italic: true };
         assert_eq!(width(&mut fonts, italic_bold), width(&mut fonts, bold(with_bold)), "bold italic falls back to bold");
     }
 
@@ -741,6 +1143,86 @@ mod tests {
         let glyph = fonts.glyph(FontKey::regular(a), '\u{10FFFD}', 16);
         assert_eq!(glyph.face, FontKey::regular(a));
         assert!(!set_fallback(a, Some(FontFamily(60_000))), "an unknown family can't be a fallback");
+    }
+
+    #[test]
+    fn fractional_sizes_are_their_own_glyphs_and_whole_ones_match_the_integer_api() {
+        let mut fonts = Fonts::new();
+        let whole = fonts.glyph(SANS, 'M', 20);
+        let same = fonts.glyph_px(SANS, 'M', 20.0);
+        assert_eq!((whole.x, whole.y, whole.width), (same.x, same.y, same.width), "one glyph, not two");
+        let between = fonts.glyph_px(SANS, 'M', 22.5);
+        assert!(between.width > whole.width && between.advance > whole.advance);
+        assert!((fonts.text_width_px(SANS, 22.5, "Mmm") / fonts.text_width(SANS, 20, "Mmm") - 1.125).abs() < 0.02, "linear in the size");
+        let metrics = fonts.line_metrics_px(SANS, 22.5);
+        assert!(metrics.height > fonts.line_metrics(SANS, 20).height);
+    }
+
+    #[test]
+    fn glyphs_snap_to_whole_pixels_and_the_pen_keeps_its_fraction() {
+        let mut fonts = Fonts::new();
+        let glyph = fonts.glyph(SANS, 'x', 20);
+        let at = |pen: f32| glyph_origin(10, pen, 30, &glyph);
+        assert_eq!(at(0.0).0, 10 + glyph.left);
+        assert_eq!(at(0.4).0, 10 + glyph.left, "rounds down");
+        assert_eq!(at(0.6).0, 11 + glyph.left, "rounds up");
+        assert_eq!(at(0.0).1, 30 - glyph.bottom - glyph.height as i32);
+        // So spacing doesn't drift: each glyph is placed from the true pen, not from the one before it.
+        let (placed, width) = fonts.place(SANS, 20, "xxxxxxxxxx");
+        let origins: Vec<i32> = placed.iter().map(|&(_, pen)| glyph_origin(0, pen, 0, &glyph).0).collect();
+        let last = origins.last().unwrap() - origins[0];
+        assert!((last as f32 - placed.last().unwrap().1).abs() <= 1.0, "{last} vs {width}");
+    }
+
+    #[test]
+    fn a_pixel_font_has_hard_edges_and_scales_by_whole_numbers() {
+        let pixel = family("Test Pixel Font", [Some(JETBRAINS), None, None, None]);
+        assert!(!set_pixel_grid(FontFamily(60_000), 8), "an unknown family");
+        assert_eq!(pixel_grid(pixel), 0);
+        assert!(set_pixel_grid(pixel, 8));
+        assert_eq!(pixel_grid(pixel), 8);
+
+        let mut fonts = Fonts::new();
+        let key = FontKey::regular(pixel);
+        let (small, double, triple) = (fonts.glyph(key, 'M', 8), fonts.glyph(key, 'M', 16), fonts.glyph(key, 'M', 24));
+        for glyph in [small, double, triple] {
+            for row in 0..glyph.height {
+                for col in 0..glyph.width {
+                    let coverage = fonts.atlas.data[((glyph.y + row) * fonts.atlas.width + glyph.x + col) as usize];
+                    assert!(coverage == 0 || coverage == 255, "no antialiasing: {coverage}");
+                }
+            }
+        }
+        assert_eq!((double.width, double.height), (small.width * 2, small.height * 2));
+        assert_eq!((triple.width, triple.height), (small.width * 3, small.height * 3));
+        assert_eq!((double.left, double.bottom), (small.left * 2, small.bottom * 2));
+        assert_eq!(small.advance, small.advance.round(), "whole native pixels");
+        assert_eq!(triple.advance, small.advance * 3.0);
+
+        // Sizes between multiples round down, so 20 draws like 16, and nothing smaller than the grid goes below 1x.
+        assert_eq!(fonts.glyph(key, 'M', 20).width, double.width);
+        assert_eq!(fonts.glyph(key, 'M', 4).width, small.width);
+        // Enlarged by a scale the same way: 8 at 3x is 24.
+        assert_eq!(fonts.glyph_px(key, 'M', 8.0 * 3.0).width, triple.width);
+        // Lines are whole native lines times the enlargement.
+        let line = fonts.line_metrics(key, 8);
+        assert_eq!(fonts.line_metrics(key, 24).height, line.height * 3);
+        // And a smooth family is untouched by any of it.
+        let smooth = fonts.glyph(SANS, 'M', 16);
+        let soft = (0..smooth.height).flat_map(|row| (0..smooth.width).map(move |col| (col, row)))
+            .any(|(col, row)| !matches!(fonts.atlas.data[((smooth.y + row) * fonts.atlas.width + smooth.x + col) as usize], 0 | 255));
+        assert!(soft, "a smooth family is antialiased");
+    }
+
+    #[test]
+    fn pixel_font_text_stays_on_the_grid() {
+        let pixel = family("Test Pixel Grid Text", [Some(JETBRAINS), None, None, None]);
+        set_pixel_grid(pixel, 8);
+        let mut fonts = Fonts::new();
+        let key = FontKey::regular(pixel);
+        let (placed, width) = fonts.place(key, 16, "Pixels, pixels");
+        assert_eq!(width, width.round());
+        assert!(placed.iter().all(|&(_, pen)| pen == pen.round() && pen % 2.0 == 0.0), "whole pixels, in steps of the 2x block");
     }
 
     #[test]

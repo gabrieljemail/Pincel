@@ -138,7 +138,7 @@ public:
 	/// Scrolls to this many pixels. More than the content allows is fine, and goes to the end.
 	void SetScroll(int x, int y);
 
-	/// The element's border box as of the last Canvas::Draw(), in canvas pixels with scrolling applied.
+	/// The element's border box as of the last Canvas::Draw(), in logical pixels (see Canvas::SetScale()) with scrolling applied.
 	struct Rect { int x, y, w, h; };
 	Rect GetRect() const;
 
@@ -183,12 +183,31 @@ public:
 	/// Plays the element's keyframe animation (its "animation" attribute) again from the start. Does nothing if it has none.
 	void RestartAnimation();
 
-	/// Sets any style attribute from text, exactly as the same attribute in an XML layout would (see docs/XML.md):
+	/// Sets any style attribute from text, exactly as the same attribute in an XML layout would (see docs/XML.md). States work
+	/// too, as in SetStyle(), so `Set("hover:opacity", "0.8")` is allowed:
 	/// `element.Set("padding", "8 12")`, `Set("anchor:left", "@sidebar.right")`, `Set("shadow", "0 4 12 #00000066")`,
 	/// `Set("animation", "pop 0.3s")`. Everything a layout can say can be set this way. Returns false, and sets
 	/// Pincel::LastError(), for an unknown attribute, a bad value, or one that doesn't apply to this kind of element.
 	/// `baseDir` is what an Image's `src` is relative to.
 	bool Set(const std::string& name, const std::string& value, const std::string& baseDir = "");
+
+	/// Sets a style property by name, from text, optionally only in a state: SetStyle("hover:border_width", "2") makes the
+	/// border 2 pixels wide while the cursor is over the element, fading there with SetTransition(). The states are
+	/// `hover`, `active` (also `pressed`) and `focus`, and several can be combined ("hover:focus:background"), in any
+	/// order, so the older "background:hover" spelling works too. Names can be written border_width, border-width or
+	/// borderWidth, and the value "unset" removes a property. Returns false, with the reason in Pincel::LastError(), if
+	/// the key or value isn't understood, and then changes nothing.
+	///
+	/// Properties with states: background, border_color, foreground (or color), corner_radius, border_width, padding, margin,
+	/// gap, width, height, font_size, font_weight, opacity and translateX / translateY. Without a state this also accepts
+	/// everything Set() does (shadow, gradient, anchors, animation...). Padding, margin and border_width take one to four values like CSS
+	/// ("8", "8 12", "8 12 4 2") or one side ("padding:top"). Colors are #rgb, #rrggbb, #rrggbbaa, rgb(), rgba() or
+	/// transparent.
+	///
+	/// Paint-only properties (background, border_color, foreground, corner_radius, border_width) never move anything:
+	/// a border always draws inside the box, over the padding, and layout always uses the normal border width. The others
+	/// change layout while they change. Width and height change at once; the rest fade with the transition.
+	bool SetStyle(const std::string& key, const std::string& value);
 
 	/// Makes the color properties (background, border color, and the text color if it is set) fade over `seconds`
 	/// when they are set to something else, instead of jumping. Changing one again halfway starts from the color that
@@ -285,6 +304,14 @@ public:
 	/// isn't hovered itself. Put None on containers that cover areas the host should still get clicks in, like a HUD
 	/// that spans the screen: Canvas::WantsMouse() is then only true over its real widgets. (A Canvas's root is None.)
 	Element& SetPointerEvents(PointerEvents mode);
+
+	/// The mouse cursor over this element and what is inside it, unless something inside sets its own. Read it back with
+	/// Canvas::GetCursor() and apply it to your window while Canvas::WantsMouse() is true. Without this, an element takes the
+	/// cursor of what it is inside, an Input has the I-beam, and the top is the arrow. (SetStyle("cursor", "pointer") works
+	/// too.)
+	Element& SetCursor(Cursor cursor);
+	/// Goes back to the automatic cursor.
+	Element& ResetCursor();
 
 	// ---- What the mouse did to this element as of the last Canvas::Draw(), which uses the input you gave it with
 	// Canvas::SetInput(). Hover and press bubble up, so a container is hovered whenever something inside it is.

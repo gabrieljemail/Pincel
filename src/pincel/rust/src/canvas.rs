@@ -3,21 +3,30 @@ use std::path::Path;
 
 use crate::clipboard::Clipboard;
 use crate::dirty;
-use crate::draw_cmd::{DrawCmd, DrawCmdFfi, DrawCmdFontAtlas, DrawCmdGlyphQuad, Rect};
-use crate::element::{Element, Orientation};
-use crate::font::{FontKey, Fonts};
-use crate::input::{Input, UpdateCtx, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
+use crate::draw_cmd::{text_px, DrawCmd, DrawCmdFfi, DrawCmdFontAtlas, DrawCmdGlyphQuad, Rect};
+use crate::element::{Element, ElementKind, Orientation};
+use crate::font::{glyph_origin, FontKey, Fonts};
+use crate::input::{Input, ShortcutStyle, UpdateCtx, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 use crate::layout::{layout, outer_size, View};
 use crate::markup::{self, Diagnostic, LoadError, Page};
 use crate::raster::{cmd_bounds, Texture};
 use crate::registry;
-use crate::style::{Color, Overflow, PointerEvents, Position, TextShadow, TextStyle};
+use crate::style::{Color, Cursor, Overflow, PointerEvents, Position, TextShadow, TextStyle};
 
 /// The mouse buttons that are tracked, in the order of `press_targets`.
 const BUTTONS: [u8; 3] = [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE];
 
 /// How far one notch of the mouse wheel scrolls, in pixels.
 const DEFAULT_SCROLL_STEP: f32 = 48.0;
+
+/// How long a smooth scroll takes to (nearly) arrive, in seconds.
+const DEFAULT_SMOOTH_SCROLL_TIME: f32 = 0.18;
+
+/// Whether a wheel movement is made of whole notches, as a mouse wheel's is, and so can be eased. Anything with a
+/// fraction in it comes from a touchpad or a high-resolution wheel, which already reports smooth movement.
+fn is_notches(wheel: f32) -> bool {
+    wheel != 0.0 && (wheel - wheel.round()).abs() < 0.01
+}
 
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
 ///
@@ -29,19 +38,49 @@ pub struct Canvas {
     pub text: TextStyle,
     /// The top of the element tree. Always a vertical stack.
     pub root: Box<Element>,
+    /// The size of the texture and of the screen it is for, in physical pixels (your framebuffer's size). Layout, and
+    /// everything else the elements see, is in logical pixels: this divided by [`Canvas::effective_scale`].
     pub width: u32,
     pub height: u32,
+    /// Physical pixels per logical pixel: the display's scale (2.0 for Retina, 1.25 for 125%) times whatever scale the
+    /// user asked of your UI. Everything in the tree (sizes, margins, font sizes, positions, scrolling, element rects)
+    /// is in logical pixels, and the mouse the host gives in `input` is in physical ones, which the canvas converts.
+    /// A scale that isn't a positive number counts as 1. It can change between frames, such as when a window is moved
+    /// to another display.
+    pub scale: f32,
+    /// Rounds the scale down to a whole number (and never below 1) for screens made of pixel art and bitmap fonts,
+    /// which blur at a scale like 1.25. At a scale of 1.5 everything is drawn at 1, and the canvas takes up the whole
+    /// texture, so there is more logical room rather than empty margin. See also [`crate::font::set_pixel_grid`].
+    pub snap_scale: bool,
 
-    /// How far the content is scrolled up, in pixels. Always between 0 and the content's overflow after a draw.
+    /// How far the content is scrolled up, in logical pixels. Always between 0 and the content's overflow after a draw.
     pub scroll_y: f32,
     /// Pixels scrolled per notch of the mouse wheel.
     pub scroll_step: f32,
+    /// Whether a mouse wheel eases to where it is going instead of jumping a notch at a time. Only the wheel does: a
+    /// touchpad (or any device whose movements aren't whole notches) is already smooth and moves the page exactly with
+    /// the fingers, so it is never delayed. Off by default; hosts turn it on.
+    pub smooth_scroll: bool,
+    /// How long a smooth scroll takes to get (nearly) there, in seconds. 0.18 by default.
+    pub smooth_scroll_time: f32,
+    /// Where the page's smooth scroll is going, and what `scroll_y` was when this canvas last set it, so that a host
+    /// that sets `scroll_y` itself is noticed and wins.
+    scroll_target: f32,
+    scroll_y_set: f32,
+    scroll_clock: Option<f64>,
+    scroll_gliding: bool,
     /// The height of the whole tree as of the last draw. Anything over `height` can be scrolled to.
     pub content_height: i32,
 
     /// What inputs copy to and paste from. Give it the host's clipboard with [`Clipboard::set_hooks`]; without one it
     /// keeps text in the canvas, so copying and pasting between its inputs still works.
     pub clipboard: Clipboard,
+
+    /// Which platform's conventions text editing follows: whether Ctrl or Cmd is the modifier for copy and paste, and how
+    /// the caret moves by word and to the ends of lines. `Auto` is the Mac's on macOS and the standard ones elsewhere.
+    pub shortcut_style: ShortcutStyle,
+    /// The cursor to show as of the last draw. See [`Canvas::cursor`].
+    cursor: Cursor,
 
     /// What the host told the canvas about this frame. The per-frame parts (wheel, button edges, key events,
     /// typed text) are cleared by `draw`, once every element has seen them.
@@ -71,12 +110,14 @@ pub struct Canvas {
     laid_out_revision: Option<u64>,
     laid_out_width: u32,
     laid_out_height: u32,
+    laid_out_scale: f32,
     /// Whether the last layout placed something against the canvas (a `Fixed` element), so it depends on the height.
     layout_uses_viewport: bool,
     /// How far the cached rects are shifted for scrolling, in whole pixels.
     applied_scroll: i32,
     painted_size: (u32, u32),
     painted_scroll: i32,
+    painted_scale: f32,
     painted_background: Color,
     painted_fonts: u64,
     /// The commands the texture currently shows, to find what a new set changes.
@@ -91,6 +132,11 @@ pub struct Canvas {
     cmds: Vec<DrawCmd>,
     /// Draw commands for `Fixed` elements, drawn over everything else and never scrolled.
     fixed_cmds: Vec<DrawCmd>,
+    /// `cmds` and `fixed_cmds` in physical pixels, when the scale isn't 1. At a scale of 1 these are unused and the
+    /// logical ones are drawn, so a canvas that doesn't scale pays nothing for scaling.
+    scaled_cmds: Vec<DrawCmd>,
+    scaled_fixed_cmds: Vec<DrawCmd>,
+    uses_scaled: bool,
     /// Ordered, C-compatible views of the commands from the most recent command draw.
     ffi_cmds: Vec<DrawCmdFfi>,
     /// Glyph quads for the text commands in `ffi_cmds`, in the same order.
@@ -112,10 +158,20 @@ impl Canvas {
             root,
             width: 0,
             height: 0,
+            scale: 1.0,
+            snap_scale: false,
             scroll_y: 0.0,
             scroll_step: DEFAULT_SCROLL_STEP,
+            smooth_scroll: false,
+            smooth_scroll_time: DEFAULT_SMOOTH_SCROLL_TIME,
+            scroll_target: 0.0,
+            scroll_y_set: 0.0,
+            scroll_clock: None,
+            scroll_gliding: false,
             content_height: 0,
             clipboard: Clipboard::default(),
+            shortcut_style: ShortcutStyle::Auto,
+            cursor: Cursor::Default,
             input: Input::default(),
             press_targets: [None; 3],
             wants_mouse: false,
@@ -130,10 +186,12 @@ impl Canvas {
             laid_out_revision: None,
             laid_out_width: 0,
             laid_out_height: 0,
+            laid_out_scale: 1.0,
             layout_uses_viewport: false,
             applied_scroll: 0,
             painted_size: (0, 0),
             painted_scroll: 0,
+            painted_scale: 1.0,
             painted_background: Color::WHITE,
             painted_fonts: 0,
             painted_cmds: Vec::new(),
@@ -143,6 +201,9 @@ impl Canvas {
             fonts: Fonts::new(),
             cmds: Vec::new(),
             fixed_cmds: Vec::new(),
+            scaled_cmds: Vec::new(),
+            scaled_fixed_cmds: Vec::new(),
+            uses_scaled: false,
             ffi_cmds: Vec::new(),
             ffi_glyphs: Vec::new(),
             ffi_atlas: DrawCmdFontAtlas {
@@ -209,6 +270,13 @@ impl Canvas {
         self.wants_mouse
     }
 
+    /// The mouse cursor the canvas wants as of the last draw: the one set on (or inherited by) the element under the
+    /// mouse, or on the one a held button was pressed on, so a drag keeps its cursor. Apply it only when
+    /// [`Canvas::wants_mouse`] is true. Over nothing the mouse is the host's, and so is its cursor.
+    pub fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
     /// Whether the last draw used the mouse wheel, as `(horizontal, vertical)`. It is used by a scrolling element under
     /// the cursor that could still move, or by the page when the cursor is in the canvas and the page could. A wheel the
     /// canvas didn't use (nothing could scroll, or everything is at its end, or the cursor is outside) is the host's,
@@ -237,42 +305,100 @@ impl Canvas {
     /// Whether a transition is still running as of the last draw. A host that only draws when something changed
     /// should keep drawing while this is true.
     pub fn is_animating(&self) -> bool {
-        self.animating
+        self.animating || self.scroll_gliding
     }
 
-    /// The most the content can be scrolled: how far it overflows the canvas.
+    /// The draw commands from the last layout, in logical pixels and before scrolling, which is how layout produced them.
+    /// For tests and tools that want to look at what a tree turned into; renderers use [`Canvas::draw_commands`].
+    pub fn commands(&self) -> &[DrawCmd] {
+        &self.cmds
+    }
+
+    /// The scale the canvas is really drawn at: `scale`, unless it isn't a positive number (then 1), and rounded down to
+    /// a whole number if `snap_scale` is set.
+    pub fn effective_scale(&self) -> f32 {
+        let scale = if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 };
+        if self.snap_scale { scale.floor().max(1.0) } else { scale }
+    }
+
+    /// The width of the canvas in logical pixels, which is what layout is given to fit into.
+    pub fn logical_width(&self) -> i32 {
+        logical_len(self.width, self.effective_scale())
+    }
+
+    /// The height of the canvas in logical pixels.
+    pub fn logical_height(&self) -> i32 {
+        logical_len(self.height, self.effective_scale())
+    }
+
+    /// The most the content can be scrolled: how far it overflows the canvas, in logical pixels.
     pub fn max_scroll(&self) -> f32 {
-        (self.content_height - self.height as i32).max(0) as f32
+        (self.content_height - self.logical_height()).max(0) as f32
     }
 
-    /// Runs per-frame updates, input, and layout, returning whether layout changed.
+    /// How far the paint commands are moved up for scrolling: the logical scroll in physical pixels.
+    fn paint_scroll(&self) -> i32 {
+        if self.uses_scaled { (self.applied_scroll as f32 * self.effective_scale()).round() as i32 } else { self.applied_scroll }
+    }
+
+    /// Runs per-frame updates, input, and layout, returning whether layout changed. The mouse is given in physical
+    /// pixels and everything inside works in logical ones, so it is converted for the duration and put back.
     fn prepare_draw(&mut self) -> bool {
+        let scale = self.effective_scale();
+        self.input.keyboard.mac_style = self.shortcut_style.is_mac();
+        let physical = (self.input.mouse.x, self.input.mouse.y);
+        self.input.mouse.x /= scale;
+        self.input.mouse.y /= scale;
+        let laid_out = self.prepare_draw_logical();
+        (self.input.mouse.x, self.input.mouse.y) = physical;
+        laid_out
+    }
+
+    fn prepare_draw_logical(&mut self) -> bool {
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
-        let (colors_changed, moving) = advance_colors(&mut self.root, now, true);
+        let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text, true);
         self.animating = moving;
         // The wheel goes to a scrolling element under the mouse first, and only what it leaves goes to the page, which
         // takes it anywhere the cursor is in the canvas (not only over an element) if it has something to scroll.
         let (elements_used_x, elements_used_y) = self.scroll_elements();
         let mut laid_out = self.layout_if_changed(colors_changed);
+        let (logical_w, logical_h) = (self.logical_width() as f32, self.logical_height() as f32);
         let mouse = &self.input.mouse;
-        let in_canvas = mouse.x >= 0.0 && mouse.x < self.width as f32 && mouse.y >= 0.0 && mouse.y < self.height as f32; // False for NaN.
+        let in_canvas = mouse.x >= 0.0 && mouse.x < logical_w && mouse.y >= 0.0 && mouse.y < logical_h; // False for NaN.
 
         // Scrolling moves the cached layout, so it needs no new layout.
         let wheel = self.input.mouse.scroll_y;
-        let scroll_before = self.scroll_y;
-        if in_canvas {
-            self.scroll_y = (self.scroll_y - wheel * self.scroll_step).clamp(0.0, self.max_scroll());
+        // A host that set `scroll_y` itself (to jump somewhere) wins over where the glide was going.
+        if self.scroll_y != self.scroll_y_set {
+            self.scroll_target = self.scroll_y;
         }
-        let page_used_y = in_canvas && wheel != 0.0 && self.scroll_y != scroll_before;
+        let max = self.max_scroll();
+        self.scroll_target = self.scroll_target.clamp(0.0, max);
+        let mut page_used_y = false;
+        if in_canvas && wheel != 0.0 {
+            if self.smooth_scroll && is_notches(wheel) {
+                let target = (self.scroll_target - wheel * self.scroll_step).clamp(0.0, max);
+                page_used_y = target != self.scroll_target;
+                self.scroll_target = target;
+            } else {
+                let before = self.scroll_y;
+                self.scroll_y = (self.scroll_y - wheel * self.scroll_step).clamp(0.0, max);
+                self.scroll_target = self.scroll_y;
+                page_used_y = self.scroll_y != before;
+            }
+        }
         self.wheel_used = (elements_used_x, elements_used_y || page_used_y);
+        self.glide_scrolls(now);
+        self.scroll_y_set = self.scroll_y;
         self.apply_scroll();
 
         self.update_elements();
+        self.cursor = self.resolve_cursor();
 
         // What the mouse did to each element this draw (hovered, pressed) decides its color, so take the colors again
         // now, or a hover would only show on the draw after the one that saw the mouse.
-        let (colors_changed, moving) = advance_colors(&mut self.root, now, true);
+        let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text, true);
         self.animating = moving;
 
         // An element that changed itself while reacting to input, or whose color just moved, needs the layout redone
@@ -295,13 +421,14 @@ impl Canvas {
     /// valid until the next draw or command draw.
     pub fn draw_command_frame(&mut self) -> (&[DrawCmdFfi], &[DrawCmdGlyphQuad], DrawCmdFontAtlas) {
         self.prepare_draw();
-        let scroll = self.applied_scroll;
+        let scroll = self.paint_scroll();
         let view_height = self.height as i32;
         self.ffi_cmds.clear();
         self.ffi_glyphs.clear();
-        for (command, dy) in self.cmds.iter().map(|cmd| (cmd, -scroll)).chain(self.fixed_cmds.iter().map(|cmd| (cmd, 0))) {
+        let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+        for (command, dy) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))) {
             let mut ffi = DrawCmdFfi::from_command(command, dy);
-            if let DrawCmd::Text { x, y, text, font, font_size, shadow, .. } = command {
+            if let DrawCmd::Text { x, y, text, font, font_size, scale, shadow, .. } = command {
                 let (shadow_start, shadow_count, glyph_start, glyph_count) = text_glyph_ranges(
                     &mut self.fonts,
                     &mut self.ffi_glyphs,
@@ -309,7 +436,7 @@ impl Canvas {
                     *y + dy,
                     text,
                     *font,
-                    *font_size,
+                    text_px(*font_size, *scale),
                     *shadow,
                     view_height,
                 );
@@ -348,15 +475,16 @@ impl Canvas {
     /// and `version` stays the same, so the host can skip uploading.
     pub fn draw(&mut self) -> &Texture {
         let laid_out = self.prepare_draw();
-        let scroll = self.applied_scroll;
+        let scroll = self.paint_scroll();
+        let scale = self.effective_scale();
         let size = (self.width, self.height);
         let fonts_revision = crate::font::library_revision();
         let might_differ = laid_out || size != self.painted_size || scroll != self.painted_scroll || self.paints == 0
-            || self.background != self.painted_background || fonts_revision != self.painted_fonts;
+            || self.background != self.painted_background || fonts_revision != self.painted_fonts || scale != self.painted_scale;
         if might_differ {
             let whole = Rect { x: 0, y: 0, w: self.width as i32, h: self.height as i32 };
             let everything = size != self.painted_size || scroll != self.painted_scroll || self.paints == 0
-                || self.background != self.painted_background || fonts_revision != self.painted_fonts;
+                || self.background != self.painted_background || fonts_revision != self.painted_fonts || scale != self.painted_scale;
 
             // Only the part that differs from what the texture shows is drawn again, which is most of the cost of a
             // large canvas (clearing and filling it moves megabytes). A change that touches most of the canvas is
@@ -370,8 +498,9 @@ impl Canvas {
                 } else {
                     self.texture.reset_region(region, self.background);
                 }
-                self.texture.execute(&self.cmds, -scroll, &mut self.fonts);
-                self.texture.execute(&self.fixed_cmds, 0, &mut self.fonts); // Pinned to the canvas, so no scroll.
+                let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+                self.texture.execute(cmds, -scroll, &mut self.fonts);
+                self.texture.execute(fixed_cmds, 0, &mut self.fonts); // Pinned to the canvas, so no scroll.
                 self.texture.scissor = None;
                 self.dirty = region.intersect(whole);
                 self.paints += 1;
@@ -379,10 +508,12 @@ impl Canvas {
             }
             self.painted_size = size;
             self.painted_scroll = scroll;
+            self.painted_scale = scale;
             self.painted_background = self.background;
             self.painted_fonts = fonts_revision;
-            self.painted_cmds.clone_from(&self.cmds);
-            self.painted_fixed_cmds.clone_from(&self.fixed_cmds);
+            let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+            self.painted_cmds.clone_from(cmds);
+            self.painted_fixed_cmds.clone_from(fixed_cmds);
         }
         &self.texture
     }
@@ -407,7 +538,8 @@ impl Canvas {
                 }
             });
         };
-        for (now, before, dy) in [(&self.cmds, &self.painted_cmds, -scroll), (&self.fixed_cmds, &self.painted_fixed_cmds, 0)] {
+        let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+        for (now, before, dy) in [(cmds, &self.painted_cmds, -scroll), (fixed_cmds, &self.painted_fixed_cmds, 0)] {
             for i in 0..now.len().max(before.len()) {
                 let (a, b) = (now.get(i), before.get(i));
                 if a == b {
@@ -424,6 +556,23 @@ impl Canvas {
         region
     }
 
+    /// Moves every smooth scroll (the page's and the elements') along to time `now`.
+    fn glide_scrolls(&mut self, now: f64) {
+        let dt = self.scroll_clock.map_or(0.0, |before| (now - before).clamp(0.0, 0.1)) as f32;
+        self.scroll_clock = Some(now);
+        let duration = self.smooth_scroll_time;
+
+        let mut moving = glide_elements(&mut self.root, dt, duration);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+        if self.scroll_y != self.scroll_target {
+            let blend = if duration > 0.0 { 1.0 - (-4.0 * dt / duration).exp() } else { 1.0 };
+            let next = self.scroll_y + (self.scroll_target - self.scroll_y) * blend;
+            self.scroll_y = if (self.scroll_target - next).abs() < 0.5 { self.scroll_target } else { next };
+            moving |= self.scroll_y != self.scroll_target;
+        }
+        self.scroll_gliding = moving;
+    }
+
     /// Gives this frame's mouse wheel to the deepest scrolling element under the cursor that can still move that way.
     /// An element at the end of its scroll hands the wheel on to the one it is inside, and then the page, as a web page
     /// does. Whatever gets used is taken out of the input, so the page doesn't scroll as well.
@@ -432,11 +581,13 @@ impl Canvas {
         let (wheel_x, wheel_y) = (self.input.mouse.scroll_x, self.input.mouse.scroll_y);
         let step = self.scroll_step;
         let mut used = (false, false);
-        if wheel_y != 0.0 && scroll_under(&mut self.root, x, y, 0, (-wheel_y * step) as i32) {
+        let smooth = |wheel: f32| self.smooth_scroll && is_notches(wheel);
+        let (smooth_x, smooth_y) = (smooth(wheel_x), smooth(wheel_y));
+        if wheel_y != 0.0 && scroll_under(&mut self.root, x, y, 0, (-wheel_y * step) as i32, smooth_y) {
             self.input.mouse.scroll_y = 0.0;
             used.1 = true;
         }
-        if wheel_x != 0.0 && scroll_under(&mut self.root, x, y, (wheel_x * step) as i32, 0) {
+        if wheel_x != 0.0 && scroll_under(&mut self.root, x, y, (wheel_x * step) as i32, 0, smooth_x) {
             self.input.mouse.scroll_x = 0.0;
             used.0 = true;
         }
@@ -446,19 +597,32 @@ impl Canvas {
     /// Lays the tree out again if it changed since the last time. Returns whether it did.
     fn layout_if_changed(&mut self, force: bool) -> bool {
         let revision = dirty::revision();
-        let size_matches = self.laid_out_width == self.width && (!self.layout_uses_viewport || self.laid_out_height == self.height);
+        let scale = self.effective_scale();
+        let size_matches = self.laid_out_width == self.width && (!self.layout_uses_viewport || self.laid_out_height == self.height) && self.laid_out_scale == scale;
         if !force && self.laid_out_revision == Some(revision) && size_matches {
             return false;
         }
 
-        let avail_w = self.width as i32;
+        let avail_w = self.logical_width();
+        // Layout reads the style that state styles (hover, focus...) resolved to, and the elements get their own back.
+        enter_layout_styles(&mut self.root);
         self.content_height = outer_size(&self.root, avail_w, &self.text, &mut self.fonts).1;
         self.cmds.clear();
         self.fixed_cmds.clear();
-        let viewport = Rect { x: 0, y: 0, w: avail_w, h: self.height as i32 };
+        let viewport = Rect { x: 0, y: 0, w: avail_w, h: self.logical_height() };
         let mut view = View::new(viewport, &mut self.fixed_cmds);
         layout(&mut self.root, 0, 0, avail_w, &self.text, &mut self.fonts, &mut self.cmds, &mut view);
         self.layout_uses_viewport = view.uses_viewport;
+        exit_layout_styles(&mut self.root);
+
+        // Layout was in logical pixels. Everything drawn from here is in physical ones.
+        self.uses_scaled = scale != 1.0;
+        self.scaled_cmds.clear();
+        self.scaled_fixed_cmds.clear();
+        if self.uses_scaled {
+            self.scaled_cmds.extend(self.cmds.iter().map(|cmd| cmd.scaled(scale)));
+            self.scaled_fixed_cmds.extend(self.fixed_cmds.iter().map(|cmd| cmd.scaled(scale)));
+        }
 
         // `layout` puts every rect at scroll 0, so the shift starts over.
         self.applied_scroll = 0;
@@ -466,6 +630,7 @@ impl Canvas {
         self.laid_out_revision = Some(revision);
         self.laid_out_width = self.width;
         self.laid_out_height = self.height;
+        self.laid_out_scale = scale;
         self.layouts += 1;
         true
     }
@@ -477,6 +642,12 @@ impl Canvas {
             shift_rects(&mut self.root, self.applied_scroll - target);
             self.applied_scroll = target;
         }
+    }
+
+    /// The cursor for the element under the mouse, or for the one a held press began on.
+    fn resolve_cursor(&self) -> Cursor {
+        let held = self.press_targets[0].and_then(|uid| cursor_of(&self.root, uid, Cursor::Default));
+        held.or_else(|| cursor_at(&self.root, self.input.mouse.x, self.input.mouse.y, Cursor::Default)).unwrap_or_default()
     }
 
     /// Works out what the mouse is doing to each element, lets each one react to the input, then clears
@@ -533,6 +704,12 @@ impl Default for Canvas {
     }
 }
 
+/// Logical pixels that cover `physical` ones at `scale`, rounded up so the canvas is covered, with a little slack so
+/// that 1100 / 1.1 is 1000 and not 1001.
+fn logical_len(physical: u32, scale: f32) -> i32 {
+    (physical as f32 / scale - 1e-3).ceil().max(0.0) as i32
+}
+
 /// The glyph ranges for one text command: shadow quads first, then the text's. `(x, y)` is the shifted line origin.
 /// Off-screen lines get empty ranges, matching what the rasterizer would draw.
 #[allow(clippy::too_many_arguments)]
@@ -543,11 +720,11 @@ fn text_glyph_ranges(
     y: i32,
     text: &str,
     font: FontKey,
-    font_size: u16,
+    px: f32,
     shadow: Option<TextShadow>,
     view_height: i32,
 ) -> (usize, usize, usize, usize) {
-    let metrics = fonts.line_metrics(font, font_size);
+    let metrics = fonts.line_metrics_px(font, px);
     let reach = shadow.map_or(0, |s| s.offset_y.abs());
     let top = y - reach;
     let height = metrics.height + 2 * reach;
@@ -556,18 +733,18 @@ fn text_glyph_ranges(
     }
 
     let baseline = y + metrics.ascent;
-    let (placed, _) = fonts.place(font, font_size, text);
+    let (placed, _) = fonts.place_px(font, px, text);
 
     let mut shadow_start = 0;
     let mut shadow_count = 0;
     if let Some(shadow) = shadow.filter(TextShadow::is_visible) {
         shadow_start = glyphs.len();
-        push_glyph_quads(fonts, glyphs, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, font_size);
+        push_glyph_quads(fonts, glyphs, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, px);
         shadow_count = glyphs.len() - shadow_start;
     }
 
     let glyph_start = glyphs.len();
-    push_glyph_quads(fonts, glyphs, &placed, x, baseline, font, font_size);
+    push_glyph_quads(fonts, glyphs, &placed, x, baseline, font, px);
     let glyph_count = glyphs.len() - glyph_start;
     (shadow_start, shadow_count, glyph_start, glyph_count)
 }
@@ -580,15 +757,14 @@ fn push_glyph_quads(
     x: i32,
     baseline: i32,
     font: FontKey,
-    font_size: u16,
+    px: f32,
 ) {
     for &(c, pen) in placed {
-        let glyph = fonts.glyph(font, c, font_size);
+        let glyph = fonts.glyph_px(font, c, px);
         if glyph.width == 0 || glyph.height == 0 {
             continue;
         }
-        let left = (x as f32 + pen).round() as i32 + glyph.left;
-        let top = baseline - glyph.bottom - glyph.height as i32;
+        let (left, top) = glyph_origin(x, pen, baseline, &glyph);
         glyphs.push(DrawCmdGlyphQuad {
             x: left,
             y: top,
@@ -602,17 +778,30 @@ fn push_glyph_quads(
     }
 }
 
-/// Updates what every element is showing (colors, opacity, position, animations). Returns whether any changed, and
-/// whether any is still on its way. `shown_above` is whether everything `el` is inside is shown.
-fn advance_colors(el: &mut Element, now: f64, shown_above: bool) -> (bool, bool) {
-    let (mut changed, mut moving) = el.advance(now, shown_above);
+/// Updates what every element is showing (colors, numbers, opacity, position, animations). Returns whether any changed,
+/// and whether any is still on its way. `inherited` is the text style the element inherits, and `shown_above` is whether
+/// everything `el` is inside is shown.
+fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool) -> (bool, bool) {
+    let (mut changed, mut moving) = el.advance(now, inherited, shown_above);
     let shown = shown_above && el.style.visible;
+    let text = el.text_style(inherited);
     for child in &mut el.children {
-        let (child_changed, child_moving) = advance_colors(child, now, shown);
+        let (child_changed, child_moving) = advance_colors(child, now, &text, shown);
         changed |= child_changed;
         moving |= child_moving;
     }
     (changed, moving)
+}
+
+/// Puts each element's state-resolved style in place of its own for layout, and takes it out again.
+fn enter_layout_styles(el: &mut Element) {
+    el.enter_layout_style();
+    el.children.iter_mut().for_each(|child| enter_layout_styles(child));
+}
+
+fn exit_layout_styles(el: &mut Element) {
+    el.exit_layout_style();
+    el.children.iter_mut().for_each(|child| exit_layout_styles(child));
 }
 
 /// Moves `el` and everything below it down by `dy`.
@@ -628,7 +817,7 @@ fn shift_rects(el: &mut Element, dy: i32) {
 
 /// Scrolls the deepest scrolling element under the point that can move by `(dx, dy)` pixels. Returns whether one did.
 /// An element that clips only has its children looked at if the point is inside it.
-fn scroll_under(el: &mut Element, x: f32, y: f32, dx: i32, dy: i32) -> bool {
+fn scroll_under(el: &mut Element, x: f32, y: f32, dx: i32, dy: i32, smooth: bool) -> bool {
     if !el.style.visible {
         return false;
     }
@@ -636,10 +825,19 @@ fn scroll_under(el: &mut Element, x: f32, y: f32, dx: i32, dy: i32) -> bool {
     if clips && !el.rect.contains(x, y) {
         return false;
     }
-    if el.children.iter_mut().rev().any(|child| scroll_under(child, x, y, dx, dy)) {
+    if el.children.iter_mut().rev().any(|child| scroll_under(child, x, y, dx, dy, smooth)) {
         return true;
     }
-    el.style.overflow == Overflow::Scroll && el.scroll_by(dx, dy)
+    el.style.overflow == Overflow::Scroll && if smooth { el.scroll_by_smooth(dx, dy) } else { el.scroll_by(dx, dy) }
+}
+
+/// Moves the smooth scrolls of `el` and everything in it along. Returns whether any is still going.
+fn glide_elements(el: &mut Element, dt: f32, duration: f32) -> bool {
+    let mut moving = el.glide_scroll(dt, duration);
+    for child in &mut el.children {
+        moving |= glide_elements(child, dt, duration);
+    }
+    moving
 }
 
 /// The deepest element under the point, or `None`. Later siblings are drawn on top, so they are checked first.
@@ -657,6 +855,33 @@ fn hit_test(el: &Element, x: f32, y: f32) -> Option<u32> {
         .rev()
         .find_map(|child| hit_test(child, x, y))
         .or_else(|| (el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
+}
+
+/// The cursor an element shows: its own, or an I-beam for an Input, or what it is inside's.
+fn own_cursor(el: &Element, inherited: Cursor) -> Cursor {
+    el.style.cursor.unwrap_or(if matches!(el.kind, ElementKind::Input(_)) { Cursor::Text } else { inherited })
+}
+
+/// The cursor of the deepest element under the point (found the way `hit_test` does), or `None` if there is none.
+fn cursor_at(el: &Element, x: f32, y: f32, inherited: Cursor) -> Option<Cursor> {
+    if !el.style.visible || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y)) {
+        return None;
+    }
+    let own = own_cursor(el, inherited);
+    el.children
+        .iter()
+        .rev()
+        .find_map(|child| cursor_at(child, x, y, own))
+        .or_else(|| (el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(own))
+}
+
+/// The cursor of the element with this id, or `None` if it isn't in the tree.
+fn cursor_of(el: &Element, uid: u32, inherited: Cursor) -> Option<Cursor> {
+    let own = own_cursor(el, inherited);
+    if el.uid == uid {
+        return Some(own);
+    }
+    el.children.iter().find_map(|child| cursor_of(child, uid, own))
 }
 
 /// The deepest element under the point that takes keyboard input, or `None`.

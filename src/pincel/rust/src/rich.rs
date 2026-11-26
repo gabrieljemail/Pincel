@@ -337,7 +337,7 @@ mod tests {
         let plain = layout_rich(&[span("Measure this")], &base, 10_000.0, &mut fonts);
         let heavy = layout_rich(&[bold], &base, 10_000.0, &mut fonts);
         assert!(heavy.widest() > plain.widest(), "bold is wider");
-        assert!(heavy.styles[0].font.bold && !plain.styles[0].font.bold);
+        assert!(heavy.styles[0].font.weight == 700 && plain.styles[0].font.weight == 400);
 
         let italic = TextSpan { font_style: Some(crate::style::FontStyle::Italic), ..span("x") };
         assert!(layout_rich(&[italic], &base, 100.0, &mut fonts).styles[0].font.italic);

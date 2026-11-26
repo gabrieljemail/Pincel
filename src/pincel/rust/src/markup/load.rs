@@ -1006,11 +1006,15 @@ mod tests {
     }
 
     #[test]
-    fn names_of_elements_and_attributes_are_not_picky_about_case() {
+    fn element_names_ignore_case_and_so_do_the_style_systems_property_names() {
         let p = page("<canvas><STACK gap=\"1\"/></canvas>");
         assert_eq!(p.root.children.len(), 1);
-        // Attribute names are exact, which keeps `padding:x` and friends unambiguous.
-        assert!(errors("<Canvas><Stack GAP=\"1\"/></Canvas>")[0].contains("unknown attribute"));
+        // The attribute table is exact, but a property the style system knows is found however it is spelled
+        // (`GAP`, `border-width`, `corner_radius`), which is how `SetStyle` has always worked.
+        let p = page("<Canvas><Stack GAP=\"2\" border-width=\"1\"/></Canvas>");
+        assert_eq!((p.root.children[0].style.gap, p.root.children[0].style.border_size.resolve()), (2, [1; 4]));
+        // Anything neither knows is still an error with a suggestion.
+        assert!(errors("<Canvas><Stack PADDIN=\"1\"/></Canvas>")[0].contains("unknown attribute"));
     }
 
     #[test]

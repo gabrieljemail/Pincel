@@ -21,7 +21,7 @@ extern "C" {
 // headers. It goes up whenever any of that changes in a way that code built against the old headers can't use. The
 // library (pincel.dll) has the version it was built with, and Pincel::Init() (or pincel_init_checked) refuses to start if
 // that isn't the version of the headers the program was built with, which catches a DLL that wasn't rebuilt to match.
-#define PINCEL_ABI_VERSION 7u
+#define PINCEL_ABI_VERSION 9u
 
 uint32_t pincel_abi_version(void);
 // Like pincel_init, but first checks `header_version` (pass PINCEL_ABI_VERSION) against the library's. Returns false,
@@ -79,7 +79,9 @@ typedef struct PincelDrawCmdBox {
 
 typedef struct PincelDrawCmdFont {
 	uint16_t family;
-	uint8_t bold, italic;
+	// 1 to 1000, on the CSS scale.
+	uint16_t weight;
+	uint8_t italic;
 } PincelDrawCmdFont;
 
 typedef struct PincelDrawCmdTextShadow {
@@ -169,6 +171,9 @@ typedef struct PincelDrawCmdList {
 	size_t glyph_count;
 	// The glyph atlas those quads point into.
 	PincelFontAtlas font_atlas;
+	// The display scale the commands were made at. Everything above is already in physical pixels, width and height
+	// included, so draw it as it is.
+	float scale;
 } PincelDrawCmdList;
 
 // ---- Canvas ----
@@ -191,6 +196,12 @@ bool pincel_canvas_load_xml_file(PincelCanvas* canvas, const char* path);
 const char* pincel_markup_schema_json(void);
 void pincel_canvas_set_background(PincelCanvas* canvas, PincelColor color);
 void pincel_canvas_set_size(PincelCanvas* canvas, uint32_t width, uint32_t height);
+// Physical pixels per logical pixel. The tree is in logical pixels, the size and mouse are in physical ones.
+void pincel_canvas_set_scale(PincelCanvas* canvas, float scale);
+// The scale actually drawn at: the set one, rounded down to a whole number if snapping is on.
+float pincel_canvas_get_scale(const PincelCanvas* canvas);
+void pincel_canvas_set_snap_scale(PincelCanvas* canvas, bool snap);
+void pincel_canvas_get_logical_size(const PincelCanvas* canvas, int32_t* width, int32_t* height);
 // The text color that elements inherit when nothing between them and the canvas sets one.
 void pincel_canvas_set_foreground(PincelCanvas* canvas, PincelColor color);
 // The text shadow that text inherits. A fully transparent color (the default) means no shadow, and none is drawn.
@@ -261,6 +272,9 @@ bool pincel_canvas_wants_keyboard(const PincelCanvas* canvas);
 float pincel_canvas_get_scroll(const PincelCanvas* canvas);
 // Takes effect, clamped to the content, at the next draw.
 void pincel_canvas_set_scroll(PincelCanvas* canvas, float y);
+// Smooth scrolling for the mouse wheel: whole notches ease over about `seconds` (0 or less keeps the default, 0.18), and
+// quick notches pile up. A touchpad (fractions of a notch) is never eased. is_animating is true while it moves.
+void pincel_canvas_set_smooth_scroll(PincelCanvas* canvas, bool enabled, float seconds);
 // Pixels scrolled per notch of the mouse wheel, for the page and for scrolling elements.
 void pincel_canvas_set_scroll_step(PincelCanvas* canvas, float pixels);
 // The height of all the content as of the last draw, which can be more than the canvas's height.
@@ -317,6 +331,10 @@ void pincel_element_set_background(PincelElement el, PincelColor color);
 // color if there is no pressed one). `enabled` false removes it.
 void pincel_element_set_hover_background(PincelElement el, PincelColor color, bool enabled);
 void pincel_element_set_pressed_background(PincelElement el, PincelColor color, bool enabled);
+// Sets a style property by name, from text: ("hover:border_width", "2"), ("padding:top", "8"), ("focus:background", "#223").
+// States (hover, active or pressed, focus) go in any order, so "border_width:hover" works too. The value "unset" removes a
+// property. Returns false, setting pincel_last_error, if the key or value isn't understood; nothing changes then.
+bool pincel_element_set_style(PincelElement el, const char* key, const char* value);
 void pincel_element_set_corner_radius(PincelElement el, uint16_t radius);
 // How the colors (background, border color, and the text color when set) change when set to something else: a fade of
 // `seconds`, or at once for 0. easing: 0 linear, 1 ease, 2 ease-in, 3 ease-out, 4 ease-in-out.
@@ -338,7 +356,8 @@ void pincel_element_set_foreground(PincelElement el, PincelColor color);
 void pincel_element_set_font_size(PincelElement el, uint16_t size);
 // A font family id: 0 and 1 are the built-in sans-serif and monospace, and pincel_font_register gives more.
 void pincel_element_set_font_family(PincelElement el, uint16_t family);
-// 100 to 900. 600 and up is drawn bold, and lower is regular.
+// 100 to 900. The family's closest face is drawn, the way CSS picks: so a family with only regular and bold draws 500 as
+// regular and 600 as bold, and one with Medium and SemiBold faces draws those.
 void pincel_element_set_font_weight(PincelElement el, uint16_t weight);
 // 0 is normal, 1 is italic.
 void pincel_element_set_font_style(PincelElement el, uint8_t style);
@@ -372,11 +391,33 @@ typedef struct PincelFontFaces {
 int32_t pincel_font_register(const char* name, const PincelFontFaces* faces);
 // The same, reading the faces from files (NUL-terminated UTF-8 paths, NULL for a face the family doesn't have).
 int32_t pincel_font_register_files(const char* name, const char* regular, const char* italic, const char* bold, const char* bold_italic);
+// One font file for pincel_font_register_faces.
+typedef struct PincelFontFace {
+	const uint8_t* data;
+	size_t len;
+	// Which font of a TrueType Collection (.ttc); 0 for a plain font file.
+	uint32_t index;
+	// 1 to 1000, or 0 to read it from the font.
+	uint16_t weight;
+	// 0 upright, 1 italic, anything else (such as -1) to read it from the font.
+	int8_t italic;
+} PincelFontFace;
+// Adds a family of any number of faces at any weights (Thin to Black, regular and italic). The data is copied. Weight and
+// italic are read from each font unless given. Returns the family id, or -1 with the last error set.
+int32_t pincel_font_register_faces(const char* name, const PincelFontFace* faces, size_t count);
+// Adds a family from a TrueType Collection (.ttc) or plain font, taking every face of one family at the weight and style
+// the font says. source_family picks the family inside (Inter's collection holds "Inter" and "Inter Display"), or NULL
+// for the first font's. The data is copied once and shared by the faces. Returns the family id, or -1.
+int32_t pincel_font_register_collection(const char* name, const uint8_t* data, size_t len, const char* source_family);
+// The same, reading the file at `path`.
+int32_t pincel_font_register_collection_file(const char* name, const char* path, const char* source_family);
 // The id of the family with this name, ignoring case, or -1.
 int32_t pincel_font_find(const char* name);
 // Draw characters `family` has no glyph for from `fallback` instead. -1 for `fallback` removes it. Returns false if
 // either family doesn't exist.
 bool pincel_font_set_fallback(uint16_t family, int32_t fallback);
+// Marks a pixel font drawn on a grid of native_size pixels (0 for smooth). Returns false if the family doesn't exist.
+bool pincel_font_set_pixel_grid(uint16_t family, uint16_t native_size);
 
 // ---- Images ----
 // Replaces the pixels of an Image element, such as with a new frame. Same buffer as pincel_element_add_image, copied.
@@ -440,6 +481,12 @@ uint8_t pincel_element_clicked_buttons(PincelElement el);
 // Whether the cursor is over something that takes the mouse, or a press that began on something is still held. While it
 // is, the mouse belongs to the canvas and the host shouldn't also act on it.
 bool pincel_canvas_wants_mouse(const PincelCanvas* canvas);
+// The mouse cursor over an element and what is inside it, a PincelCursor value. has_cursor false goes back to automatic.
+void pincel_element_set_cursor(PincelElement el, uint8_t cursor, bool has_cursor);
+// The cursor the canvas wants as of the last draw, a PincelCursor value. Apply it only while pincel_canvas_wants_mouse is true.
+uint8_t pincel_canvas_get_cursor(const PincelCanvas* canvas);
+// 0 automatic (Mac conventions on macOS, standard elsewhere), 1 standard (Ctrl is the shortcut modifier), 2 Mac (Cmd is).
+void pincel_canvas_set_shortcut_style(PincelCanvas* canvas, uint8_t style);
 // Whether the last draw used the mouse wheel, as a mask: 1 horizontal, 2 vertical. A wheel it didn't use is the host's.
 uint8_t pincel_canvas_wheel_consumed(const PincelCanvas* canvas);
 

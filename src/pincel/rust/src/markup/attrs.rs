@@ -62,11 +62,14 @@ pub struct Build<'a> {
     pub preserve_whitespace: bool,
     /// The attributes that have been set, so the loader can tell whether the file said something.
     applied: std::collections::HashSet<&'static str>,
+    /// Only the attribute table is used, not the state-style parser that backs it up. (The state-style parser calls back
+    /// into the table, and this is what stops them calling each other for ever.)
+    pub table_only: bool,
 }
 
 impl<'a> Build<'a> {
     pub fn new(el: &'a mut Element, kinds: u16, base_dir: &'a Path, animations: &'a HashMap<String, Arc<Keyframes>>) -> Build<'a> {
-        Build { el, kinds, base_dir, animations, animation_name: None, timing: TimingEdit::default(), dock: None, dock_to: None, preserve_whitespace: false, applied: Default::default() }
+        Build { el, kinds, base_dir, animations, animation_name: None, timing: TimingEdit::default(), dock: None, dock_to: None, preserve_whitespace: false, applied: Default::default(), table_only: false }
     }
 
     /// Whether an attribute with this name has been set.
@@ -183,6 +186,15 @@ pub fn table() -> &'static Table {
 pub fn apply(build: &mut Build, name: &str, text: &str, check_kind: bool) -> Parsed<()> {
     let table = table();
     let Some(def) = table.get(name) else {
+        // Not in the table: it may be a state (`hover:opacity`, `border_width:hover`) or another spelling the style
+        // system knows (`border_width`), which it handles. Its errors are the specific ones, except "I don't know it".
+        if !build.table_only {
+            match crate::state_style::set_style_property(&mut *build.el, name, text) {
+                Ok(()) => return Ok(()),
+                Err(e) if !e.starts_with("unknown attribute") && !e.starts_with("unknown style property") && !e.contains(" has no property") => return Err(e),
+                Err(_) => {}
+            }
+        }
         return Err(match table.suggest(name) {
             Some(near) => format!("unknown attribute `{name}` (did you mean `{near}`?)"),
             None => format!("unknown attribute `{name}`"),
@@ -928,7 +940,7 @@ fn build_table() -> Vec<AttrDef> {
         b.el.style.font_size = if value::word(v) == "inherit" { None } else { Some(value::int(v, 1, 1000)? as u16) };
         Ok(())
     });
-    def!(t, "fontWeight", "int", "Text", ALL, "400", "How heavy the text is: a number from 100 to 900 or a word (thin, light, normal, medium, semibold, bold, black). Only a regular and a bold face are built in, so 600 and up is bold. `inherit` takes the parent's.", |b, v| {
+    def!(t, "fontWeight", "int", "Text", ALL, "400", "How heavy the text is: a number from 1 to 1000 or a word (thin 100, light 300, normal 400, medium 500, semibold 600, bold 700, black 900). A font family with several weights uses the closest one; the built-in Sans and Mono have a regular and a bold face, so 600 and up is bold in them. `inherit` takes the parent's.", |b, v| {
         b.el.style.font_weight = if value::word(v) == "inherit" {
             None
         } else if let Ok(weight) = choice(v, WEIGHTS) {
@@ -1044,6 +1056,12 @@ fn build_table() -> Vec<AttrDef> {
     });
 
     // Interaction.
+    def!(t, "cursor", "enum:default|pointer|text|grab|grabbing|not-allowed|crosshair|ew-resize|ns-resize|nwse-resize|nesw-resize|move|wait|none", "Interaction", ALL, "auto", "The mouse cursor over the element and what is inside it, unless something inside sets its own. By default it is an I-beam over an Input, and the arrow elsewhere; `auto` goes back to that.", |b, v| {
+        if value::word(v) == "auto" {
+            return crate::state_style::set_style_property(&mut *b.el, "cursor", "unset");
+        }
+        crate::state_style::set_style_property(&mut *b.el, "cursor", v)
+    });
     def!(t, "pointerEvents", enum_ty(POINTER), "Interaction", ALL, "auto", "`none` lets the mouse go straight through the element to what is under it (what is inside it can still be clicked), which is how a full-screen HUD leaves the game clickable.", |b, v| {
         b.el.style.pointer_events = choice(v, POINTER)?;
         Ok(())

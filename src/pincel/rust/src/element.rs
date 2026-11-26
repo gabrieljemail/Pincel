@@ -3,11 +3,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::anchor::Anchors;
-use crate::anim::{AnimProps, Animation, ColorAnim, ScalarAnim, Transition};
+use crate::anim::{AnimProps, Animation, ColorAnim, NumAnim, ScalarAnim, Transition};
 use crate::dirty::invalidate;
 use crate::draw_cmd::Rect;
 use crate::input::{Interaction, UpdateCtx, BUTTON_LEFT};
 use crate::registry;
+use crate::state_style::{self, Nums, StateMask, StateStyle, StyleDelta, Target};
 use crate::style::{Align, Color, Easing, FontStyle, Spacing, Style, TextStyle};
 use crate::text_input::{InputKind, InputState};
 
@@ -100,7 +101,7 @@ impl ElementKind {
 }
 
 /// How far a scrolling element is scrolled, and how far it can be.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScrollState {
     /// How far the content is moved left and up, in pixels.
     pub x: i32,
@@ -108,6 +109,15 @@ pub struct ScrollState {
     /// The most it can be scrolled on each axis, as of the last layout: how much of the content doesn't fit.
     pub max_x: i32,
     pub max_y: i32,
+    /// Where smooth scrolling is taking `x` and `y`, while it is (see [`Element::scroll_by_smooth`]).
+    pub(crate) glide: Option<Glide>,
+}
+
+/// A smooth scroll in progress: the position as a fraction of a pixel, and where it is heading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Glide {
+    pos: (f32, f32),
+    target: (f32, f32),
 }
 
 /// What an element is showing right now, which differs from its style's while a transition or animation is under way.
@@ -122,6 +132,14 @@ pub struct Shown {
     pub translate_y: f32,
 }
 
+/// The numbers (paddings, border widths, radius...) an element with state styles is showing right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShownNums {
+    pub nums: Nums,
+    /// `(width, height)` the element is heading for, 0 for auto. Changes at once, not faded.
+    pub size: (u16, u16),
+}
+
 #[derive(Default)]
 pub(crate) struct ColorAnims {
     background: ColorAnim,
@@ -130,6 +148,7 @@ pub(crate) struct ColorAnims {
     opacity: ScalarAnim,
     translate_x: ScalarAnim,
     translate_y: ScalarAnim,
+    nums: NumAnim<{ state_style::NUM_COUNT }>,
 }
 
 /// A node in the element tree.
@@ -150,7 +169,7 @@ pub struct Element {
 
     /// Identifies this element for the life of the program, so the canvas can remember which one a press began on.
     pub uid: u32,
-    /// The border box as of the last layout, in canvas pixels with scrolling applied (so it matches the mouse).
+    /// The border box as of the last layout, in logical pixels (see `Canvas::scale`) with scrolling applied.
     pub rect: Rect,
     /// Mouse state for this element as of the last frame. See [`UpdateCtx`].
     pub interaction: Interaction,
@@ -173,6 +192,14 @@ pub struct Element {
 
     /// For an element whose `overflow` is `Scroll`. Layout keeps it within what the content allows.
     pub scroll: ScrollState,
+
+    /// Style rules that only apply in some states (hover, active, focus), such as `hover:border_width`. See
+    /// [`crate::state_style`]. Empty for most elements, which then cost nothing extra.
+    pub state_styles: Vec<StateStyle>,
+    /// The numbers the state styles resolve to as of the last [`Element::advance`], while there are state styles.
+    pub shown_nums: Option<ShownNums>,
+    /// The element's own style, while [`Element::enter_layout_style`] has put the state-resolved one in its place.
+    authored: Option<Style>,
 }
 
 impl Element {
@@ -223,30 +250,86 @@ impl Element {
     /// The text properties this element passes down: its own where set, and `inherited` for the rest.
     pub fn text_style(&self, inherited: &TextStyle) -> TextStyle {
         let mut text = self.style.text_style(inherited);
+        // Shown only when the element sets a color of its own, in its style or in a state style, or an animation does.
         if let Some(shown) = self.shown.and_then(|s| s.foreground) {
             text.foreground = shown;
         }
         text
     }
 
-    /// Brings what is showing up to date for the time `now` (seconds on the canvas's clock), starting a change if the
-    /// style's target moved, and applying the keyframe animation. `shown_above` is whether everything this element is
-    /// inside is shown, which is what makes an animation start (and start again after being hidden). Returns whether
-    /// anything showing changed, and whether something is still on its way.
-    pub fn advance(&mut self, now: f64, shown_above: bool) -> (bool, bool) {
+    /// Which states the element is in, as of the last draw's mouse and focus.
+    pub fn state_mask(&self) -> StateMask {
+        let mut state = StateMask::NONE;
+        if self.interaction.hovered {
+            state = state.union(StateMask::HOVER);
+        }
+        if self.interaction.pressed {
+            state = state.union(StateMask::ACTIVE);
+        }
+        if self.interaction.focused {
+            state = state.union(StateMask::FOCUS);
+        }
+        state
+    }
+
+    /// Sets a style property by name, from text: `el.set_style("hover:border_width", "2")`. See
+    /// [`crate::state_style::set_style_property`] for the syntax, which includes the older `border_width:hover`.
+    pub fn set_style(&mut self, key: &str, value: &str) -> Result<(), String> {
+        state_style::set_style_property(self, key, value)
+    }
+
+    /// Sets the rule for exactly these states (replacing its properties), or removes it if `delta` is empty.
+    pub fn set_state_style(&mut self, states: StateMask, delta: StyleDelta) {
+        if states == StateMask::NONE {
+            return;
+        }
+        let before = self.state_styles.clone();
+        *state_style::rule_mut(&mut self.state_styles, states) = delta;
+        self.state_styles.retain(|s| !s.delta.is_empty());
+        if self.state_styles != before {
+            invalidate();
+        }
+    }
+
+    /// What the element's properties are heading for in its current state: its style, then each state style that
+    /// applies from least to most specific. `inherited` supplies the font size and weight a style leaves unset.
+    fn resolve_target(&self, inherited: &TextStyle) -> Target {
+        let style = &self.style;
+        let mut target = Target {
+            background: self.target_background(),
+            border_color: style.border_color,
+            foreground: style.foreground,
+            nums: state_style::nums_of(style, f32::from(inherited.font_size), f32::from(inherited.font_weight)),
+            size: (style.size.width(), style.size.height()),
+            opacity: style.opacity,
+            translate: (style.translate_x, style.translate_y),
+        };
+        for rule in state_style::matching(&self.state_styles, self.state_mask()) {
+            state_style::apply_delta(&mut target, &rule.delta);
+        }
+        target
+    }
+
+    /// Brings what is showing up to date for the time `now` (seconds on the canvas's clock): works out what the style and
+    /// the state styles say the element should be, eases toward it, and applies the keyframe animation on top.
+    /// `inherited` is the text style the element inherits, and `shown_above` is whether everything this element is inside
+    /// is shown, which is what makes an animation start (and start again after being hidden). Returns whether anything
+    /// showing changed, and whether something is still on its way.
+    pub fn advance(&mut self, now: f64, inherited: &TextStyle, shown_above: bool) -> (bool, bool) {
         let transition = self.style.transition;
-        let mut background = self.anims.background.update(self.target_background(), now, &transition);
-        let mut border_color = self.anims.border_color.update(self.style.border_color, now, &transition);
-        let mut foreground = match self.style.foreground {
+        let target = self.resolve_target(inherited);
+        let mut background = self.anims.background.update(target.background, now, &transition);
+        let mut border_color = self.anims.border_color.update(target.border_color, now, &transition);
+        let mut foreground = match target.foreground {
             Some(target) => Some(self.anims.foreground.update(target, now, &transition)),
             None => {
                 self.anims.foreground.reset();
                 None
             }
         };
-        let mut opacity = self.anims.opacity.update(self.style.opacity, now, &transition);
-        let mut translate_x = self.anims.translate_x.update(self.style.translate_x, now, &transition);
-        let mut translate_y = self.anims.translate_y.update(self.style.translate_y, now, &transition);
+        let mut opacity = self.anims.opacity.update(target.opacity, now, &transition);
+        let mut translate_x = self.anims.translate_x.update(target.translate.0, now, &transition);
+        let mut translate_y = self.anims.translate_y.update(target.translate.1, now, &transition);
         let mut moving = self.anims.background.is_moving(now, &transition)
             || self.anims.border_color.is_moving(now, &transition)
             || self.anims.foreground.is_moving(now, &transition)
@@ -284,9 +367,79 @@ impl Element {
         }
 
         let shown = Shown { background, border_color, foreground, opacity, translate_x, translate_y };
-        let changed = self.shown != Some(shown);
+        let mut changed = self.shown != Some(shown);
         self.shown = Some(shown);
+
+        if self.state_styles.is_empty() {
+            self.anims.nums.reset();
+            changed |= self.shown_nums.take().is_some();
+        } else {
+            let nums = self.anims.nums.update(target.nums, now, &transition);
+            let shown_nums = ShownNums { nums, size: target.size };
+            changed |= self.shown_nums != Some(shown_nums);
+            self.shown_nums = Some(shown_nums);
+            moving |= self.anims.nums.is_moving(now, &transition);
+        }
         (changed, moving)
+    }
+
+    /// Puts the style that state styles resolved to in place of the element's own, for layout to read. The border
+    /// width is left alone on purpose: layout always uses the normal one (see the module documentation of
+    /// [`crate::state_style`]), and [`Element::painted_border`] says what is drawn. Does nothing for an element
+    /// without state styles. Undo it with [`Element::exit_layout_style`].
+    pub fn enter_layout_style(&mut self) {
+        let Some(shown) = self.shown_nums else { return };
+        if self.authored.is_some() {
+            return;
+        }
+        let authored = self.style;
+        let sides = |at: usize| Spacing { base: 0, x: None, y: None, sides: Some(std::array::from_fn(|i| shown.nums[at + i].round().max(0.0) as u16)) };
+        let touches = |f: fn(&StyleDelta) -> bool| self.state_styles.iter().any(|s| f(&s.delta));
+        let style = &mut self.style;
+        if touches(|d| d.padding != [None; 4]) {
+            style.padding = sides(state_style::PADDING);
+        }
+        if touches(|d| d.margin != [None; 4]) {
+            style.margin = sides(state_style::MARGIN);
+        }
+        if touches(|d| d.gap.is_some()) {
+            style.gap = shown.nums[state_style::GAP].round().max(0.0) as u16;
+        }
+        if touches(|d| d.font_size.is_some()) {
+            style.font_size = Some(shown.nums[state_style::FONT_SIZE].round().max(1.0) as u16);
+        }
+        if touches(|d| d.font_weight.is_some()) {
+            style.font_weight = Some(shown.nums[state_style::FONT_WEIGHT].round().clamp(1.0, 1000.0) as u16);
+        }
+        if touches(|d| d.corner_radius.is_some()) {
+            style.corner_radius = shown.nums[state_style::RADIUS].round().max(0.0) as u16;
+        }
+        if touches(|d| d.width.is_some()) {
+            style.size.x = Some(shown.size.0);
+        }
+        if touches(|d| d.height.is_some()) {
+            style.size.y = Some(shown.size.1);
+        }
+        self.authored = Some(authored);
+    }
+
+    /// Puts the element's own style back after [`Element::enter_layout_style`].
+    pub fn exit_layout_style(&mut self) {
+        if let Some(authored) = self.authored.take() {
+            self.style = authored;
+        }
+    }
+
+    /// The border widths to draw, `[top, right, bottom, left]`, given the ones layout used. They differ while a state
+    /// style changes the border width, and then the border is drawn over the padding, inside the border box, so it
+    /// moves nothing.
+    pub fn painted_border(&self, layout_border: [i32; 4]) -> [i32; 4] {
+        match self.shown_nums {
+            Some(shown) if self.state_styles.iter().any(|s| s.delta.border_width != [None; 4]) => {
+                std::array::from_fn(|i| shown.nums[state_style::BORDER + i].round().max(0.0) as i32)
+            }
+            _ => layout_border,
+        }
     }
 
     /// Starts the element's keyframe animation again from the beginning, at the next draw. Does nothing if it has none.
@@ -316,6 +469,9 @@ impl Element {
             anims: ColorAnims::default(),
             anim_started: None,
             scroll: ScrollState::default(),
+            state_styles: Vec::new(),
+            shown_nums: None,
+            authored: None,
         }
     }
 
@@ -369,6 +525,7 @@ impl Element {
     /// Scrolls to `(x, y)` pixels. Layout keeps it within what the content allows, so asking for too much (a
     /// huge `y` to go to the end) is fine. Setting where it already is changes nothing.
     pub fn set_scroll(&mut self, x: i32, y: i32) {
+        self.scroll.glide = None;
         let target = ScrollState { x: x.max(0), y: y.max(0), ..self.scroll };
         if target != self.scroll {
             self.scroll = target;
@@ -377,7 +534,9 @@ impl Element {
     }
 
     /// Moves the scroll by `(dx, dy)` pixels, within what the content allows. Returns whether it moved.
+    /// Any smooth scroll under way stops where it is.
     pub fn scroll_by(&mut self, dx: i32, dy: i32) -> bool {
+        self.scroll.glide = None;
         let x = (self.scroll.x + dx).clamp(0, self.scroll.max_x);
         let y = (self.scroll.y + dy).clamp(0, self.scroll.max_y);
         let moved = (x, y) != (self.scroll.x, self.scroll.y);
@@ -387,6 +546,52 @@ impl Element {
             invalidate();
         }
         moved
+    }
+
+    /// Like [`Element::scroll_by`], but the scroll eases to the new place over the next frames (see
+    /// [`Element::glide_scroll`]) instead of jumping. Scrolling again while it is under way adds to where it is heading, so
+    /// quick notches of a wheel pile up into one smooth movement. Returns whether there was room to go further, which is
+    /// what decides whether the wheel is passed on to whatever this is inside.
+    pub fn scroll_by_smooth(&mut self, dx: i32, dy: i32) -> bool {
+        let from = self.scroll.glide.map_or((self.scroll.x as f32, self.scroll.y as f32), |g| g.target);
+        let target = (
+            (from.0 + dx as f32).clamp(0.0, self.scroll.max_x as f32),
+            (from.1 + dy as f32).clamp(0.0, self.scroll.max_y as f32),
+        );
+        if target == from {
+            return false;
+        }
+        let pos = self.scroll.glide.map_or((self.scroll.x as f32, self.scroll.y as f32), |g| g.pos);
+        self.scroll.glide = Some(Glide { pos, target });
+        true
+    }
+
+    /// Moves a smooth scroll along by `dt` seconds, easing so that it covers all but 2% of what is left in `duration`
+    /// seconds (and settles exactly soon after). Returns whether it is still moving. Does nothing for an element that
+    /// isn't scrolling smoothly.
+    pub fn glide_scroll(&mut self, dt: f32, duration: f32) -> bool {
+        let Some(mut glide) = self.scroll.glide else { return false };
+        // Layout may have moved or limited the scroll since last frame (content shrank, stick to end), which wins.
+        if (glide.pos.0.round() as i32, glide.pos.1.round() as i32) != (self.scroll.x, self.scroll.y) {
+            glide.pos = (self.scroll.x as f32, self.scroll.y as f32);
+        }
+        glide.target = (glide.target.0.clamp(0.0, self.scroll.max_x as f32), glide.target.1.clamp(0.0, self.scroll.max_y as f32));
+
+        let blend = if duration > 0.0 { 1.0 - (-4.0 * dt / duration).exp() } else { 1.0 };
+        let step = |pos: f32, target: f32| {
+            let next = pos + (target - pos) * blend;
+            if (target - next).abs() < 0.5 { target } else { next }
+        };
+        glide.pos = (step(glide.pos.0, glide.target.0), step(glide.pos.1, glide.target.1));
+        let (x, y) = (glide.pos.0.round() as i32, glide.pos.1.round() as i32);
+        if (x, y) != (self.scroll.x, self.scroll.y) {
+            self.scroll.x = x;
+            self.scroll.y = y;
+            invalidate();
+        }
+        let arrived = glide.pos == glide.target;
+        self.scroll.glide = if arrived { None } else { Some(glide) };
+        !arrived
     }
 
     /// Asks for this element to get keyboard focus at the next draw, as if it had been clicked.

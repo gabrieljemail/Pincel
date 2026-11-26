@@ -1,0 +1,165 @@
+//! Golden-image tests: render scenes headlessly and compare them to the PNGs in `tests/golden`.
+//!
+//! These are where a change to scale, styling or text shows up as pixels. When one fails, look at
+//! `tests/golden/_failed/<name>.diff.png`; if the new picture is what you meant, run
+//! `PINCEL_BLESS=1 cargo test --test golden` and commit the changed PNGs.
+
+use pincel_core::canvas::Canvas;
+use pincel_core::element::{Element, Orientation};
+use pincel_core::font;
+use pincel_core::style::{Color, FontFamily};
+use pincel_core::testing::Golden;
+
+fn golden() -> Golden {
+    Golden::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden"))
+}
+
+fn hex(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+const LOGICAL: (u32, u32) = (320, 200);
+
+fn canvas_at(scale: f32) -> Canvas {
+    let mut canvas = Canvas::new();
+    canvas.width = (LOGICAL.0 as f32 * scale).round() as u32;
+    canvas.height = (LOGICAL.1 as f32 * scale).round() as u32;
+    canvas.scale = scale;
+    canvas.background = hex(0x26, 0x26, 0x26);
+    canvas.text.foreground = hex(0xf7, 0xf7, 0xf7);
+    canvas
+}
+
+/// A page with text, a rounded button with a border, translucent overlap, and a row of tiles, in logical units.
+fn page(canvas: &mut Canvas) {
+    let root = &mut canvas.root;
+    root.style.padding.base = 12;
+    root.style.gap = 8;
+
+    let title = root.add_child(Element::text("Hello, Pincel"));
+    title.style.font_size = Some(24);
+    title.style.font_weight = Some(700);
+
+    let button = root.add_child(Element::button(Orientation::Vertical));
+    button.style.padding.x = Some(14);
+    button.style.padding.y = Some(8);
+    button.style.background = hex(0x00, 0x60, 0xcb);
+    button.style.border_size.base = 2;
+    button.style.border_color = hex(0x9a, 0xc8, 0xff);
+    button.style.corner_radius = 8;
+    button.add_child(Element::text("Click me"));
+
+    let row = root.add_child(Element::stack(Orientation::Horizontal));
+    row.style.gap = 6;
+    for (i, color) in [hex(0xd9, 0x4f, 0x4f), hex(0x4f, 0xb0, 0x6a), hex(0xe0, 0xb0, 0x3a)].into_iter().enumerate() {
+        let tile = row.add_child(Element::stack(Orientation::Vertical));
+        tile.style.size.x = Some(40);
+        tile.style.size.y = Some(33);
+        tile.style.background = color;
+        tile.style.corner_radius = (i as u16 + 1) * 3;
+        tile.style.border_size.base = 1;
+        tile.style.border_color = hex(0xff, 0xff, 0xff);
+    }
+
+    let mono = root.add_child(Element::text("let scale = 1.25;"));
+    mono.style.font_family = Some(FontFamily::Mono);
+    mono.style.font_size = Some(14);
+}
+
+fn scene(scale: f32, snap: bool) -> Canvas {
+    let mut canvas = canvas_at(scale);
+    canvas.snap_scale = snap;
+    page(&mut canvas);
+    canvas
+}
+
+#[test]
+fn page_at_1x() {
+    golden().check("page_1x", scene(1.0, false).draw());
+}
+
+#[test]
+fn page_at_1_25x() {
+    golden().check("page_1_25x", scene(1.25, false).draw());
+}
+
+#[test]
+fn page_at_1_5x() {
+    golden().check("page_1_5x", scene(1.5, false).draw());
+}
+
+#[test]
+fn page_at_2x() {
+    golden().check("page_2x", scene(2.0, false).draw());
+}
+
+#[test]
+fn page_at_1_5x_snapped_to_1x() {
+    // Drawn at 1x on a 480x300 texture: more room, not a bigger page.
+    golden().check("page_1_5x_snapped", scene(1.5, true).draw());
+}
+
+#[test]
+fn pixel_font_at_whole_scales() {
+    let family = font::register_family_files(
+        "Golden Pixel Font",
+        [Some(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/JetBrainsMono-Bold.ttf")), None, None, None],
+    )
+    .expect("a font from the repository");
+    font::set_pixel_grid(family, 10);
+
+    for scale in [1.0f32, 2.0] {
+        let mut canvas = canvas_at(scale);
+        canvas.snap_scale = true;
+        let root = &mut canvas.root;
+        root.style.padding.base = 10;
+        root.style.gap = 6;
+        for (text, size) in [("PIXELS 10px", 10), ("Pixels 20px", 20), ("pix 30px", 30)] {
+            let line = root.add_child(Element::text(text));
+            line.style.font_family = Some(family);
+            line.style.font_size = Some(size);
+        }
+        golden().check(&format!("pixel_font_{scale}x"), canvas.draw());
+    }
+}
+
+#[test]
+fn hovered_and_pressed_state_styles_at_2x() {
+    use pincel_core::input::BUTTON_LEFT;
+    use pincel_core::testing::{move_mouse, press};
+
+    let build = || {
+        let mut canvas = canvas_at(2.0);
+        canvas.set_time(0.0);
+        canvas.root.style.padding.base = 12;
+        canvas.root.style.gap = 8;
+        for label in ["Normal", "Hovered", "Pressed"] {
+            let button = canvas.root.add_child(Element::button(Orientation::Vertical));
+            button.style.transition.duration = 0.0;
+            button.style.padding.base = 10;
+            button.style.background = hex(0x00, 0x60, 0xcb);
+            button.style.border_size.base = 1;
+            button.style.border_color = hex(0x9a, 0xc8, 0xff);
+            button.style.corner_radius = 8;
+            button.style.hover_background = None;
+            button.style.pressed_background = None;
+            for (key, value) in [("hover:border_width", "3"), ("hover:background", "#2282ed"), ("active:background", "#00498f"), ("hover:corner_radius", "14")] {
+                button.set_style(key, value).unwrap();
+            }
+            button.add_child(Element::text(label));
+        }
+        canvas.draw();
+        canvas
+    };
+    // Each state is its own render, with the cursor over the button that should show it.
+    let mut hovered = build();
+    let target = hovered.root.children[1].rect;
+    move_mouse(&mut hovered, (target.x + 10) as f32 * 2.0, (target.y + 10) as f32 * 2.0);
+    golden().check("states_hovered_2x", hovered.draw());
+
+    let mut pressed = build();
+    let target = pressed.root.children[2].rect;
+    move_mouse(&mut pressed, (target.x + 10) as f32 * 2.0, (target.y + 10) as f32 * 2.0);
+    press(&mut pressed, BUTTON_LEFT);
+    golden().check("states_pressed_2x", pressed.draw());
+}

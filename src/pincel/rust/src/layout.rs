@@ -434,6 +434,7 @@ fn emit_rich(rich: &RichLayout, x: i32, y: i32, text_style: &TextStyle, clip: Op
                     text: text.clone(),
                     font: style.font,
                     font_size: size,
+                    scale: 1.0,
                     color: style.color,
                     clip,
                     shadow,
@@ -689,6 +690,7 @@ fn layout_input(
         text: text.to_string(),
         font: key,
         font_size: size,
+        scale: 1.0,
         color,
         // Cut off at the edge of the box, and at whatever the box itself is cut off by.
         clip,
@@ -794,11 +796,13 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
     if let Some(shadow) = el.style.box_shadow.filter(BoxShadow::is_visible) {
         emit_shadow(&shadow, rect, radii, view.clip, out);
     }
-    if gradient.is_some() || el.background().a > 0.0 || (border.iter().any(|&b| b > 0) && el.border_color().a > 0.0) {
+    // The frame that is drawn can differ from the one layout reserved room for (a hover border), and is drawn inside.
+    let painted_border = el.painted_border(border);
+    if gradient.is_some() || el.background().a > 0.0 || (painted_border.iter().any(|&b| b > 0) && el.border_color().a > 0.0) {
         out.push(DrawCmd::Box {
             rect,
             background: el.background(),
-            border,
+            border: painted_border,
             border_color: el.border_color(),
             radii,
             gradient,
@@ -939,6 +943,7 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
                     text: line,
                     font: key,
                     font_size: size,
+                    scale: 1.0,
                     color: text_style.foreground,
                     clip: view.clip,
                     shadow: text_style.text_shadow.is_visible().then_some(text_style.text_shadow),
@@ -1306,8 +1311,8 @@ mod tests {
         plain.style.font_family = Some(FontFamily::Mono);
 
         let cmds = run(&mut root, WIDE, &mut fonts);
-        let bold_italic = FontKey { family: FontFamily::Sans, bold: true, italic: true };
-        let mono_italic = FontKey { family: FontFamily::Mono, bold: false, italic: true };
+        let bold_italic = FontKey { family: FontFamily::Sans, weight: 700, italic: true };
+        let mono_italic = FontKey { family: FontFamily::Mono, weight: 400, italic: true };
         assert_eq!(text_styles(&cmds).iter().map(|t| t.2).collect::<Vec<_>>(), vec![bold_italic, mono_italic]);
         assert!(cmds.iter().all(|c| !matches!(c, DrawCmd::Text { font_size, .. } if *font_size != 30)));
     }

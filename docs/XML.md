@@ -16,6 +16,7 @@ fails if the two disagree, so it can be trusted.
 - [How layout works](#how-layout-works)
 - [Attaching elements: anchors, insets and docking](#attaching-elements-anchors-insets-and-docking)
 - [Opacity, movement and effects](#opacity-movement-and-effects)
+- [States](#states)
 - [Animation](#animation)
 - [Errors](#errors)
 - [Performance](#performance)
@@ -110,8 +111,9 @@ And, directly inside `<Canvas>` (they are *definitions*, not elements, so they t
 | `<Theme>` | Base styles: `<Button .../>` styles every Button, and `<Class name="card" .../>` is a style an element opts into with `classes`. |
 | `<Animation name ...>` with `<Keyframe at ...>` | A keyframe animation an element plays with `animation`. |
 
-Element names are not case-sensitive; **attribute names are** (`fontSize`, not `fontsize`), which keeps keys like
-`padding:x` unambiguous.
+Element names are not case-sensitive. **Attribute names are exact** (`fontSize`, not `fontsize`), which keeps keys like
+`padding:x` unambiguous. The one exception is the style system's own properties (see [States](#states)), which are
+found however they are spelled: `border_width`, `border-width` and `borderWidth` are the same.
 
 `<Switch>` and `<Select>` (listed in earlier versions of the README) are not implemented yet.
 
@@ -150,6 +152,10 @@ A space between two spans is kept; at either end of the whole text it is dropped
 **Colors:** `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(255, 0, 0)`, `rgba(255, 0, 0, 0.5)` (alpha 0 to 1, or a
 percentage), `transparent`, and a few names (`black white red green lime blue yellow cyan magenta orange purple pink
 gray grey silver brown navy teal`). Alpha is straight (not premultiplied).
+
+**Sizes are in logical pixels.** The canvas scale (`Canvas::SetScale`, see [scale.md](scale.md)) turns them into the
+physical pixels that are drawn, so a 200 wide element is 200 wide at every display scale, and `GetRect()` and the
+boxes an editor reads are in the same units.
 
 **Numbers** are plain (`12`, `0.5`); a `px` after a length is allowed and means nothing more. **Times** are `0.3s`,
 `300ms`, or a bare number of seconds. **Fractions** are `0.5` or `50%`. **Angles** are degrees (`90` or `90deg`).
@@ -339,7 +345,7 @@ unless a child sets its own (or `inherit`s explicitly to undo a theme's).
 | `foreground` | color | `inherit` | every element | The text color, which everything inside the element inherits. `inherit` takes the parent's. |
 | `fontFamily` | text | `inherit` | every element | The font family: `sans`, `mono`, or the name of one registered with `font::register_family`. `inherit` takes the parent's. |
 | `fontSize` | px (0 or more) | `16` | every element | The size of the text in pixels. `inherit` takes the parent's. |
-| `fontWeight` | whole number | `400` | every element | How heavy the text is: a number from 100 to 900 or a word (thin, light, normal, medium, semibold, bold, black). Only a regular and a bold face are built in, so 600 and up is bold. `inherit` takes the parent's. |
+| `fontWeight` | whole number | `400` | every element | How heavy the text is: a number from 1 to 1000 or a word (thin 100, light 300, normal 400, medium 500, semibold 600, bold 700, black 900). A font family with several weights uses the closest one; the built-in Sans and Mono have a regular and a bold face, so 600 and up is bold in them. `inherit` takes the parent's. |
 | `fontStyle` | `normal`, `italic` | `inherit` | every element | Normal or italic text. `inherit` takes the parent's. |
 | `textAlign` | `left`, `center`, `right` | `inherit` | every element | Where each line of text sits in the room its element has (which only matters when that is more than the text needs). `inherit` takes the parent's. |
 | `textShadow` | `dx dy color` | `inherit` | every element | A hard-edged copy of the text behind it: `dx dy color`. `none` turns off one that is inherited, and `inherit` takes the parent's. |
@@ -398,6 +404,7 @@ unless a child sets its own (or `inherit`s explicitly to undo a theme's).
 
 | Attribute | Value | Default | Applies to | What it does |
 |---|---|---|---|---|
+| `cursor` | `default`, `pointer`, `text`, `grab`, `grabbing`, `not-allowed`, `crosshair`, `ew-resize`, `ns-resize`, `nwse-resize`, `nesw-resize`, `move`, `wait`, `none` | `auto` | every element | The mouse cursor over the element and what is inside it, unless something inside sets its own. By default it is an I-beam over an Input, and the arrow elsewhere; `auto` goes back to that. |
 | `pointerEvents` | `auto`, `none` | `auto` | every element | `none` lets the mouse go straight through the element to what is under it (what is inside it can still be clicked), which is how a full-screen HUD leaves the game clickable. |
 <!-- END GENERATED REFERENCE -->
 
@@ -602,6 +609,29 @@ place of the `background` (which, and `background:hover`, is ignored while there
 follows the rounded corners. Colors are mixed as premultiplied colors, so `gradient="#ff0000 transparent"` fades to
 nothing without going gray. The gradient is drawn per pixel only for the elements that have one.
 
+## States
+
+A property can be made conditional on what the user is doing to the element: `hover` (the cursor is over it or something in
+it), `active` (also `pressed`: the left button is down on it) and `focus` (it has keyboard focus). Put the state before or
+after the property, in either order, and combine several:
+
+```xml
+<Button background="#0060cb" borderWidth="1" borderColor="#9ac8ff" transition="0.15s"
+        hover:background="#2282ed" active:background="#00498f" borderWidth:hover="3"
+        hover:opacity="0.9" hover:translateY="-1" hover:focus:borderColor="#ffffff"/>
+```
+
+The properties that can depend on a state are `background`, `borderColor`, `foreground`, `cornerRadius`, `borderWidth`,
+`padding`, `margin`, `gap`, `width`, `height`, `fontSize`, `fontWeight`, `opacity`, `translateX` and `translateY`. They fade
+with the element's `transition` (`width` and `height` change at once). A rule that needs more states beats one that needs
+fewer, and among equals the later one wins; `unset` removes a property from a state's rule.
+
+Colors, radius, border width, opacity and translation are *paint-only*: they never move anything. (A border always draws
+inside the box, over the padding, so a border that grows on hover moves nothing.) The others change layout while they
+change. Everything here is also how `SetStyle("hover:border_width", "3")` works from code; the full rules are in
+[state-styles.md](state-styles.md). The older `background:hover` and `background:pressed` are kept, and are the same as
+`hover:background` and `active:background`.
+
 ## Animation
 
 ### Transitions
@@ -715,7 +745,9 @@ An idle frame costs the same as before, since none of the new features do any wo
 
 ## Setting things from code
 
-Everything a layout can say can be set from code with the same parser:
+Everything a layout can say can be set from code with the same parser. `Set` takes attribute names as written in a
+layout, and `SetStyle` takes the style system's spelling with states (`hover:border_width`); each accepts the other's
+keys, so they are two doors to the same room:
 
 ```cpp
 auto card = canvas->Find("card");
@@ -903,9 +935,11 @@ rules into one, and renumbers nothing: what the editor writes is what loads.
 - Opacity is applied to each thing drawn, not to the finished group (see [Opacity, movement and effects](#opacity-movement-and-effects)).
 - `transition` doesn't cover sizes, shadows or gradients; keyframes don't animate them either, and there is no
   `scale` or `rotate`.
-- Only `background` has `:hover` and `:pressed` forms; other properties change through code or an animation.
+- States (`hover:`, `active:`, `focus:`) exist for the properties listed under [States](#states), not for everything (not
+  shadows, gradients, anchors or text alignment yet). Other changes come from code or an animation.
 - Anchors target siblings, `parent` and `screen`, not an element elsewhere in the tree.
-- Only a regular and a bold face are built in, so `fontWeight` is bold from 600 up.
+- The built-in Sans and Mono have a regular and a bold face, so `fontWeight` is bold from 600 up in them. Families you load
+  can have any number of weights (see `docs/fonts.md`), and the closest weight is used.
 - Gradients have two colors and are linear.
 - Texture-based drawing (`Canvas::Draw`) draws every pixel on the CPU; for big canvases use the GPU path
   (`BuildDrawData`), which carries everything above.

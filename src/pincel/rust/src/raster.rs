@@ -1,8 +1,8 @@
 //! Software rasterizer. Draws `DrawCmd`s into a `Texture`.
 
-use crate::draw_cmd::{DrawCmd, Rect};
+use crate::draw_cmd::{text_px, DrawCmd, Rect};
 use crate::element::Image;
-use crate::font::{FontKey, Fonts};
+use crate::font::{glyph_origin, FontKey, Fonts};
 use crate::style::{Color, Gradient, ImageFilter, TextShadow};
 
 /// RGBA8 pixels, 4 bytes each, rows tightly packed with row 0 at the top.
@@ -113,13 +113,14 @@ impl Texture {
                         self.draw_box(rect, *background, *border, *border_color, *radii, gradient.as_ref(), clip);
                     }
                 }
-                DrawCmd::Text { x, y, text, font, font_size, color, clip, shadow } => {
+                DrawCmd::Text { x, y, text, font, font_size, scale, color, clip, shadow } => {
                     let y = y + dy;
+                    let px = text_px(*font_size, *scale);
                     // A shadow reaches past the line's box by its offset, so it can still be on screen when the line isn't.
                     let reach = shadow.map_or(0, |s| s.offset_y.abs());
-                    if !off_screen(y - reach, fonts.line_metrics(*font, *font_size).height + 2 * reach) {
+                    if !off_screen(y - reach, fonts.line_metrics_px(*font, px).height + 2 * reach) {
                         let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
-                        self.draw_text(fonts, *x, y, text, *font, *font_size, *color, clip, *shadow);
+                        self.draw_text(fonts, *x, y, text, *font, px, *color, clip, *shadow);
                     }
                 }
                 DrawCmd::Image { rect, image, radii, opacity, filter, clip } => {
@@ -255,9 +256,9 @@ impl Texture {
     /// Nothing is drawn outside `clip`, if there is one.
     /// A shadow, if there is one, is drawn first: the same glyphs moved by its offset, in its color.
     #[allow(clippy::too_many_arguments)]
-    fn draw_text(&mut self, fonts: &mut Fonts, x: i32, y: i32, text: &str, font: FontKey, font_size: u16, color: Color, clip: Option<Rect>, shadow: Option<TextShadow>) {
-        let baseline = y + fonts.line_metrics(font, font_size).ascent;
-        let (placed, _) = fonts.place(font, font_size, text);
+    fn draw_text(&mut self, fonts: &mut Fonts, x: i32, y: i32, text: &str, font: FontKey, px: f32, color: Color, clip: Option<Rect>, shadow: Option<TextShadow>) {
+        let baseline = y + fonts.line_metrics_px(font, px).ascent;
+        let (placed, _) = fonts.place_px(font, px, text);
 
         // The pixels that can be drawn on: the texture, or the part of it inside the clip.
         let texture_rect = Rect { x: 0, y: 0, w: self.width as i32, h: self.height as i32 };
@@ -266,22 +267,20 @@ impl Texture {
 
         if let Some(shadow) = shadow.filter(TextShadow::is_visible) {
             let shadow_color = Color { a: shadow.color.a * color.a, ..shadow.color };
-            self.blit_glyphs(fonts, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, font_size, shadow_color, area);
+            self.blit_glyphs(fonts, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, px, shadow_color, area);
         }
-        self.blit_glyphs(fonts, &placed, x, baseline, font, font_size, color, area);
+        self.blit_glyphs(fonts, &placed, x, baseline, font, px, color, area);
     }
 
     /// Draws already-positioned glyphs, with the line starting at `x` and sitting on `baseline`, only inside `area`.
     #[allow(clippy::too_many_arguments)]
-    fn blit_glyphs(&mut self, fonts: &mut Fonts, placed: &[(char, f32)], x: i32, baseline: i32, font: FontKey, font_size: u16, color: Color, area: Rect) {
+    fn blit_glyphs(&mut self, fonts: &mut Fonts, placed: &[(char, f32)], x: i32, baseline: i32, font: FontKey, px: f32, color: Color, area: Rect) {
         let (min_x, min_y, max_x, max_y) = (area.x, area.y, area.x + area.w, area.y + area.h);
 
         for &(c, pen) in placed {
-            // Glyphs are rasterized for a whole-pixel origin, so each is snapped there. The pen itself keeps its
-            // fraction, so spacing doesn't drift.
-            let glyph = fonts.glyph(font, c, font_size);
-            let left = (x as f32 + pen).round() as i32 + glyph.left;
-            let top = baseline - glyph.bottom - glyph.height as i32;
+            // Glyphs are rasterized for a whole-pixel origin, so each is snapped there (see `glyph_origin`).
+            let glyph = fonts.glyph_px(font, c, px);
+            let (left, top) = glyph_origin(x, pen, baseline, &glyph);
 
             for row in 0..glyph.height as i32 {
                 let py = top + row;
@@ -391,10 +390,11 @@ pub fn cmd_bounds(cmd: &DrawCmd, dy: i32, fonts: &mut Fonts) -> Rect {
     match cmd {
         DrawCmd::Box { rect, clip, .. } => limit(moved(*rect), clip),
         DrawCmd::Image { rect, clip, .. } => limit(moved(*rect), clip),
-        DrawCmd::Text { x, y, text, font, font_size, clip, shadow, .. } => {
-            let width = fonts.text_width(*font, *font_size, text).ceil() as i32;
-            let height = fonts.line_metrics(*font, *font_size).height;
-            let pad = i32::from(*font_size) / 2 + 2;
+        DrawCmd::Text { x, y, text, font, font_size, scale, clip, shadow, .. } => {
+            let px = text_px(*font_size, *scale);
+            let width = fonts.text_width_px(*font, px, text).ceil() as i32;
+            let height = fonts.line_metrics_px(*font, px).height;
+            let pad = (px / 2.0).ceil() as i32 + 2;
             let (shadow_x, shadow_y) = shadow.map_or((0, 0), |s| (s.offset_x, s.offset_y));
             let (x0, x1) = ((*x).min(*x + shadow_x) - pad, (*x).max(*x + shadow_x) + width + pad);
             let (y0, y1) = ((*y).min(*y + shadow_y) - pad, (*y).max(*y + shadow_y) + height + pad);
@@ -756,7 +756,7 @@ mod tests {
 
     fn drawn_text(shadow: Option<TextShadow>, color: Color) -> Texture {
         let mut t = white(60, 40);
-        let cmd = DrawCmd::Text { x: 10, y: 8, text: "I".into(), font: FontKey::regular(FontFamily::Mono), font_size: 24, color, clip: None, shadow };
+        let cmd = DrawCmd::Text { x: 10, y: 8, text: "I".into(), font: FontKey::regular(FontFamily::Mono), font_size: 24, scale: 1.0, color, clip: None, shadow };
         run(&mut t, &[cmd]);
         t
     }
@@ -804,7 +804,7 @@ mod tests {
         let mut t = white(60, 40);
         let shadow = Some(TextShadow { color: RED, offset_x: 20, offset_y: 0 });
         let clip = Some(Rect { x: 0, y: 0, w: 22, h: 40 });
-        let cmd = DrawCmd::Text { x: 10, y: 8, text: "I".into(), font: FontKey::regular(FontFamily::Mono), font_size: 24, color: BLUE, clip, shadow };
+        let cmd = DrawCmd::Text { x: 10, y: 8, text: "I".into(), font: FontKey::regular(FontFamily::Mono), font_size: 24, scale: 1.0, color: BLUE, clip, shadow };
         run(&mut t, &[cmd]);
         assert!(ink_columns(&t).iter().all(|&x| x < 22));
     }
@@ -889,7 +889,7 @@ mod tests {
         let mono = FontKey::regular(FontFamily::Mono);
         let clip = Rect { x: 10, y: 0, w: 12, h: 40 };
         let mut t = white(120, 40);
-        let cmd = DrawCmd::Text { x: 4, y: 4, text: "WWWWWWWW".into(), font: mono, font_size: 20, color: BLUE, clip: Some(clip), shadow: None };
+        let cmd = DrawCmd::Text { x: 4, y: 4, text: "WWWWWWWW".into(), font: mono, font_size: 20, scale: 1.0, color: BLUE, clip: Some(clip), shadow: None };
         t.execute(&[cmd], 0, &mut fonts);
         let inked = |x: u32| (0..40).any(|y| pixel(&t, x, y) != WHITE);
         assert!((10..22).any(inked), "ink inside the clip");
@@ -905,7 +905,7 @@ mod tests {
     }
 
     fn text_cmd(family: FontFamily, text: &str) -> DrawCmd {
-        DrawCmd::Text { x: 10, y: 10, text: text.into(), font: FontKey::regular(family), font_size: 16, color: BLUE, clip: None, shadow: None }
+        DrawCmd::Text { x: 10, y: 10, text: text.into(), font: FontKey::regular(family), font_size: 16, scale: 1.0, color: BLUE, clip: None, shadow: None }
     }
 
     #[test]
@@ -942,7 +942,7 @@ mod tests {
     /// The darkness of everything drawn, as the sum of how far each pixel is from white.
     fn ink(font: FontKey) -> (u32, Vec<u8>) {
         let mut t = white(120, 40);
-        let cmd = DrawCmd::Text { x: 4, y: 4, text: "Hamburg".into(), font, font_size: 24, color: BLUE, clip: None, shadow: None };
+        let cmd = DrawCmd::Text { x: 4, y: 4, text: "Hamburg".into(), font, font_size: 24, scale: 1.0, color: BLUE, clip: None, shadow: None };
         t.execute(&[cmd], 0, &mut Fonts::new());
         let total = t.data.chunks_exact(4).map(|p| 255 - u32::from(p[0])).sum();
         (total, t.data)
@@ -951,7 +951,7 @@ mod tests {
     #[test]
     fn bold_text_has_more_ink_than_regular() {
         let regular = FontKey::regular(FontFamily::Sans);
-        let bold = FontKey { bold: true, ..regular };
+        let bold = FontKey::bold(FontFamily::Sans);
         assert!(ink(bold).0 > ink(regular).0 * 11 / 10, "bold strokes are noticeably heavier");
     }
 
