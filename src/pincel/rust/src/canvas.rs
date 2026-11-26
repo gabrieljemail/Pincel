@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::path::Path;
 
 use crate::clipboard::Clipboard;
 use crate::dirty;
@@ -7,6 +8,7 @@ use crate::element::{Element, Orientation};
 use crate::font::{FontKey, Fonts};
 use crate::input::{Input, UpdateCtx, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 use crate::layout::{layout, outer_size, View};
+use crate::markup::{self, Diagnostic, LoadError, Page};
 use crate::raster::{cmd_bounds, Texture};
 use crate::registry;
 use crate::style::{Color, Overflow, PointerEvents, Position, TextShadow, TextStyle};
@@ -156,6 +158,49 @@ impl Canvas {
         }
     }
 
+    /// Replaces everything in the canvas with the layout in `xml` (see `docs/XML.md`). `base_dir` is what an image's
+    /// `src` is relative to. If the layout has any mistake, nothing is changed and every mistake is returned, with
+    /// its line and column; otherwise the canvas has exactly what the file describes, and the animations it defines
+    /// are available by name. Elements from before are gone, so ids and handles to them stop working.
+    pub fn load_xml(&mut self, xml: &str, base_dir: &Path) -> Result<(), LoadError> {
+        let page = markup::load(xml, base_dir, None)?;
+        self.install(page);
+        Ok(())
+    }
+
+    /// [`Canvas::load_xml`] for a file. Images are found relative to the file.
+    pub fn load_xml_file(&mut self, path: &Path) -> Result<(), LoadError> {
+        let name = path.to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(path).map_err(|e| LoadError {
+            file: Some(name.clone()),
+            diagnostics: vec![Diagnostic { line: 0, column: 0, message: format!("can't read the file: {e}") }],
+        })?;
+        let page = markup::load(&source, path.parent().unwrap_or(Path::new(".")), Some(&name))?;
+        self.install(page);
+        Ok(())
+    }
+
+    /// Puts a loaded page in place of what the canvas holds.
+    fn install(&mut self, mut page: Page) {
+        for keyframes in &page.animations {
+            crate::anim::define(keyframes.clone());
+        }
+        self.root.clear_children();
+        // The root keeps its identity (its id, and the canvas's pointer to it), and takes the page root's look.
+        self.root.style = page.root.style;
+        self.root.kind = std::mem::replace(&mut page.root.kind, crate::element::ElementKind::Stack(Orientation::Vertical));
+        self.root.animation = page.root.animation.take();
+        self.root.anim_started = None;
+        self.root.shown = None;
+        for child in std::mem::take(&mut page.root.children) {
+            self.root.add_child(*child);
+        }
+        if let Some(background) = page.background {
+            self.background = background;
+        }
+        dirty::invalidate();
+    }
+
     /// Whether the cursor is over something that takes the mouse (as of the last draw), or a press that began on
     /// something is still being held. While it is, a click or drag belongs to the canvas, so the host shouldn't also
     /// act on it. Over empty canvas, or an element with `pointer_events` of `None`, it is false and the host can have the
@@ -204,7 +249,7 @@ impl Canvas {
     fn prepare_draw(&mut self) -> bool {
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
-        let (colors_changed, moving) = advance_colors(&mut self.root, now);
+        let (colors_changed, moving) = advance_colors(&mut self.root, now, true);
         self.animating = moving;
         // The wheel goes to a scrolling element under the mouse first, and only what it leaves goes to the page, which
         // takes it anywhere the cursor is in the canvas (not only over an element) if it has something to scroll.
@@ -227,7 +272,7 @@ impl Canvas {
 
         // What the mouse did to each element this draw (hovered, pressed) decides its color, so take the colors again
         // now, or a hover would only show on the draw after the one that saw the mouse.
-        let (colors_changed, moving) = advance_colors(&mut self.root, now);
+        let (colors_changed, moving) = advance_colors(&mut self.root, now, true);
         self.animating = moving;
 
         // An element that changed itself while reacting to input, or whose color just moved, needs the layout redone
@@ -557,11 +602,13 @@ fn push_glyph_quads(
     }
 }
 
-/// Updates the colors every element is showing. Returns whether any changed, and whether any is still fading.
-fn advance_colors(el: &mut Element, now: f64) -> (bool, bool) {
-    let (mut changed, mut moving) = el.advance(now);
+/// Updates what every element is showing (colors, opacity, position, animations). Returns whether any changed, and
+/// whether any is still on its way. `shown_above` is whether everything `el` is inside is shown.
+fn advance_colors(el: &mut Element, now: f64, shown_above: bool) -> (bool, bool) {
+    let (mut changed, mut moving) = el.advance(now, shown_above);
+    let shown = shown_above && el.style.visible;
     for child in &mut el.children {
-        let (child_changed, child_moving) = advance_colors(child, now);
+        let (child_changed, child_moving) = advance_colors(child, now, shown);
         changed |= child_changed;
         moving |= child_moving;
     }
@@ -2124,4 +2171,215 @@ mod tests {
         canvas.draw();
         assert_eq!(canvas.root.children[0].background(), Color::TRANSPARENT);
     }
+
+    // ---- Opacity, movement and keyframe animations.
+
+    fn box_alpha(canvas: &Canvas) -> f32 {
+        box_background(canvas).a
+    }
+
+    #[test]
+    fn opacity_fades_with_the_transition_and_everything_inside_follows() {
+        let mut canvas = canvas_with_fading_box();
+        canvas.draw();
+        crate::dirty::set(&mut canvas.root.children[0].style.opacity, 0.0);
+        canvas.draw();
+        assert_eq!(box_alpha(&canvas), 1.0);
+        canvas.set_time(0.5);
+        canvas.draw();
+        assert!((box_alpha(&canvas) - 0.5).abs() < 1e-3);
+        assert!((text_color(&canvas).a - 0.5).abs() < 1e-3, "the text in the box fades with it");
+        assert!(canvas.is_animating());
+        canvas.set_time(1.0);
+        canvas.draw();
+        assert!(!canvas.is_animating());
+        assert_eq!(canvas.root.children[0].opacity(), 0.0);
+    }
+
+    #[test]
+    fn a_transparent_element_is_still_there_for_the_mouse() {
+        let mut canvas = canvas_with_fading_box();
+        canvas.root.children[0].style.opacity = 0.0;
+        mouse(&mut canvas, 5.0, 5.0, 0, 0.0);
+        canvas.draw();
+        assert!(canvas.root.children[0].interaction.hovered);
+    }
+
+    #[test]
+    fn a_moved_element_is_hit_where_it_is_drawn() {
+        let mut canvas = canvas_with_fading_box();
+        canvas.root.children[0].style.translate_x = 50.0;
+        mouse(&mut canvas, 5.0, 5.0, 0, 0.0);
+        canvas.draw();
+        assert!(!canvas.root.children[0].interaction.hovered, "nothing is where it was");
+        mouse(&mut canvas, 55.0, 5.0, 0, 0.0);
+        canvas.draw();
+        assert!(canvas.root.children[0].interaction.hovered);
+    }
+
+    fn fade_up() -> crate::anim::Animation {
+        use crate::anim::{AnimProps, Animation, Keyframe, Keyframes, Timing};
+        use crate::style::Easing;
+        let frames = vec![
+            Keyframe { at: 0.0, props: AnimProps { opacity: Some(0.0), translate_y: Some(20.0), ..AnimProps::default() } },
+            Keyframe { at: 1.0, props: AnimProps { opacity: Some(1.0), translate_y: Some(0.0), ..AnimProps::default() } },
+        ];
+        Animation::new(std::sync::Arc::new(Keyframes::new("fade-up", frames, Timing { duration: 2.0, easing: Easing::Linear, ..Timing::default() })))
+    }
+
+    fn box_top(canvas: &Canvas) -> i32 {
+        canvas.cmds.iter().find_map(|c| match c { DrawCmd::Box { rect, .. } => Some(rect.y), _ => None }).unwrap()
+    }
+
+    #[test]
+    fn an_animation_plays_when_the_element_first_appears_and_then_lets_go() {
+        let mut canvas = canvas_with_fading_box();
+        canvas.root.children[0].style.transition = crate::anim::Transition::default();
+        canvas.root.children[0].animation = Some(fade_up());
+        canvas.draw(); // Shown for the first time at t = 0.
+        assert_eq!(box_alpha(&canvas), 0.0);
+        assert_eq!(box_top(&canvas), 20);
+        assert!(canvas.is_animating());
+
+        canvas.set_time(1.0);
+        canvas.draw();
+        assert!((box_alpha(&canvas) - 0.5).abs() < 1e-3);
+        assert_eq!(box_top(&canvas), 10);
+
+        canvas.set_time(2.5);
+        canvas.draw();
+        assert_eq!((box_alpha(&canvas), box_top(&canvas)), (1.0, 0), "it ended, so the element is as styled again");
+        assert!(!canvas.is_animating());
+    }
+
+    #[test]
+    fn an_animation_starts_over_each_time_the_element_is_shown_again() {
+        let mut canvas = canvas_with_fading_box();
+        canvas.root.children[0].style.transition = crate::anim::Transition::default();
+        canvas.root.children[0].animation = Some(fade_up());
+        canvas.draw();
+        canvas.set_time(3.0);
+        canvas.draw();
+        assert!(!canvas.is_animating());
+
+        crate::dirty::set(&mut canvas.root.children[0].style.visible, false);
+        canvas.set_time(4.0);
+        canvas.draw();
+        assert!(!canvas.is_animating(), "nothing plays while it is hidden");
+
+        crate::dirty::set(&mut canvas.root.children[0].style.visible, true);
+        canvas.draw();
+        assert_eq!(box_alpha(&canvas), 0.0, "back from the start");
+        canvas.set_time(5.0);
+        canvas.draw();
+        assert!((box_alpha(&canvas) - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn an_animation_in_a_hidden_parent_waits_for_the_parent() {
+        let mut canvas = canvas_with_fading_box();
+        let parent = &mut canvas.root.children[0];
+        parent.style.visible = false;
+        parent.children[0].animation = Some(fade_up());
+        canvas.draw();
+        assert!(!canvas.is_animating());
+        crate::dirty::set(&mut canvas.root.children[0].style.visible, true);
+        canvas.set_time(1.0);
+        canvas.draw();
+        assert!(canvas.is_animating(), "it begins when the parent is shown");
+    }
+
+    #[test]
+    fn restarting_an_animation_plays_it_again() {
+        let mut canvas = canvas_with_fading_box();
+        canvas.root.children[0].animation = Some(fade_up());
+        canvas.draw();
+        canvas.set_time(5.0);
+        canvas.draw();
+        assert!(!canvas.is_animating());
+        canvas.root.children[0].restart_animation();
+        canvas.draw();
+        assert!(canvas.is_animating());
+    }
+
+    #[test]
+    fn an_animation_that_runs_for_ever_keeps_the_canvas_animating() {
+        let mut canvas = canvas_with_fading_box();
+        let mut forever = fade_up();
+        forever.timing.iterations = f32::INFINITY;
+        canvas.root.children[0].animation = Some(forever);
+        for t in [0.0, 10.0, 1000.0] {
+            canvas.set_time(t);
+            canvas.draw();
+            assert!(canvas.is_animating());
+        }
+    }
+
+    #[test]
+    fn an_animation_can_change_a_color_and_the_text_color_it_passes_down() {
+        use crate::anim::{AnimProps, Animation, FillMode, Keyframe, Keyframes, Timing};
+        let frames = vec![Keyframe { at: 1.0, props: AnimProps { background: Some(BLUE), foreground: Some(BLUE), ..AnimProps::default() } }];
+        let timing = Timing { duration: 1.0, easing: crate::style::Easing::Linear, fill: FillMode::Forwards, ..Timing::default() };
+        let mut canvas = canvas_with_fading_box();
+        canvas.root.children[0].style.transition = crate::anim::Transition::default();
+        canvas.root.children[0].animation = Some(Animation::new(std::sync::Arc::new(Keyframes::new("blue", frames, timing))));
+        canvas.draw();
+        canvas.set_time(2.0);
+        canvas.draw();
+        assert_eq!(box_background(&canvas), BLUE);
+        assert_eq!(text_color(&canvas), BLUE);
+    }
+
+    #[test]
+    fn anchored_elements_are_placed_in_the_whole_pipeline() {
+        use crate::anchor::{Anchor, Side, Target};
+        let mut canvas = Canvas::new();
+        canvas.width = 200;
+        canvas.height = 100;
+        let panel = canvas.root.add_child(Element::stack(Orientation::Vertical));
+        panel.style.position = Position::Fixed;
+        panel.style.size.x = Some(50);
+        panel.style.size.y = Some(40);
+        panel.style.background = Color::WHITE;
+        panel.anchors.x.end = Some(Anchor { target: Target::Screen, side: Side::End });
+        panel.anchors.y.end = Some(Anchor { target: Target::Screen, side: Side::End });
+        canvas.draw();
+        assert_eq!(canvas.root.children[0].rect, Rect { x: 150, y: 60, w: 50, h: 40 });
+
+        canvas.height = 300;
+        canvas.draw();
+        assert_eq!(canvas.root.children[0].rect, Rect { x: 150, y: 260, w: 50, h: 40 }, "it follows the screen's edge when the canvas grows");
+    }
+
+    #[test]
+    fn the_measurement_cache_changes_speed_and_nothing_else() {
+        // The showcase page uses wrapping text, percentages, weights, anchors, fixed elements, shadows and animation.
+        let xml = include_str!("../examples/layouts/showcase.xml");
+        for (width, height) in [(320, 240), (640, 480), (1000, 700), (97, 50)] {
+            let mut canvas = Canvas::new();
+            canvas.width = width;
+            canvas.height = height;
+            canvas.load_xml(xml, Path::new(".")).unwrap();
+            canvas.set_time(0.2);
+            canvas.draw();
+            let (cached, cached_fixed) = (canvas.cmds.clone(), canvas.fixed_cmds.clone());
+            let cached_rects = rects_of(&canvas.root);
+
+            canvas.fonts.set_measure_cache(false);
+            crate::dirty::invalidate();
+            canvas.set_time(0.2);
+            canvas.draw();
+            assert!(canvas.cmds == cached && canvas.fixed_cmds == cached_fixed, "{width}x{height}: the commands differ");
+            assert_eq!(rects_of(&canvas.root), cached_rects, "{width}x{height}: the element boxes differ");
+        }
+    }
+
+    fn rects_of(el: &Element) -> Vec<Rect> {
+        let mut out = vec![el.rect];
+        for child in &el.children {
+            out.extend(rects_of(child));
+        }
+        out
+    }
 }
+

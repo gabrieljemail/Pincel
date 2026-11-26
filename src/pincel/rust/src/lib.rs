@@ -49,6 +49,7 @@
 //! copy of the engine has its own element registry, fonts and flags, so pointers and ids from one mean nothing to
 //! the other. Pass pixels or draw commands across instead.
 
+pub mod anchor;
 pub mod anim;
 pub mod canvas;
 pub mod clipboard;
@@ -60,6 +61,7 @@ pub mod ffi;
 pub mod font;
 pub mod input;
 pub mod layout;
+pub mod markup;
 pub mod raster;
 pub mod rich;
 pub(crate) mod registry;

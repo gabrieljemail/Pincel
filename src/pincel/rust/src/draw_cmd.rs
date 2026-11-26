@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::element::Image;
 use crate::font::FontKey;
-use crate::style::{Color, ImageFilter, TextShadow};
+use crate::style::{Color, Gradient, ImageFilter, TextShadow};
 
 pub const DRAW_CMD_BOX: u32 = 0;
 pub const DRAW_CMD_TEXT: u32 = 1;
@@ -45,8 +45,10 @@ pub enum DrawCmd {
         /// `[top, right, bottom, left]` in pixels.
         border: [i32; 4],
         border_color: Color,
-        /// Corner radius in pixels, already clamped to fit the rect.
-        radius: i32,
+        /// Corner radii in pixels as `[top-left, top-right, bottom-right, bottom-left]`, already fitted to the rect.
+        radii: [i32; 4],
+        /// Fills the box in place of `background` (which is ignored) when set.
+        gradient: Option<Gradient>,
         /// If set, nothing is drawn outside this rect, such as the box of a scrolling container the element is in.
         clip: Option<Rect>,
     },
@@ -64,11 +66,13 @@ pub enum DrawCmd {
         /// `None` when there is no shadow, so there is nothing to check or draw.
         shadow: Option<TextShadow>,
     },
-    /// An image stretched to fill `rect`, with its corners rounded by `radius`.
+    /// An image stretched to fill `rect`, with its corners rounded by `radii` (ordered as for `Box`), drawn at `opacity`
+    /// (0.0 to 1.0) of its own alpha.
     Image {
         rect: Rect,
         image: Arc<Image>,
-        radius: i32,
+        radii: [i32; 4],
+        opacity: f32,
         filter: ImageFilter,
         clip: Option<Rect>,
     },
@@ -86,9 +90,18 @@ pub struct DrawCmdBox {
     pub background: Color,
     pub border: [i32; 4],
     pub border_color: Color,
+    /// The largest of `radii`, for a consumer that only draws one radius.
     pub radius: i32,
     pub has_clip: u8,
     pub clip: Rect,
+    /// `[top-left, top-right, bottom-right, bottom-left]`.
+    pub radii: [i32; 4],
+    /// When 1, the box is filled with a gradient from `gradient_from` to `gradient_to` instead of `background`.
+    pub has_gradient: u8,
+    pub gradient_from: Color,
+    pub gradient_to: Color,
+    /// CSS's angle in degrees: 0 runs bottom to top, 90 left to right, 180 top to bottom.
+    pub gradient_angle: f32,
 }
 
 #[repr(C)]
@@ -170,10 +183,14 @@ pub struct DrawCmdImage {
     pub image_height: u32,
     /// Identifies these pixels for a texture cache; see `element::Image::id`.
     pub image_id: u64,
+    /// The largest of `radii`, for a consumer that only draws one radius.
     pub radius: i32,
     pub filter: u8,
     pub has_clip: u8,
     pub clip: Rect,
+    pub radii: [i32; 4],
+    /// Multiplies the image's alpha, 0.0 to 1.0.
+    pub opacity: f32,
 }
 
 #[repr(C)]
@@ -219,17 +236,23 @@ fn clip_fields(clip: Option<Rect>, dy: i32) -> (u8, Rect) {
 impl DrawCmdFfi {
     pub fn from_command(command: &DrawCmd, dy: i32) -> DrawCmdFfi {
         let (kind, payload) = match command {
-            DrawCmd::Box { rect, background, border, border_color, radius, clip } => {
+            DrawCmd::Box { rect, background, border, border_color, radii, gradient, clip } => {
                 let (has_clip, clip) = clip_fields(*clip, dy);
+                let (has_gradient, from, to, angle) = gradient.map_or((0, Color::TRANSPARENT, Color::TRANSPARENT, 0.0), |g| (1, g.from, g.to, g.angle));
                 (DRAW_CMD_BOX, DrawCmdPayload {
                     box_cmd: DrawCmdBox {
                         rect: shifted(*rect, dy),
                         background: *background,
                         border: *border,
                         border_color: *border_color,
-                        radius: *radius,
+                        radius: radii.iter().copied().max().unwrap_or(0),
                         has_clip,
                         clip,
+                        radii: *radii,
+                        has_gradient,
+                        gradient_from: from,
+                        gradient_to: to,
+                        gradient_angle: angle,
                     },
                 })
             }
@@ -270,7 +293,7 @@ impl DrawCmdFfi {
                     },
                 })
             }
-            DrawCmd::Image { rect, image, radius, filter, clip } => {
+            DrawCmd::Image { rect, image, radii, opacity, filter, clip } => {
                 let (has_clip, clip) = clip_fields(*clip, dy);
                 (DRAW_CMD_IMAGE, DrawCmdPayload {
                     image_cmd: DrawCmdImage {
@@ -280,14 +303,30 @@ impl DrawCmdFfi {
                         image_width: image.width,
                         image_height: image.height,
                         image_id: image.id,
-                        radius: *radius,
+                        radius: radii.iter().copied().max().unwrap_or(0),
                         filter: *filter as u8,
                         has_clip,
                         clip,
+                        radii: *radii,
+                        opacity: *opacity,
                     },
                 })
             }
         };
         DrawCmdFfi { kind, payload }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_payload_is_no_bigger_than_its_biggest_member() {
+        // Fields added to the box and image commands must not change how far apart commands are in the array a host
+        // reads, or a host built against the older layout would read the wrong commands.
+        assert_eq!(std::mem::size_of::<DrawCmdPayload>(), std::mem::size_of::<DrawCmdText>());
+        assert!(std::mem::size_of::<DrawCmdBox>() <= std::mem::size_of::<DrawCmdText>());
+        assert!(std::mem::size_of::<DrawCmdImage>() <= std::mem::size_of::<DrawCmdText>());
     }
 }

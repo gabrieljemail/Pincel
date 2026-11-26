@@ -42,6 +42,15 @@ public:
 	/// The element with this id (see Element::SetId()), going down the tree in order. Nothing if there is none.
 	std::optional<Element> Find(const std::string& id) const;
 
+	/// Replaces everything in the canvas with the layout in an XML file (see docs/XML.md). Images are found relative to
+	/// the file. Returns false, changing nothing, if the file can't be read or has any mistake; Pincel::LastError() then
+	/// lists every mistake, one per line as `file:line:column: message`. On success the old elements are gone, so
+	/// handles to them (Element) become invalid; look elements up again with Find().
+	bool LoadFrom(const std::string& path);
+
+	/// The same, from XML in memory. `baseDir` is what an image's `src` is relative to ("" for the working directory).
+	bool LoadFromString(const std::string& xml, const std::string& baseDir = "");
+
 	/// The clock transitions run on, in seconds, which has to only go forward. Without it the canvas uses a clock of
 	/// its own, which is right for most programs. Give it your own to run transitions on game time, so they pause
 	/// when the game does.

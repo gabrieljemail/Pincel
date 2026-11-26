@@ -166,8 +166,29 @@ public:
 	/// Goes back to the plain background while hovered (or while pressed, the hover color).
 	Element& ClearHoverBackground();
 	Element& ClearPressedBackground();
-	/// Rounds the corners of the border box, and of an image's content box inside it. Clamped to half the shorter side.
+	/// Rounds the corners of the border box, and of an image's content box inside it. Where neighbouring corners would
+	/// overlap, all the radii are scaled down together, so a big one makes a pill or a circle. For a different radius on
+	/// each corner, use Set("cornerRadius", "12 12 0 0") or Set("cornerRadius:topLeft", "12").
 	Element& SetCornerRadius(std::uint16_t radius);
+
+	/// How opaque the element and everything in it is: 1 is as drawn, 0 is invisible (it still takes room and gets
+	/// input; use SetVisible() to remove it). It multiplies the alpha of everything drawn inside, and fades with
+	/// SetTransition(). Cheap enough to set every frame.
+	Element& SetOpacity(float opacity);
+
+	/// Moves the element, and what is in it, by (x, y) pixels when it is drawn, without changing the room it takes or
+	/// where its siblings go. The mouse follows it. Moves with SetTransition().
+	Element& SetTranslate(float x, float y);
+
+	/// Plays the element's keyframe animation (its "animation" attribute) again from the start. Does nothing if it has none.
+	void RestartAnimation();
+
+	/// Sets any style attribute from text, exactly as the same attribute in an XML layout would (see docs/XML.md):
+	/// `element.Set("padding", "8 12")`, `Set("anchor:left", "@sidebar.right")`, `Set("shadow", "0 4 12 #00000066")`,
+	/// `Set("animation", "pop 0.3s")`. Everything a layout can say can be set this way. Returns false, and sets
+	/// Pincel::LastError(), for an unknown attribute, a bad value, or one that doesn't apply to this kind of element.
+	/// `baseDir` is what an Image's `src` is relative to.
+	bool Set(const std::string& name, const std::string& value, const std::string& baseDir = "");
 
 	/// Makes the color properties (background, border color, and the text color if it is set) fade over `seconds`
 	/// when they are set to something else, instead of jumping. Changing one again halfway starts from the color that

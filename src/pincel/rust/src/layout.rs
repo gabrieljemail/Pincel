@@ -9,11 +9,12 @@
 //! They also take `inherited`, the text properties of the parent. An element resolves its own on top of those
 //! (see [`Style::text_style`]) and passes the result to its children.
 
+use crate::anchor::{placement_order, Anchors, Neighbours, Span};
 use crate::draw_cmd::{DrawCmd, Rect};
 use crate::element::{Element, ElementKind, Image, Orientation};
 use crate::font::{FontKey, Fonts, LineMetrics};
 use crate::rich::{layout_rich, RichLayout};
-use crate::style::{Color, Overflow, Position, TextStyle};
+use crate::style::{Align, BoxShadow, Color, Overflow, Position, Relative, TextStyle};
 use crate::text::wrap;
 use crate::text_input::InputKind;
 
@@ -45,6 +46,143 @@ const INPUT_MIN_CHARS: f32 = 12.0;
 
 fn px(values: [u16; 4]) -> [i32; 4] {
     values.map(i32::from)
+}
+
+/// Border-box sizes imposed on an element from outside, in place of what its own style asks for: by a stack that
+/// gives it a percentage or a share of the room left, or by the placement of an element stretched between two edges.
+/// A side that is `None` (or 0) is left to the style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fit {
+    pub w: Option<i32>,
+    pub h: Option<i32>,
+}
+
+/// The content box of a stack, as its children see it. `h` is `None` when the stack's height comes from its children,
+/// so there is no height for a percentage to be a share of.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    w: i32,
+    h: Option<i32>,
+}
+
+/// Limits `value` to `min` and `max` (a max of 0 means no limit). The minimum wins if they disagree.
+fn clamp_len(value: i32, min: u16, max: u16) -> i32 {
+    let limited = if max > 0 { value.min(i32::from(max)) } else { value };
+    limited.max(i32::from(min))
+}
+
+/// What a stack's child gets from the stack: a percentage of its room, or all of it across the stack. (Filling along
+/// the stack is a share of what is left over, which `layout` works out after seeing every child.)
+fn parent_fit(child: &Element, orientation: Orientation, room: Room) -> Fit {
+    let style = &child.style;
+    let margin = px(style.margin.resolve());
+    let axis = |relative: Relative, set: bool, room: Option<i32>, margins: i32, along: bool| {
+        if set {
+            return None;
+        }
+        let room = (room? - margins).max(0);
+        match relative {
+            Relative::Percent(p) if p.is_finite() => Some((p.max(0.0) * room as f32).round() as i32),
+            Relative::Fill if !along => Some(room),
+            _ => None,
+        }
+    };
+    let vertical = orientation == Orientation::Vertical;
+    Fit {
+        w: axis(style.relative_width, style.size.width() > 0, Some(room.w), margin[1] + margin[3], !vertical),
+        h: axis(style.relative_height, style.size.height() > 0, room.h, margin[0] + margin[2], vertical),
+    }
+}
+
+/// How much of a stack's spare room an element takes: its `weight`, or 1 for one that fills the stack lengthways.
+fn weight_of(child: &Element, orientation: Orientation) -> f32 {
+    let weight = child.style.weight;
+    let weight = if weight.is_finite() { weight.max(0.0) } else { 0.0 };
+    let horizontal = orientation == Orientation::Horizontal;
+    let own_length = if horizontal { child.style.size.width() } else { child.style.size.height() };
+    let fills = child.style.is_fill(horizontal) && own_length == 0;
+    if weight == 0.0 && fills { 1.0 } else { weight }
+}
+
+/// Scales corner radii down together until neighbouring corners fit on their side, as CSS does, so a huge radius
+/// makes a pill or a circle. Returns `[top-left, top-right, bottom-right, bottom-left]` in pixels.
+fn fit_radii(radii: [u16; 4], w: i32, h: i32) -> [i32; 4] {
+    let r = radii.map(i32::from);
+    let (w, h) = (w.max(0) as f32, h.max(0) as f32);
+    let mut scale = 1.0f32;
+    for (sum, len) in [(r[0] + r[1], w), (r[3] + r[2], w), (r[0] + r[3], h), (r[1] + r[2], h)] {
+        if sum > 0 {
+            scale = scale.min(len / sum as f32);
+        }
+    }
+    if scale >= 1.0 { r } else { r.map(|v| (v as f32 * scale).round() as i32) }
+}
+
+/// Multiplies the alpha of everything in `cmds` by `opacity`, which is how an element's opacity is applied to what it
+/// and the elements inside it have drawn. (A text shadow takes the text's alpha when it is drawn, so it fades too.)
+fn fade(cmds: &mut [DrawCmd], opacity: f32) {
+    let scale = |color: &mut Color| color.a *= opacity;
+    for cmd in cmds {
+        match cmd {
+            DrawCmd::Box { background, border_color, gradient, .. } => {
+                scale(background);
+                scale(border_color);
+                if let Some(gradient) = gradient {
+                    scale(&mut gradient.from);
+                    scale(&mut gradient.to);
+                }
+            }
+            DrawCmd::Text { color, .. } => scale(color),
+            DrawCmd::Image { opacity: own, .. } => *own *= opacity,
+        }
+    }
+}
+
+/// The complementary error function for `x >= 0` (Abramowitz and Stegun 7.1.26, good to about 1e-7).
+fn erfc(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t * (0.254_829_6 + t * (-0.284_496_72 + t * (1.421_413_8 + t * (-1.453_152 + t * 1.061_405_4))));
+    poly * (-x * x).exp()
+}
+
+/// Draws a soft shadow behind `rect` as nested translucent boxes, outermost first. The alpha each adds is chosen so
+/// that where they stack up the shadow is what a Gaussian blur of the box's edge would give: half its opacity at the edge,
+/// falling to nothing `blur` pixels out. Few boxes (at most 10) keep it cheap, and the steps are too small to see.
+fn emit_shadow(shadow: &BoxShadow, rect: Rect, radii: [i32; 4], clip: Option<Rect>, out: &mut Vec<DrawCmd>) {
+    let mut push = |expand: i32, alpha: f32| {
+        let (x, y) = (rect.x + shadow.offset_x - expand, rect.y + shadow.offset_y - expand);
+        let (w, h) = (rect.w + 2 * expand, rect.h + 2 * expand);
+        if w > 0 && h > 0 && alpha > 0.002 {
+            out.push(DrawCmd::Box {
+                rect: Rect { x, y, w, h },
+                background: Color { a: alpha.min(1.0), ..shadow.color },
+                border: [0; 4],
+                border_color: Color::TRANSPARENT,
+                radii: radii.map(|r| (r + expand).max(0)),
+                gradient: None,
+                clip,
+            });
+        }
+    };
+
+    let spread = i32::from(shadow.spread);
+    let blur = i32::from(shadow.blur);
+    if blur == 0 {
+        push(spread, shadow.color.a);
+        return;
+    }
+    let layers = ((blur + 1) / 2).clamp(2, 10);
+    let sigma = blur as f32 / 2.0;
+    let mut so_far = 0.0f32;
+    for j in 0..layers {
+        // This layer reaches `reach` pixels past the edge; what it adds is judged at the middle of the band it opens up.
+        let reach = blur as f32 * (layers - j) as f32 / layers as f32;
+        let middle = reach - blur as f32 / (2.0 * layers as f32);
+        let total = shadow.color.a * 0.5 * erfc(middle / (sigma * std::f32::consts::SQRT_2));
+        let alpha = 1.0 - (1.0 - total) / (1.0 - so_far).max(1e-4);
+        so_far = total;
+        push(spread + reach.round() as i32, alpha);
+    }
 }
 
 /// One row of an Input as it is drawn: characters `start..start + len` of the value.
@@ -150,15 +288,16 @@ fn image_size(image: &Image, explicit_w: i32, explicit_h: i32, content_avail: i3
 }
 
 /// How big a stack's children are all together, ignoring any size the stack has itself: the width and height of the
-/// content that is there to see. Only children in the flow count, and `content_avail` is the width they may use.
-fn stack_content_size(el: &Element, orientation: Orientation, content_avail: i32, text_style: &TextStyle, fonts: &mut Fonts) -> (i32, i32) {
+/// content that is there to see. Only children in the flow count, and `room` is the space they are given.
+fn stack_content_size(el: &Element, orientation: Orientation, room: Room, text_style: &TextStyle, fonts: &mut Fonts) -> (i32, i32) {
     let gap = i32::from(el.style.gap);
     let (mut along, mut across) = (0, 0);
-    for (i, child) in el.children.iter().filter(|c| c.style.visible && c.style.position == Position::Flow).enumerate() {
+    for (i, child) in el.children.iter().filter(|c| c.style.visible && !c.is_placed()).enumerate() {
         if i > 0 {
             along += gap;
         }
-        let (w, h) = outer_size(child, child_avail(orientation, content_avail, along), text_style, fonts);
+        let fit = parent_fit(child, orientation, room);
+        let (w, h) = outer_size_fit(child, child_avail(orientation, room.w, along), fit, text_style, fonts);
         let (main, cross) = match orientation {
             Orientation::Vertical => (h, w),
             Orientation::Horizontal => (w, h),
@@ -173,20 +312,52 @@ fn stack_content_size(el: &Element, orientation: Orientation, content_avail: i32
 }
 
 /// Size of the element's border box, given the width it may use (excluding its margin).
+#[cfg(test)]
 fn border_box_size(el: &Element, avail_w: i32, inherited: &TextStyle, fonts: &mut Fonts) -> (i32, i32) {
+    fonts.begin_pass();
+    border_box_size_fit(el, avail_w, Fit::default(), inherited, fonts)
+}
+
+/// [`border_box_size`] with sizes imposed by `fit` in place of the style's own. The answer is remembered for the rest of
+/// the layout pass, so measuring the same element at the same width again (which layout does at every level) is free.
+fn border_box_size_fit(el: &Element, avail_w: i32, fit: Fit, inherited: &TextStyle, fonts: &mut Fonts) -> (i32, i32) {
     let text_style = el.text_style(inherited);
-    let border = px(el.style.border_size.resolve());
-    let padding = px(el.style.padding.resolve());
+    let key = (el.uid, avail_w, fit.w.unwrap_or(-1), fit.h.unwrap_or(-1), font_key(&text_style), text_style.font_size);
+    if let Some(size) = fonts.measured(&key) {
+        return size;
+    }
+    let size = measure(el, avail_w, fit, &text_style, fonts);
+    fonts.remember(key, size);
+    size
+}
+
+fn measure(el: &Element, avail_w: i32, fit: Fit, text_style: &TextStyle, fonts: &mut Fonts) -> (i32, i32) {
+    let text_style = *text_style;
+    let style = &el.style;
+    let border = px(style.border_size.resolve());
+    let padding = px(style.padding.resolve());
     let chrome_w = border[1] + border[3] + padding[1] + padding[3];
     let chrome_h = border[0] + border[2] + padding[0] + padding[2];
 
-    let explicit_w = i32::from(el.style.size.width());
-    let explicit_h = i32::from(el.style.size.height());
-    let content_avail = (if explicit_w > 0 { explicit_w } else { avail_w } - chrome_w).max(0);
+    let limit = |v: i32, min: u16, max: u16| if v > 0 { clamp_len(v, min, max) } else { 0 };
+    let explicit_w = limit(fit.w.filter(|&w| w > 0).unwrap_or_else(|| i32::from(style.size.width())), style.min_width, style.max_width);
+    let explicit_h = limit(fit.h.filter(|&h| h > 0).unwrap_or_else(|| i32::from(style.size.height())), style.min_height, style.max_height);
+    // Text wraps to the room it has, which a maximum width cuts short.
+    let room_w = if explicit_w > 0 {
+        explicit_w
+    } else if style.max_width > 0 {
+        avail_w.min(i32::from(style.max_width))
+    } else {
+        avail_w
+    };
+    let content_avail = (room_w - chrome_w).max(0);
+    let room_h = (explicit_h > 0).then(|| (explicit_h - chrome_h).max(0));
 
     let (content_w, content_h) = match &el.kind {
         // Only children in the flow take room. Placed ones are laid out separately.
-        ElementKind::Stack(orientation) | ElementKind::Button(orientation) => stack_content_size(el, *orientation, content_avail, &text_style, fonts),
+        ElementKind::Stack(orientation) | ElementKind::Button(orientation) => {
+            stack_content_size(el, *orientation, Room { w: content_avail, h: room_h }, &text_style, fonts)
+        }
         ElementKind::Text(text) => {
             let (lines, metrics) = text_lines(text, &text_style, content_avail, fonts);
             let (key, size) = (font_key(&text_style), text_style.font_size);
@@ -224,13 +395,18 @@ fn border_box_size(el: &Element, avail_w: i32, inherited: &TextStyle, fonts: &mu
 
     let w = if explicit_w > 0 { explicit_w } else { content_w + chrome_w };
     let h = if explicit_h > 0 { explicit_h } else { content_h + chrome_h };
-    (w, h)
+    (clamp_len(w, style.min_width, style.max_width), clamp_len(h, style.min_height, style.max_height))
 }
 
 /// Size of the element including its margin, which is the space it takes up in its parent.
 pub fn outer_size(el: &Element, avail_w: i32, inherited: &TextStyle, fonts: &mut Fonts) -> (i32, i32) {
+    fonts.begin_pass();
+    outer_size_fit(el, avail_w, Fit::default(), inherited, fonts)
+}
+
+fn outer_size_fit(el: &Element, avail_w: i32, fit: Fit, inherited: &TextStyle, fonts: &mut Fonts) -> (i32, i32) {
     let margin = px(el.style.margin.resolve());
-    let (w, h) = border_box_size(el, (avail_w - margin[1] - margin[3]).max(0), inherited, fonts);
+    let (w, h) = border_box_size_fit(el, (avail_w - margin[1] - margin[3]).max(0), fit, inherited, fonts);
     (w + margin[1] + margin[3], h + margin[0] + margin[2])
 }
 
@@ -269,7 +445,8 @@ fn emit_rich(rich: &RichLayout, x: i32, y: i32, text_style: &TextStyle, clip: Op
                     background: style.color,
                     border: [0; 4],
                     border_color: Color::TRANSPARENT,
-                    radius: 0,
+                    radii: [0; 4],
+                    gradient: None,
                     clip,
                 });
             };
@@ -283,9 +460,65 @@ fn emit_rich(rich: &RichLayout, x: i32, y: i32, text_style: &TextStyle, clip: Op
     }
 }
 
-/// Lays out an element that is not in its parent's flow (`Absolute` or `Fixed`), against `container`
-/// (or the canvas, for `Fixed`). See [`Insets`](crate::style::Insets) for the rules.
-fn place_out_of_flow(el: &mut Element, container: Rect, inherited: &TextStyle, fonts: &mut Fonts, out: &mut Vec<DrawCmd>, view: &mut View) {
+/// The siblings of a placed element that its anchors can point at, as they were last laid out.
+struct Siblings {
+    items: Vec<(String, Rect)>,
+}
+
+impl Neighbours for Siblings {
+    fn rect_of(&self, id: &str) -> Option<Rect> {
+        self.items.iter().find(|(name, _)| name == id).map(|(_, rect)| *rect)
+    }
+}
+
+/// Where one axis of a placed element goes: what it is held against at each end (as coordinates), or the span it is
+/// centered in.
+struct AxisPlace {
+    start: Option<i32>,
+    end: Option<i32>,
+    center: Option<Span>,
+    /// Where it goes between the two when it has a size and both ends are held: 0.0 against the start.
+    bias: f32,
+}
+
+impl AxisPlace {
+    /// From `inset` values, which are measured in from the edges of `container`.
+    fn from_insets(start: Option<i32>, end: Option<i32>, center: bool, container: Span) -> AxisPlace {
+        AxisPlace {
+            start: start.filter(|_| !center).map(|v| container.start + v),
+            end: end.filter(|_| !center).map(|v| container.start + container.len - v),
+            center: center.then_some(container),
+            bias: 0.0,
+        }
+    }
+
+    /// The room between its ends, which is what its content may fill: the whole container where an end is free.
+    fn room(&self, container: Span, margins: i32) -> i32 {
+        let start = self.start.unwrap_or(container.start);
+        let end = self.end.unwrap_or(container.start + container.len);
+        (end - start - margins).max(0)
+    }
+
+    /// Where the element's start edge goes, for the element's `size` and margins (`m_start` and `m_end`).
+    fn position(&self, container: Span, size: i32, m_start: i32, m_end: i32) -> i32 {
+        if let Some(span) = self.center {
+            return span.start + (span.len - size - m_start - m_end) / 2 + m_start;
+        }
+        match (self.start, self.end) {
+            (Some(start), Some(end)) => {
+                let free = (end - m_end - size) - (start + m_start);
+                start + m_start + (free as f32 * self.bias).round() as i32
+            }
+            (Some(start), None) => start + m_start,
+            (None, Some(end)) => end - m_end - size,
+            (None, None) => container.start + m_start,
+        }
+    }
+}
+
+/// Lays out an element that is not in its parent's flow (`Absolute`, `Fixed` or anchored), against `container`
+/// (or the canvas, for `Fixed`). See [`Insets`](crate::style::Insets) and [`crate::anchor`] for the rules.
+fn place_out_of_flow(el: &mut Element, container: Rect, neighbours: &Siblings, inherited: &TextStyle, fonts: &mut Fonts, out: &mut Vec<DrawCmd>, view: &mut View) {
     let pinned = el.style.position == Position::Fixed && !view.in_fixed;
     let container = if pinned {
         view.uses_viewport = true;
@@ -293,62 +526,104 @@ fn place_out_of_flow(el: &mut Element, container: Rect, inherited: &TextStyle, f
     } else {
         container
     };
+    if el.anchors.uses_screen() {
+        view.uses_viewport = true;
+    }
 
     let inset = el.style.inset;
     let [margin_top, margin_right, margin_bottom, margin_left] = px(el.style.margin.resolve());
-    let (left, top) = (inset.left.filter(|_| !inset.center_x), inset.top.filter(|_| !inset.center_y));
-    let (right, bottom) = (inset.right.filter(|_| !inset.center_x), inset.bottom.filter(|_| !inset.center_y));
+    let (x_span, y_span) = (Span::of(container, true), Span::of(container, false));
+    let (screen_x, screen_y) = (Span::of(view.viewport, true), Span::of(view.viewport, false));
+
+    let axis = |anchors: &Anchors, x_axis: bool| -> AxisPlace {
+        let (own, container, screen) = if x_axis { (&anchors.x, x_span, screen_x) } else { (&anchors.y, y_span, screen_y) };
+        if own.is_empty() {
+            return if x_axis {
+                AxisPlace::from_insets(inset.left, inset.right, inset.center_x, container)
+            } else {
+                AxisPlace::from_insets(inset.top, inset.bottom, inset.center_y, container)
+            };
+        }
+        let resolved = own.resolve(x_axis, container, screen, neighbours);
+        AxisPlace { start: resolved.start, end: resolved.end, center: resolved.center, bias: own.bias() }
+    };
+    let (place_x, place_y) = (axis(&el.anchors, true), axis(&el.anchors, false));
 
     // The room the element has, which is what text in it wraps to.
-    let room_w = (container.w - left.unwrap_or(0) - right.unwrap_or(0) - margin_left - margin_right).max(0);
-    let room_h = (container.h - top.unwrap_or(0) - bottom.unwrap_or(0) - margin_top - margin_bottom).max(0);
-    let (mut w, mut h) = border_box_size(el, room_w, inherited, fonts);
+    let room_w = place_x.room(x_span, margin_left + margin_right);
+    let room_h = place_y.room(y_span, margin_top + margin_bottom);
 
-    // Both sides of an axis with no size on it: stretch between them. The size is set for the layout below
-    // and put back after, because it isn't something the user asked for.
-    let saved_size = el.style.size;
-    if el.style.size.width() == 0 && left.is_some() && right.is_some() {
-        w = room_w;
-        el.style.size.x = Some(w.min(i32::from(u16::MAX)) as u16);
-    }
-    if el.style.size.height() == 0 && top.is_some() && bottom.is_some() {
-        h = room_h;
-        el.style.size.y = Some(h.min(i32::from(u16::MAX)) as u16);
-    }
-
-    let x = if inset.center_x {
-        container.x + (container.w - w - margin_left - margin_right) / 2 + margin_left
-    } else if let Some(left) = left {
-        container.x + left + margin_left
-    } else if let Some(right) = right {
-        container.x + container.w - right - margin_right - w
-    } else {
-        container.x + margin_left
+    // A percentage or fill is a share of that room, and with no size and both ends held, the element stretches between them.
+    let style = &el.style;
+    let relative = |relative: Relative, set: bool, whole: i32, room: i32, held_both: bool| -> Option<i32> {
+        if set {
+            return None;
+        }
+        match relative {
+            Relative::Percent(p) if p.is_finite() => Some((p.max(0.0) * whole as f32).round() as i32),
+            Relative::Fill => Some(room),
+            _ if held_both => Some(room),
+            _ => None,
+        }
     };
-    let y = if inset.center_y {
-        container.y + (container.h - h - margin_top - margin_bottom) / 2 + margin_top
-    } else if let Some(top) = top {
-        container.y + top + margin_top
-    } else if let Some(bottom) = bottom {
-        container.y + container.h - bottom - margin_bottom - h
-    } else {
-        container.y + margin_top
+    let both_x = place_x.center.is_none() && place_x.start.is_some() && place_x.end.is_some();
+    let both_y = place_y.center.is_none() && place_y.start.is_some() && place_y.end.is_some();
+    let fit = Fit {
+        w: relative(style.relative_width, style.size.width() > 0, (container.w - margin_left - margin_right).max(0), room_w, both_x),
+        h: relative(style.relative_height, style.size.height() > 0, (container.h - margin_top - margin_bottom).max(0), room_h, both_y),
     };
+    let (w, h) = border_box_size_fit(el, room_w, fit, inherited, fonts);
 
-    // `layout` wants the corner of the margin box, and the width that box may use.
+    let x = place_x.position(x_span, w, margin_left, margin_right);
+    let y = place_y.position(y_span, h, margin_top, margin_bottom);
+
+    // `layout` wants the corner of the margin box, and the width that box may use. The size is what was just worked out.
+    let fit = Fit { w: Some(w), h: Some(h) };
     if pinned {
         // Fixed elements don't scroll, so their commands go in their own list (kept in order, drawn last).
         let mut commands = Vec::new();
         let (outer_clip, outer_fixed) = (view.clip.take(), view.in_fixed);
         view.in_fixed = true;
-        layout(el, x - margin_left, y - margin_top, w + margin_left + margin_right, inherited, fonts, &mut commands, view);
+        layout_fit(el, x - margin_left, y - margin_top, w + margin_left + margin_right, fit, inherited, fonts, &mut commands, view);
         view.in_fixed = outer_fixed;
         view.clip = outer_clip;
         view.fixed.extend(commands);
     } else {
-        layout(el, x - margin_left, y - margin_top, w + margin_left + margin_right, inherited, fonts, out, view);
+        layout_fit(el, x - margin_left, y - margin_top, w + margin_left + margin_right, fit, inherited, fonts, out, view);
     }
-    el.style.size = saved_size;
+}
+
+/// Lays out the children of a stack that are placed against something, in the order their anchors need (an element
+/// after the siblings it is attached to).
+fn place_children(children: &mut [Box<Element>], container: Rect, inherited: &TextStyle, fonts: &mut Fonts, out: &mut Vec<DrawCmd>, view: &mut View) {
+    let placed = |c: &Element| c.style.visible && c.is_placed();
+    if !children.iter().any(|c| placed(c)) {
+        return;
+    }
+    let needs_siblings = children.iter().any(|c| placed(c) && c.anchors.siblings().next().is_some());
+    if !needs_siblings {
+        let none = Siblings { items: Vec::new() };
+        for child in children.iter_mut().filter(|c| placed(c)) {
+            place_out_of_flow(child, container, &none, inherited, fonts, out, view);
+        }
+        return;
+    }
+
+    // Anchors can point at any visible sibling, so remember where each is and update it as elements are placed.
+    let mut siblings = Siblings { items: children.iter().map(|c| (c.id.clone(), c.rect)).collect() };
+    for (i, child) in children.iter().enumerate() {
+        if !child.style.visible {
+            siblings.items[i].0.clear(); // A hidden sibling isn't there to be attached to.
+        }
+    }
+    let indices: Vec<usize> = (0..children.len()).filter(|&i| placed(&children[i])).collect();
+    let items: Vec<(&str, Option<&Anchors>)> = indices.iter().map(|&i| (children[i].id.as_str(), Some(&children[i].anchors))).collect();
+    let order = placement_order(&items);
+    for position in order {
+        let i = indices[position];
+        place_out_of_flow(&mut children[i], container, &siblings, inherited, fonts, out, view);
+        siblings.items[i].1 = children[i].rect;
+    }
 }
 
 /// Draws an Input's text, selection and caret into its content box, scrolling the text so the caret stays inside it.
@@ -432,7 +707,8 @@ fn layout_input(
                     background: selection_color,
                     border: [0; 4],
                     border_color: Color::TRANSPARENT,
-                    radius: 0,
+                    radii: [0; 4],
+                    gradient: None,
                     clip,
                 });
             }
@@ -480,7 +756,8 @@ fn layout_input(
             background: text_style.foreground,
             border: [0; 4],
             border_color: Color::TRANSPARENT,
-            radius: 0,
+            radii: [0; 4],
+            gradient: None,
             clip: outer_clip,
         });
     }
@@ -489,25 +766,42 @@ fn layout_input(
 /// Appends draw commands for `el` and its descendants, and records each element's `rect` as it goes.
 /// `(x, y)` is the top-left of the element's margin box, and `avail_w` is the width its margin box may use.
 pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextStyle, fonts: &mut Fonts, out: &mut Vec<DrawCmd>, view: &mut View) {
+    fonts.begin_pass();
+    layout_fit(el, x, y, avail_w, Fit::default(), inherited, fonts, out, view);
+}
+
+/// [`layout`], with the border box's size imposed by `fit` where it is set.
+#[allow(clippy::too_many_arguments)]
+fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherited: &TextStyle, fonts: &mut Fonts, out: &mut Vec<DrawCmd>, view: &mut View) {
+    // Moving an element moves what is in it and where the mouse finds it, but nothing else.
+    let (shift_x, shift_y) = el.translate();
+    let (x, y) = (x + shift_x.round() as i32, y + shift_y.round() as i32);
+    let opacity = el.opacity();
+    let (out_start, fixed_start) = (out.len(), view.fixed.len());
+
     let text_style = el.text_style(inherited);
     let margin = px(el.style.margin.resolve());
     let border = px(el.style.border_size.resolve());
     let padding = px(el.style.padding.resolve());
 
-    let (w, h) = border_box_size(el, (avail_w - margin[1] - margin[3]).max(0), inherited, fonts);
+    let (w, h) = border_box_size_fit(el, (avail_w - margin[1] - margin[3]).max(0), fit, inherited, fonts);
     let rect = Rect { x: x + margin[3], y: y + margin[0], w, h };
     el.rect = rect;
 
-    // A radius can't be bigger than half the shorter side, or the corners would overlap.
-    let radius = i32::from(el.style.corner_radius).min(w.min(h) / 2).max(0);
+    let radii = fit_radii(el.style.radii(), w, h);
+    let gradient = el.style.gradient;
 
-    if el.background().a > 0.0 || (border.iter().any(|&b| b > 0) && el.border_color().a > 0.0) {
+    if let Some(shadow) = el.style.box_shadow.filter(BoxShadow::is_visible) {
+        emit_shadow(&shadow, rect, radii, view.clip, out);
+    }
+    if gradient.is_some() || el.background().a > 0.0 || (border.iter().any(|&b| b > 0) && el.border_color().a > 0.0) {
         out.push(DrawCmd::Box {
             rect,
             background: el.background(),
             border,
             border_color: el.border_color(),
-            radius,
+            radii,
+            gradient,
             clip: view.clip,
         });
     }
@@ -522,13 +816,17 @@ pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextSt
         ElementKind::Stack(orientation) | ElementKind::Button(orientation) => {
             let padding_box = Rect { x: rect.x + border[3], y: rect.y + border[0], w: w - border[1] - border[3], h: h - border[0] - border[2] };
             let outer_clip = view.clip;
+            // A height that came from the style or the parent is something a child's percentage can be a share of.
+            // One that came from the children isn't.
+            let height_is_set = fit.h.is_some_and(|h| h > 0) || el.style.size.height() > 0;
+            let room = Room { w: content_w, h: height_is_set.then_some(content_h) };
 
             // A stack that clips cuts its children off at its padding box, and one that scrolls also moves them by how
             // far it is scrolled. How far it can be is how much of what is there doesn't fit.
             let (mut offset_x, mut offset_y) = (0, 0);
             if el.style.overflow != Overflow::Visible {
                 let scrolls = el.style.overflow == Overflow::Scroll;
-                let (total_w, total_h) = stack_content_size(el, orientation, content_w, &text_style, fonts);
+                let (total_w, total_h) = stack_content_size(el, orientation, room, &text_style, fonts);
                 let at_end = el.scroll.y >= el.scroll.max_y;
                 el.scroll.max_x = if scrolls { (total_w - content_w).max(0) } else { 0 };
                 el.scroll.max_y = if scrolls { (total_h - content_h).max(0) } else { 0 };
@@ -542,17 +840,53 @@ pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextSt
             }
 
             // Each child's size first, since aligning needs the total as well as each one.
+            let vertical = orientation == Orientation::Vertical;
             let gap = i32::from(el.style.gap);
             let (align_x, align_y) = (el.style.align_x, el.style.align_y);
+            let mut fits: Vec<Fit> = Vec::with_capacity(el.children.len());
             let mut sizes: Vec<(i32, i32)> = Vec::with_capacity(el.children.len());
             let mut along = 0;
-            for child in el.children.iter().filter(|c| c.style.visible && c.style.position == Position::Flow) {
+            let mut total_weight = 0.0f32;
+            for child in el.children.iter().filter(|c| c.style.visible && !c.is_placed()) {
                 if !sizes.is_empty() {
                     along += gap;
                 }
-                let size = outer_size(child, child_avail(orientation, content_w, along), &text_style, fonts);
-                along += if orientation == Orientation::Vertical { size.1 } else { size.0 };
+                let fit = parent_fit(child, orientation, room);
+                let size = outer_size_fit(child, child_avail(orientation, content_w, along), fit, &text_style, fonts);
+                along += if vertical { size.1 } else { size.0 };
+                total_weight += weight_of(child, orientation);
+                fits.push(fit);
                 sizes.push(size);
+            }
+
+            // What is left over along the stack is shared out by weight. A stack whose length comes from its children
+            // has nothing left over, so this only does anything where the stack has room to spare.
+            let spare = (if vertical { content_h } else { content_w }) - along;
+            if total_weight > 0.0 && spare > 0 {
+                let (mut given, mut seen, mut used) = (0, 0.0f32, 0);
+                for (i, child) in el.children.iter().filter(|c| c.style.visible && !c.is_placed()).enumerate() {
+                    if i > 0 {
+                        used += gap;
+                    }
+                    let weight = weight_of(child, orientation);
+                    if weight > 0.0 {
+                        seen += weight;
+                        // The last one takes whatever rounding left, so the whole of the room is used.
+                        let share = if seen >= total_weight { spare - given } else { (spare as f32 * weight / total_weight) as i32 };
+                        given += share;
+                        let m = px(child.style.margin.resolve());
+                        let main_margin = if vertical { m[0] + m[2] } else { m[1] + m[3] };
+                        let main = (if vertical { sizes[i].1 } else { sizes[i].0 }) - main_margin + share;
+                        if vertical {
+                            fits[i].h = Some(main);
+                        } else {
+                            fits[i].w = Some(main);
+                        }
+                        sizes[i] = outer_size_fit(child, child_avail(orientation, content_w, used), fits[i], &text_style, fonts);
+                    }
+                    used += if vertical { sizes[i].1 } else { sizes[i].0 };
+                }
+                along += given;
             }
 
             // `along` is now the length of the run, so the room left over on the main axis is what is not taken.
@@ -562,16 +896,20 @@ pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextSt
                 Orientation::Horizontal => x += align_x.offset(content_w - along),
             }
             let mut along = 0;
-            for (child, &(cw, ch)) in el.children.iter_mut().filter(|c| c.style.visible && c.style.position == Position::Flow).zip(&sizes) {
+            for ((child, &(cw, ch)), &fit) in el.children.iter_mut().filter(|c| c.style.visible && !c.is_placed()).zip(&sizes).zip(&fits) {
                 let avail = child_avail(orientation, content_w, along);
+                // A child can pick its own place across the stack.
+                let own = child.style.align_self;
                 match orientation {
                     Orientation::Vertical => {
-                        layout(child, x + align_x.offset(content_w - cw), y, avail, &text_style, fonts, out, view);
+                        let at = own.unwrap_or(align_x).offset(content_w - cw);
+                        layout_fit(child, x + at, y, avail, fit, &text_style, fonts, out, view);
                         y += ch + gap;
                         along += ch + gap;
                     }
                     Orientation::Horizontal => {
-                        layout(child, x, y + align_y.offset(content_h - ch), avail, &text_style, fonts, out, view);
+                        let at = own.unwrap_or(align_y).offset(content_h - ch);
+                        layout_fit(child, x, y + at, avail, fit, &text_style, fonts, out, view);
                         x += cw + gap;
                         along += cw + gap;
                     }
@@ -580,23 +918,27 @@ pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextSt
 
             // Then the placed ones, against this element's padding box (the inside of its border).
             // They come after, so they draw over the children in the flow. They don't scroll with the content.
-            for child in el.children.iter_mut().filter(|c| c.style.visible && c.style.position != Position::Flow) {
-                place_out_of_flow(child, padding_box, &text_style, fonts, out, view);
-            }
+            place_children(&mut el.children, padding_box, &text_style, fonts, out, view);
             view.clip = outer_clip;
         }
         ElementKind::Text(ref text) => {
             let (lines, metrics) = text_lines(text, &text_style, content_w, fonts);
+            let (key, size) = (font_key(&text_style), text_style.font_size);
             for (i, line) in lines.into_iter().enumerate() {
                 if line.is_empty() {
                     continue;
                 }
+                // Each line sits in the room there is, by the text alignment (Start needs no measuring).
+                let dx = match text_style.text_align {
+                    Align::Start => 0,
+                    align => align.offset(content_w - fonts.text_width(key, size, &line).ceil() as i32),
+                };
                 out.push(DrawCmd::Text {
-                    x: cx,
+                    x: cx + dx,
                     y: cy + i as i32 * metrics.height,
                     text: line,
-                    font: font_key(&text_style),
-                    font_size: text_style.font_size,
+                    font: key,
+                    font_size: size,
                     color: text_style.foreground,
                     clip: view.clip,
                     shadow: text_style.text_shadow.is_visible().then_some(text_style.text_shadow),
@@ -616,16 +958,25 @@ pub fn layout(el: &mut Element, x: i32, y: i32, avail_w: i32, inherited: &TextSt
             // The content box sits inside the border and padding, so its corners are less round than the border box's
             // by that much.
             let inset = border.iter().max().unwrap() + padding.iter().max().unwrap();
+            let content_half = content_w.min(content_h) / 2;
             out.push(DrawCmd::Image {
                 rect: Rect { x: cx, y: cy, w: content_w, h: content_h },
                 image: image.clone(),
-                radius: (radius - inset).max(0).min(content_w.min(content_h) / 2),
+                radii: radii.map(|r| (r - inset).max(0).min(content_half)),
+                opacity: 1.0,
                 filter: el.style.image_filter,
                 clip: view.clip,
             });
         }
     }
+
+    // Everything this element and what is in it drew is made as see-through as the element is.
+    if opacity < 1.0 {
+        fade(&mut out[out_start..], opacity);
+        fade(&mut view.fixed[fixed_start..], opacity);
+    }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -696,7 +1047,7 @@ mod tests {
     fn image_rects(cmds: &[DrawCmd]) -> Vec<(Rect, i32)> {
         cmds.iter()
             .filter_map(|cmd| match cmd {
-                DrawCmd::Image { rect, radius, .. } => Some((*rect, *radius)),
+                DrawCmd::Image { rect, radii, .. } => Some((*rect, radii[0])),
                 _ => None,
             })
             .collect()
@@ -806,7 +1157,7 @@ mod tests {
         let mut el = sized(40, 20);
         el.style.corner_radius = 500;
         match &run(&mut el, WIDE, &mut fonts)[0] {
-            DrawCmd::Box { radius, .. } => assert_eq!(*radius, 10),
+            DrawCmd::Box { radii, .. } => assert_eq!(*radii, [10; 4]),
             other => panic!("expected a box, got {other:?}"),
         }
     }
@@ -1268,6 +1619,526 @@ mod tests {
         assert!(Image::from_rgba(0, 2, vec![]).is_none());
         assert!(Image::from_rgba(2, 2, vec![0; 16]).is_some());
     }
+
+    // ---- Opacity, movement, corners, shadows and gradients.
+
+    fn box_cmds(cmds: &[DrawCmd]) -> Vec<(&Rect, &Color, &[i32; 4])> {
+        cmds.iter()
+            .filter_map(|cmd| match cmd {
+                DrawCmd::Box { rect, background, radii, .. } => Some((rect, background, radii)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opacity_multiplies_down_through_the_elements_inside() {
+        let mut fonts = Fonts::new();
+        let mut outer = sized(100, 100);
+        outer.style.opacity = 0.5;
+        let inner = outer.add_child(sized(20, 20));
+        inner.style.opacity = 0.5;
+        inner.add_child(Element::text("hi"));
+
+        let cmds = run(&mut outer, WIDE, &mut fonts);
+        let boxes = box_cmds(&cmds);
+        assert!((boxes[0].1.a - 0.5).abs() < 1e-6, "the outer box");
+        assert!((boxes[1].1.a - 0.25).abs() < 1e-6, "the inner box fades twice");
+        match cmds.last().unwrap() {
+            DrawCmd::Text { color, .. } => assert!((color.a - 0.25).abs() < 1e-6, "and so does the text in it"),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opacity_fades_images_gradients_and_fixed_children_too() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(100, 100);
+        root.style.opacity = 0.5;
+        root.style.gradient = Some(crate::style::Gradient { from: Color::WHITE, to: Color::BLACK, angle: 180.0 });
+        root.add_child(image(10, 10));
+        let pinned = root.add_child(placed(Position::Fixed, 10, 10));
+        pinned.style.background = Color::WHITE;
+
+        let (cmds, fixed) = run_with_fixed(&mut root, WIDE, &mut fonts);
+        match &cmds[0] {
+            DrawCmd::Box { gradient, .. } => {
+                let g = gradient.unwrap();
+                assert_eq!((g.from.a, g.to.a), (0.5, 0.5));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&cmds[1], DrawCmd::Image { opacity, .. } if *opacity == 0.5));
+        assert!(matches!(&fixed[0], DrawCmd::Box { background, .. } if background.a == 0.5), "a fixed child of a faded element fades");
+    }
+
+    #[test]
+    fn a_fully_opaque_element_pays_nothing() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(10, 10);
+        let cmds = run(&mut root, WIDE, &mut fonts);
+        assert_eq!(box_cmds(&cmds)[0].1.a, 1.0);
+    }
+
+    #[test]
+    fn translation_moves_an_element_and_what_is_in_it_but_not_its_siblings() {
+        let mut fonts = Fonts::new();
+        let mut root = Element::stack(Orientation::Vertical);
+        let moved = root.add_child(sized(20, 20));
+        moved.style.translate_x = 7.0;
+        moved.style.translate_y = -3.0;
+        moved.add_child(sized(5, 5));
+        root.add_child(sized(20, 20));
+
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        assert_eq!(found[0], Rect { x: 7, y: -3, w: 20, h: 20 });
+        assert_eq!(found[1], Rect { x: 7, y: -3, w: 5, h: 5 }, "the child goes along");
+        assert_eq!(found[2], Rect { x: 0, y: 20, w: 20, h: 20 }, "the sibling doesn't notice");
+        assert_eq!(root.children[0].rect, found[0], "and the mouse finds it where it is drawn");
+    }
+
+    #[test]
+    fn each_corner_can_have_its_own_radius() {
+        let mut fonts = Fonts::new();
+        let mut el = sized(100, 50);
+        el.style.corner_radius = 4;
+        el.style.corner_radii = [Some(10), None, None, Some(0)];
+        let cmds = run(&mut el, WIDE, &mut fonts);
+        assert_eq!(*box_cmds(&cmds)[0].2, [10, 4, 4, 0]);
+    }
+
+    #[test]
+    fn radii_that_do_not_fit_are_scaled_down_together() {
+        let mut fonts = Fonts::new();
+        let mut el = sized(40, 100);
+        el.style.corner_radii = [Some(30), Some(30), Some(0), Some(0)];
+        let cmds = run(&mut el, WIDE, &mut fonts);
+        assert_eq!(*box_cmds(&cmds)[0].2, [20, 20, 0, 0], "30 + 30 doesn't fit in 40, so both shrink to 2/3");
+    }
+
+    #[test]
+    fn a_box_shadow_is_drawn_behind_as_nested_boxes_that_fade_outwards() {
+        let mut fonts = Fonts::new();
+        let mut el = sized(40, 40);
+        el.style.corner_radius = 6;
+        el.style.box_shadow = Some(BoxShadow { offset_x: 2, offset_y: 4, blur: 12, spread: 0, color: Color { r: 0, g: 0, b: 0, a: 0.5 } });
+        let cmds = run(&mut el, WIDE, &mut fonts);
+        let boxes = box_cmds(&cmds);
+
+        assert!(boxes.len() >= 4, "several layers and then the box itself");
+        let (shadow, element) = boxes.split_at(boxes.len() - 1);
+        assert_eq!(*element[0].0, Rect { x: 0, y: 0, w: 40, h: 40 });
+        assert_eq!(*shadow[0].0, Rect { x: 2 - 12, y: 4 - 12, w: 40 + 24, h: 40 + 24 }, "the biggest goes first, offset and as far out as the blur");
+        let sizes: Vec<i32> = shadow.iter().map(|b| b.0.w).collect();
+        assert!(sizes.windows(2).all(|w| w[1] < w[0]), "each is inside the last: {sizes:?}");
+        assert!(shadow.iter().all(|b| b.1.a > 0.0 && b.1.a < 0.5 && (b.1.r, b.1.g, b.1.b) == (0, 0, 0)));
+        assert_eq!(shadow[0].2[0], 6 + 12, "corners grow with the box");
+
+        // Stacked, the layers reach about half the shadow's opacity at the element's edge and none far out.
+        let stacked = shadow.iter().fold(0.0f32, |acc, b| 1.0 - (1.0 - acc) * (1.0 - b.1.a));
+        assert!((stacked - 0.25).abs() < 0.06, "half of 0.5 at the edge, got {stacked}");
+    }
+
+    #[test]
+    fn a_hard_shadow_is_one_box_and_a_clear_one_is_none() {
+        let mut fonts = Fonts::new();
+        let black = Color { r: 0, g: 0, b: 0, a: 0.4 };
+        let mut hard = sized(10, 10);
+        hard.style.box_shadow = Some(BoxShadow { offset_x: 3, offset_y: 3, blur: 0, spread: 2, color: black });
+        let cmds = run(&mut hard, WIDE, &mut fonts);
+        assert_eq!(rects(&cmds), vec![Rect { x: 1, y: 1, w: 14, h: 14 }, Rect { x: 0, y: 0, w: 10, h: 10 }]);
+
+        let mut clear = sized(10, 10);
+        clear.style.box_shadow = Some(BoxShadow { color: Color::TRANSPARENT, ..hard.style.box_shadow.unwrap() });
+        assert_eq!(rects(&run(&mut clear, WIDE, &mut fonts)).len(), 1);
+    }
+
+    #[test]
+    fn a_gradient_is_one_box_with_no_extra_commands() {
+        let mut fonts = Fonts::new();
+        let mut el = Element::stack(Orientation::Vertical);
+        el.style.size.x = Some(10);
+        el.style.size.y = Some(10);
+        el.style.gradient = Some(crate::style::Gradient { from: Color::BLACK, to: Color::WHITE, angle: 90.0 });
+        let cmds = run(&mut el, WIDE, &mut fonts);
+        assert_eq!(cmds.len(), 1, "a transparent background doesn't matter when there is a gradient");
+        assert!(matches!(&cmds[0], DrawCmd::Box { gradient: Some(_), .. }));
+    }
+
+    #[test]
+    fn gradient_angles_run_the_way_css_does() {
+        use crate::style::Gradient;
+        let at = |angle: f32, x: f32, y: f32| Gradient { from: Color::BLACK, to: Color::WHITE, angle }.position(x, y, 100.0, 50.0);
+        assert!(at(180.0, 50.0, 0.0) < 1e-5 && (at(180.0, 50.0, 50.0) - 1.0).abs() < 1e-5, "180 is top to bottom");
+        assert!(at(90.0, 0.0, 25.0) < 1e-5 && (at(90.0, 100.0, 25.0) - 1.0).abs() < 1e-5, "90 is left to right");
+        assert!((at(0.0, 50.0, 0.0) - 1.0).abs() < 1e-5, "0 is bottom to top");
+        assert!((at(270.0, 0.0, 25.0) - 1.0).abs() < 1e-5, "270 is right to left");
+        assert!((at(45.0, 50.0, 25.0) - 0.5).abs() < 1e-5, "the middle is the middle at any angle");
+        assert!(at(45.0, 0.0, 50.0) < 1e-5 && (at(45.0, 100.0, 0.0) - 1.0).abs() < 1e-5, "and the corners are the ends");
+    }
+
+    // ---- Sizing against the parent.
+
+    fn blank(background: bool) -> Element {
+        let mut el = Element::stack(Orientation::Vertical);
+        if background {
+            el.style.background = Color::WHITE;
+        }
+        el
+    }
+
+    #[test]
+    fn a_percentage_is_a_share_of_the_room_after_the_margin() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(200, 100);
+        let half = root.add_child(blank(true));
+        half.style.relative_width = Relative::Percent(0.5);
+        half.style.size.y = Some(10);
+        let margined = root.add_child(blank(true));
+        margined.style.relative_width = Relative::Percent(1.0);
+        margined.style.margin.base = 10;
+        margined.style.size.y = Some(10);
+
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        assert_eq!(found[1].w, 100);
+        assert_eq!(found[2], Rect { x: 10, y: 20, w: 180, h: 10 }, "the margin comes out of the whole");
+    }
+
+    #[test]
+    fn a_percentage_height_needs_a_height_to_be_a_share_of() {
+        let mut fonts = Fonts::new();
+        let mut definite = sized(100, 200);
+        let child = definite.add_child(blank(true));
+        child.style.relative_height = Relative::Percent(0.25);
+        child.style.size.x = Some(10);
+        assert_eq!(rects(&run(&mut definite, WIDE, &mut fonts))[1].h, 50);
+
+        let mut open = Element::stack(Orientation::Vertical);
+        let child = open.add_child(blank(true));
+        child.style.relative_height = Relative::Percent(0.25);
+        child.style.size.x = Some(10);
+        child.add_child(sized(5, 40));
+        assert_eq!(rects(&run(&mut open, WIDE, &mut fonts))[0].h, 40, "a parent sized by its content leaves it to the content");
+    }
+
+    #[test]
+    fn fill_takes_the_whole_width_across_a_vertical_stack() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(300, 100);
+        root.style.padding.base = 10;
+        let wide = root.add_child(blank(true));
+        wide.style.relative_width = Relative::Fill;
+        wide.style.size.y = Some(10);
+        assert_eq!(rects(&run(&mut root, WIDE, &mut fonts))[1], Rect { x: 10, y: 10, w: 280, h: 10 });
+    }
+
+    #[test]
+    fn fill_takes_the_whole_height_across_a_horizontal_stack_with_a_height() {
+        let mut fonts = Fonts::new();
+        let mut row = Element::stack(Orientation::Horizontal);
+        row.style.size.y = Some(60);
+        let tall = row.add_child(blank(true));
+        tall.style.relative_height = Relative::Fill;
+        tall.style.size.x = Some(10);
+        assert_eq!(rects(&run(&mut row, WIDE, &mut fonts))[0], Rect { x: 0, y: 0, w: 10, h: 60 });
+    }
+
+    #[test]
+    fn weights_share_out_the_spare_room_along_a_stack() {
+        let mut fonts = Fonts::new();
+        let mut row = Element::stack(Orientation::Horizontal);
+        row.style.size.x = Some(330);
+        row.style.gap = 10;
+        let a = row.add_child(blank(true));
+        a.style.weight = 1.0;
+        let b = row.add_child(blank(true));
+        b.style.weight = 2.0;
+        row.add_child(sized(30, 5));
+
+        let found = rects(&run(&mut row, WIDE, &mut fonts));
+        // 330 - 30 fixed - 20 of gaps = 280 to share, as 1 : 2.
+        assert_eq!((found[0].x, found[0].w), (0, 93));
+        assert_eq!((found[1].x, found[1].w), (103, 187), "the last share takes the rounding");
+        assert_eq!((found[2].x, found[2].w), (300, 30), "the fixed one is still at the end");
+    }
+
+    #[test]
+    fn fill_along_a_stack_is_a_share_of_what_is_left() {
+        let mut fonts = Fonts::new();
+        let mut row = Element::stack(Orientation::Horizontal);
+        row.style.size.x = Some(100);
+        row.add_child(sized(20, 5));
+        let one = row.add_child(blank(true));
+        one.style.relative_width = Relative::Fill;
+        let two = row.add_child(blank(true));
+        two.style.relative_width = Relative::Fill;
+        let found = rects(&run(&mut row, WIDE, &mut fonts));
+        assert_eq!((found[1].w, found[2].w), (40, 40));
+    }
+
+    #[test]
+    fn a_vertical_stack_with_a_height_shares_it_out_too() {
+        let mut fonts = Fonts::new();
+        let mut column = Element::stack(Orientation::Vertical);
+        column.style.size.y = Some(100);
+        column.add_child(sized(10, 20));
+        let rest = column.add_child(blank(true));
+        rest.style.weight = 1.0;
+        rest.style.size.x = Some(10);
+        assert_eq!(rects(&run(&mut column, WIDE, &mut fonts))[1], Rect { x: 0, y: 20, w: 10, h: 80 });
+    }
+
+    #[test]
+    fn a_stack_sized_by_its_content_has_nothing_to_share() {
+        let mut fonts = Fonts::new();
+        let mut row = Element::stack(Orientation::Horizontal);
+        let a = row.add_child(sized(30, 5));
+        a.style.weight = 1.0;
+        row.add_child(sized(20, 5));
+        let found = rects(&run(&mut row, 500, &mut fonts));
+        assert_eq!((found[0].w, found[1].x), (30, 30));
+    }
+
+    #[test]
+    fn minimums_and_maximums_limit_the_size() {
+        let mut fonts = Fonts::new();
+        let mut root = Element::stack(Orientation::Vertical);
+        let small = root.add_child(sized(20, 20));
+        small.style.min_width = 100;
+        small.style.min_height = 30;
+        let big = root.add_child(sized(80, 80));
+        big.style.max_width = 30;
+        big.style.max_height = 40;
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        assert_eq!((found[0].w, found[0].h), (100, 30));
+        assert_eq!((found[1].w, found[1].h), (30, 40));
+    }
+
+    #[test]
+    fn a_maximum_width_makes_text_wrap_sooner() {
+        let mut fonts = Fonts::new();
+        let nine_cols = (9.0 * fonts.text_width(MONO, 16, "m")).ceil() as u16;
+        let mut text = mono_text("hello big world");
+        text.style.max_width = nine_cols;
+        let mut root = Element::stack(Orientation::Vertical);
+        root.add_child(text);
+        let cmds = run(&mut root, WIDE, &mut fonts);
+        assert_eq!(lines(&cmds).iter().map(|l| l.2).collect::<Vec<_>>(), ["hello big", "world"]);
+    }
+
+    #[test]
+    fn a_child_can_pick_its_own_place_across_the_stack() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(100, 100);
+        root.add_child(sized(20, 10));
+        let end = root.add_child(sized(20, 10));
+        end.style.align_self = Some(Align::End);
+        let middle = root.add_child(sized(20, 10));
+        middle.style.align_self = Some(Align::Center);
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        assert_eq!((found[1].x, found[2].x, found[3].x), (0, 80, 40));
+    }
+
+    #[test]
+    fn text_is_aligned_inside_its_element() {
+        let mut fonts = Fonts::new();
+        let width = fonts.text_width(MONO, 16, "abcd").ceil() as i32;
+        for (align, expected) in [(Align::Start, 0), (Align::Center, (200 - width) / 2), (Align::End, 200 - width)] {
+            let mut text = mono_text("abcd");
+            text.style.size.x = Some(200);
+            text.style.text_align = Some(align);
+            let mut root = Element::stack(Orientation::Vertical);
+            root.add_child(text);
+            let cmds = run(&mut root, WIDE, &mut fonts);
+            assert_eq!(lines(&cmds)[0].0, expected, "{align:?}");
+        }
+    }
+
+    #[test]
+    fn text_alignment_is_inherited_by_the_text_inside() {
+        let mut fonts = Fonts::new();
+        let mut card = sized(200, 50);
+        card.style.text_align = Some(Align::End);
+        let text = card.add_child(mono_text("ab"));
+        text.style.relative_width = Relative::Fill;
+        let width = fonts.text_width(MONO, 16, "ab").ceil() as i32;
+        assert_eq!(lines(&run(&mut card, WIDE, &mut fonts))[0].0, 200 - width);
+    }
+
+    // ---- Anchors.
+
+    use crate::anchor::{Anchor, Side, Target};
+
+    fn anchor(target: Target, side: Side) -> Option<Anchor> {
+        Some(Anchor { target, side })
+    }
+
+    fn sibling(id: &str) -> Target {
+        Target::Sibling(id.to_string())
+    }
+
+    #[test]
+    fn an_anchored_element_takes_no_room_and_sits_against_its_target() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(200, 100);
+        let badge = root.add_child(sized(20, 10));
+        badge.anchors.x.end = anchor(Target::Parent, Side::End);
+        badge.anchors.y.start = anchor(Target::Parent, Side::Start);
+        root.add_child(sized(30, 30));
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        // Flow children are laid out first, so the anchored one (drawn over them) comes last.
+        assert_eq!(found[1], Rect { x: 0, y: 0, w: 30, h: 30 }, "the sibling starts at the top, as if the badge weren't there");
+        assert_eq!(found[2], Rect { x: 180, y: 0, w: 20, h: 10 });
+    }
+
+    #[test]
+    fn both_edges_anchored_stretch_an_element_with_no_size_and_center_one_with_a_size() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(200, 100);
+        let stretched = root.add_child(blank(true));
+        stretched.anchors.x.start = anchor(Target::Parent, Side::Start);
+        stretched.anchors.x.end = anchor(Target::Parent, Side::End);
+        stretched.style.margin.x = Some(10);
+        stretched.style.size.y = Some(5);
+        let sized_one = root.add_child(sized(40, 5));
+        sized_one.anchors.x.start = anchor(Target::Parent, Side::Start);
+        sized_one.anchors.x.end = anchor(Target::Parent, Side::End);
+        let biased = root.add_child(sized(40, 5));
+        biased.anchors.x.start = anchor(Target::Parent, Side::Start);
+        biased.anchors.x.end = anchor(Target::Parent, Side::End);
+        biased.anchors.x.bias = Some(1.0);
+
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        assert_eq!((found[1].x, found[1].w), (10, 180));
+        assert_eq!(found[2].x, 80, "halfway between, by default");
+        assert_eq!(found[3].x, 160, "a bias of 1 is against the end");
+    }
+
+    #[test]
+    fn centering_on_the_parent_matches_the_inset_centering() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(201, 101);
+        let anchored = root.add_child(sized(40, 20));
+        anchored.anchors.x.center = Some(Target::Parent);
+        anchored.anchors.y.center = Some(Target::Parent);
+        let inset = root.add_child(sized(40, 20));
+        inset.style.position = Position::Absolute;
+        inset.style.inset.center_x = true;
+        inset.style.inset.center_y = true;
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        assert_eq!(found[1], found[2]);
+        assert_eq!((found[1].x, found[1].y), (80, 40));
+    }
+
+    #[test]
+    fn an_element_is_attached_to_the_side_of_a_sibling() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(300, 200);
+        let panel = root.add_child(sized(100, 50));
+        panel.id = "panel".into();
+        panel.style.position = Position::Absolute;
+        panel.style.inset.left = Some(40);
+        panel.style.inset.top = Some(30);
+        let tip = root.add_child(sized(20, 10));
+        tip.anchors.x.start = anchor(sibling("panel"), Side::End);
+        tip.anchors.y.start = anchor(sibling("panel"), Side::Start);
+        let below = root.add_child(sized(20, 10));
+        below.anchors.x.center = Some(sibling("panel"));
+        below.anchors.y.start = anchor(sibling("panel"), Side::End);
+
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        assert_eq!(found[1], Rect { x: 40, y: 30, w: 100, h: 50 });
+        assert_eq!(found[2], Rect { x: 140, y: 30, w: 20, h: 10 }, "its left edge on the panel's right");
+        assert_eq!(found[3], Rect { x: 80, y: 80, w: 20, h: 10 }, "centered under it");
+    }
+
+    #[test]
+    fn an_element_can_be_listed_before_what_it_is_attached_to() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(300, 200);
+        let follower = root.add_child(sized(10, 10));
+        follower.id = "follower".into();
+        follower.anchors.x.start = anchor(sibling("leader"), Side::End);
+        follower.anchors.y.start = anchor(sibling("leader"), Side::End);
+        let leader = root.add_child(sized(50, 50));
+        leader.id = "leader".into();
+        leader.style.position = Position::Absolute;
+        leader.style.inset.left = Some(100);
+        leader.style.inset.top = Some(20);
+
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        // Drawn in the order they are placed: the leader first.
+        assert_eq!(found[1], Rect { x: 100, y: 20, w: 50, h: 50 });
+        assert_eq!(found[2], Rect { x: 150, y: 70, w: 10, h: 10 });
+    }
+
+    #[test]
+    fn a_missing_or_hidden_sibling_means_the_parent() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(200, 100);
+        let ghost = root.add_child(sized(20, 20));
+        ghost.id = "ghost".into();
+        ghost.style.visible = false;
+        let gone = root.add_child(sized(10, 10));
+        gone.anchors.x.end = anchor(sibling("nobody"), Side::End);
+        let hidden = root.add_child(sized(10, 10));
+        hidden.anchors.x.end = anchor(sibling("ghost"), Side::Start);
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        assert_eq!(found[1].x, 190);
+        assert_eq!(found[2].x, -10, "its end against the parent's start");
+    }
+
+    #[test]
+    fn anchors_in_a_loop_still_lay_everything_out() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(200, 100);
+        let a = root.add_child(sized(10, 10));
+        a.id = "a".into();
+        a.anchors.x.start = anchor(sibling("b"), Side::End);
+        let b = root.add_child(sized(10, 10));
+        b.id = "b".into();
+        b.anchors.x.start = anchor(sibling("a"), Side::End);
+        assert_eq!(rects(&run(&mut root, WIDE, &mut fonts)).len(), 3);
+    }
+
+    #[test]
+    fn a_fixed_element_can_be_attached_to_the_screen_and_depends_on_its_size() {
+        let mut fonts = Fonts::new();
+        let mut root = Element::stack(Orientation::Vertical);
+        let dock = root.add_child(placed(Position::Fixed, 100, 30));
+        dock.anchors.x.end = anchor(Target::Screen, Side::End);
+        dock.anchors.y.end = anchor(Target::Screen, Side::End);
+        let (_, fixed) = run_with_fixed(&mut root, 800, &mut fonts);
+        assert_eq!(rects(&fixed)[0], Rect { x: 700, y: VIEWPORT_H - 30, w: 100, h: 30 });
+    }
+
+    #[test]
+    fn anchoring_to_the_screen_makes_layout_depend_on_the_canvas_height() {
+        let mut fonts = Fonts::new();
+        let mut root = Element::stack(Orientation::Vertical);
+        let child = root.add_child(sized(10, 10));
+        child.anchors.y.end = anchor(Target::Screen, Side::End);
+        let mut fixed = Vec::new();
+        let mut view = View::new(Rect { x: 0, y: 0, w: 100, h: VIEWPORT_H }, &mut fixed);
+        let mut cmds = Vec::new();
+        layout(&mut root, 0, 0, 100, &TextStyle::default(), &mut fonts, &mut cmds, &mut view);
+        assert!(view.uses_viewport);
+        assert_eq!(rects(&cmds)[0].y, VIEWPORT_H - 10);
+    }
+
+    #[test]
+    fn an_anchored_element_stays_inside_the_padding_of_its_parent() {
+        let mut fonts = Fonts::new();
+        let mut root = sized(100, 100);
+        root.style.padding.base = 10;
+        root.style.border_size.base = 2;
+        let child = root.add_child(sized(10, 10));
+        child.anchors.x.start = anchor(Target::Parent, Side::Start);
+        child.anchors.y.end = anchor(Target::Parent, Side::End);
+        let found = rects(&run(&mut root, WIDE, &mut fonts));
+        // The parent's padding box starts inside its border, not its padding.
+        assert_eq!((found[1].x, found[1].y), (2, 100 - 2 - 10));
+    }
 }
 
 #[cfg(test)]
@@ -1314,4 +2185,5 @@ mod input_row_tests {
     fn a_row_always_takes_at_least_one_character() {
         assert_eq!(rows_of("abc", Some(5.0), 0.0), vec![(0, 1, false), (1, 1, true), (2, 1, true)]);
     }
+
 }

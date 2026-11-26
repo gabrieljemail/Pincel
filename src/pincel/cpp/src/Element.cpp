@@ -203,6 +203,22 @@ Element& Element::SetCornerRadius(std::uint16_t radius) {
 	return *this;
 }
 
+Element& Element::SetOpacity(float opacity) {
+	pincel_element_set_opacity(id, opacity);
+	return *this;
+}
+
+Element& Element::SetTranslate(float x, float y) {
+	pincel_element_set_translate(id, x, y);
+	return *this;
+}
+
+void Element::RestartAnimation() { pincel_element_restart_animation(id); }
+
+bool Element::Set(const std::string& name, const std::string& value, const std::string& baseDir) {
+	return pincel_element_set_attribute(id, name.c_str(), value.c_str(), baseDir.empty() ? nullptr : baseDir.c_str());
+}
+
 Element& Element::SetTransition(float seconds, Easing easing) {
 	pincel_element_set_transition(id, seconds, static_cast<std::uint8_t>(easing));
 	return *this;

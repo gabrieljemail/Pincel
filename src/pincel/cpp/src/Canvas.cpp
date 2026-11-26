@@ -1,4 +1,6 @@
 #include <Pincel/Canvas.hpp>
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <unordered_map>
 #include <stdexcept>
@@ -20,22 +22,47 @@ DrawRect ConvertRect(PincelRect rect) {
 	return {rect.x, rect.y, rect.w, rect.h};
 }
 
+// A quad whose corners can have different colors, in the order top-left, top-right, bottom-right, bottom-left. The
+// GPU blends between them, which is exactly a linear gradient, so a Box with a gradient needs no shader of its own.
 void AddQuad(DrawData& data, DrawCommand& command,
 	float x, float y, float width, float height,
-	float u0, float v0, float u1, float v1, DrawColor color) {
+	float u0, float v0, float u1, float v1, const DrawColor (&colors)[4]) {
 	const auto base = static_cast<std::uint32_t>(data.vertices.size());
 	if (command.indexCount == 0) command.firstIndex = data.indices.size();
 	data.vertices.insert(data.vertices.end(), {
-		{x,          y,           u0, v0, color},
-		{x + width,  y,           u1, v0, color},
-		{x + width,  y + height,  u1, v1, color},
-		{x,          y + height,  u0, v1, color},
+		{x,          y,           u0, v0, colors[0]},
+		{x + width,  y,           u1, v0, colors[1]},
+		{x + width,  y + height,  u1, v1, colors[2]},
+		{x,          y + height,  u0, v1, colors[3]},
 	});
 	data.indices.insert(data.indices.end(), {
 		base, base + 1, base + 2,
 		base + 2, base + 3, base,
 	});
 	command.indexCount += 6;
+}
+
+void AddQuad(DrawData& data, DrawCommand& command,
+	float x, float y, float width, float height,
+	float u0, float v0, float u1, float v1, DrawColor color) {
+	const DrawColor colors[4] = {color, color, color, color};
+	AddQuad(data, command, x, y, width, height, u0, v0, u1, v1, colors);
+}
+
+// The color of a gradient at one point of a box (px, py from the box's top-left), as a vertex color. The mix is of
+// premultiplied colors, so fading from a transparent color doesn't pass through gray.
+DrawColor GradientAt(const PincelDrawCmdBox& box, float px, float py) {
+	const float w = static_cast<float>(box.rect.w), h = static_cast<float>(box.rect.h);
+	const float radians = box.gradient_angle * 3.14159265358979f / 180.0f;
+	const float dx = std::sin(radians), dy = -std::cos(radians);
+	const float length = std::fabs(w * dx) + std::fabs(h * dy);
+	float t = length > 0.0f ? ((px - w / 2.0f) * dx + (py - h / 2.0f) * dy) / length + 0.5f : 0.0f;
+	t = std::min(1.0f, std::max(0.0f, t));
+	const DrawColor from = ConvertColor(box.gradient_from), to = ConvertColor(box.gradient_to);
+	const float a = from.a + (to.a - from.a) * t;
+	if (a <= 0.0f) return {0, 0, 0, 0};
+	auto mix = [&](float f, float g) { return (f * from.a + (g * to.a - f * from.a) * t) / a; };
+	return {mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b), a};
 }
 
 DrawCommand NewCommand(DrawCommandKind kind, bool hasClip, PincelRect clip) {
@@ -104,6 +131,15 @@ std::optional<Element> Canvas::Find(const std::string& id) const {
 	PincelElement found = pincel_canvas_find(handle, id.c_str());
 	if (found == 0) return std::nullopt;
 	return Element(found);
+}
+
+bool Canvas::LoadFrom(const std::string& path) {
+	return pincel_canvas_load_xml_file(handle, path.c_str());
+}
+
+bool Canvas::LoadFromString(const std::string& xml, const std::string& baseDir) {
+	return pincel_canvas_load_xml(handle, reinterpret_cast<const std::uint8_t*>(xml.data()), xml.size(),
+		baseDir.empty() ? nullptr : baseDir.c_str());
 }
 
 void Canvas::SetSize(std::uint32_t width, std::uint32_t height) {
@@ -205,11 +241,23 @@ DrawData Canvas::BuildDrawData() {
 				DrawCommand command = NewCommand(DrawCommandKind::Box, box.has_clip, box.clip);
 				command.rect = ConvertRect(box.rect);
 				command.radius = box.radius;
+				command.radii = {box.radii[0], box.radii[1], box.radii[2], box.radii[3]};
 				command.border = {box.border[0], box.border[1], box.border[2], box.border[3]};
 				command.borderColor = ConvertColor(box.border_color);
-				AddQuad(data, command, static_cast<float>(box.rect.x), static_cast<float>(box.rect.y),
-					static_cast<float>(box.rect.w), static_cast<float>(box.rect.h), 0, 0, 1, 1,
-					ConvertColor(box.background));
+				if (box.has_gradient) {
+					// The gradient's ends are at the corners; the GPU's interpolation fills in between.
+					const float w = static_cast<float>(box.rect.w), h = static_cast<float>(box.rect.h);
+					const DrawColor corners[4] = {GradientAt(box, 0, 0), GradientAt(box, w, 0), GradientAt(box, w, h), GradientAt(box, 0, h)};
+					command.hasGradient = true;
+					command.gradientFrom = ConvertColor(box.gradient_from);
+					command.gradientTo = ConvertColor(box.gradient_to);
+					command.gradientAngle = box.gradient_angle;
+					AddQuad(data, command, static_cast<float>(box.rect.x), static_cast<float>(box.rect.y), w, h, 0, 0, 1, 1, corners);
+				} else {
+					AddQuad(data, command, static_cast<float>(box.rect.x), static_cast<float>(box.rect.y),
+						static_cast<float>(box.rect.w), static_cast<float>(box.rect.h), 0, 0, 1, 1,
+						ConvertColor(box.background));
+				}
 				data.commands.push_back(command);
 				break;
 			}
@@ -237,10 +285,12 @@ DrawData Canvas::BuildDrawData() {
 				command.rect = ConvertRect(image.rect);
 				command.imageId = image.image_id;
 				command.radius = image.radius;
+				command.radii = {image.radii[0], image.radii[1], image.radii[2], image.radii[3]};
 				command.imageFilter = image.filter;
+				// The vertex color tints the texture, so its alpha is the image's opacity.
 				AddQuad(data, command, static_cast<float>(image.rect.x), static_cast<float>(image.rect.y),
 					static_cast<float>(image.rect.w), static_cast<float>(image.rect.h), 0, 0, 1, 1,
-					{1, 1, 1, 1});
+					{1, 1, 1, std::min(1.0f, std::max(0.0f, image.opacity))});
 				data.commands.push_back(command);
 				if (!imageIndices.contains(image.image_id)) {
 					imageIndices.emplace(image.image_id, data.images.size());

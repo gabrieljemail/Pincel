@@ -48,10 +48,16 @@ struct DrawCommand {
 	std::size_t firstIndex = 0;
 	std::size_t indexCount = 0;
 	std::uint64_t imageId = 0;
-	std::int32_t radius = 0;
+	std::int32_t radius = 0; // The largest of `radii`, for a renderer that draws one radius for every corner.
+	std::array<std::int32_t, 4> radii{}; // top-left, top-right, bottom-right, bottom-left
 	std::array<std::int32_t, 4> border{}; // top, right, bottom, left
 	DrawColor borderColor;
 	std::uint8_t imageFilter = 0; // 0 smooth, 1 nearest
+	// A Box with a gradient: the quad's vertex colors already hold it (so a renderer that multiplies the fill by the
+	// vertex color needs nothing more), and these say what it is for a renderer that wants to draw it another way.
+	bool hasGradient = false;
+	DrawColor gradientFrom, gradientTo;
+	float gradientAngle = 180.0f; // CSS's: 0 runs bottom to top, 90 left to right, 180 top to bottom.
 };
 
 struct ImageTextureView {

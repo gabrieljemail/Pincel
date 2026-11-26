@@ -15,100 +15,126 @@ There are two ways you'll interact with Pincel to draw your UIs:
 When you want to tell Pincel what you want to draw, you add a type of `Element` to the `Canvas`.
 Pincel provides the following built-in Elements:
 - `Text`: Draws text using style rules included in the Element, such as font, size, weight, color, etc.
+- `RichText`: Text in runs that look different (a color, bold, italic, underline), wrapped together as one piece, such as a chat line.
 - `Image`: Draws a texture from a provided image buffer, or reads a buffer from a provided file path.
-- `Stack`: A container that organizes its children in order, either vertically or horizontally.
-- `Button`: A container that can hold a click action, such as a button that sends you to another page.
+- `Stack`: A container that organizes its children in order, either vertically or horizontally (`Row` and `Column` in XML).
+- `Button`: A clickable container, such as a button that sends you to another page. It looks like a button already (rounded, lighter under the cursor, darker while pressed), and you read clicks with `WasClicked()`.
 - `Input`: An interactable element that allows users to type text or numbers in one or more lines.
-- `Switch`: An interactable element that toggles between two boolean states, ON and OFF.
-- `Select`: An interactable element that allows users to pick from multiple options and holds the selected index.
+
+`Switch` (toggles between ON and OFF) and `Select` (picks from multiple options) are planned, but not implemented yet.
 
 Elements are stored in heap memory as a tree, like this:
 ```text
 +------------------------+
 |         Button         |
-| Action: () -> void     |
+| Click: WasClicked()    |
 | Style: { ... }         |
 +------------------------+
     |                |
 Image(...)      Text("...")
 ```
 
-You can define your own element type by defining a class that implements the virtual class `Element`, if using the C++ API:
-```cpp
-#include <Pincel/Element.hpp>
-class MyElement : Pincel::Element { ... };
-```
+In C++, an `Element` is a small handle to an element that lives in the tree (which Rust owns), so it is cheap to copy and safe to keep after the element is removed (`IsValid()` says whether it still exists). New kinds of element are not something you can define from C++ yet; they are added to the Rust core (`ElementKind`).
 
 There are two ways to get stuff in your tree:
-- **Programatically:** Use standard C++ classes and functions to make your own tree, such as using the `Pincel::Text("...", Pincel::Style { ... })` constructor. Because the C++ API eventually translates to Rust, you can also use Rust and link against the crate.
-- **Declaratively:** Call `Pincel::Canvas::LoadFrom("...")` to load a tree from an XML file path.
+- **Programatically:** Use the C++ API on `Canvas::Root()`, such as `root.AddText("...").SetFontSize(24)`, or `element.Set("padding", "8 12")`, which takes any attribute the XML does. Because the C++ API wraps the Rust core, you can also use Rust and link against the crate.
+- **Declaratively:** Call `Pincel::Canvas::LoadFrom("...")` to load a whole tree from an XML file path (or `LoadFromString` for XML in memory). Both return `false`, and set `Pincel::LastError()` to every mistake in the file with its line and column, if the file is wrong, and then change nothing.
 
 If using the XML approach, here is an example:
 ```xml
-<!-- Only text properties will be inherited to children, so the text below is also a dark theme, unless a child sets a value to exactly "inherit". -->
+<!-- Only text properties are inherited by children, so all the text below is also light-on-dark, unless a child sets a value (or says "inherit" to take its parent's back). -->
 <Canvas background="#262626" foreground="#f7f7f7">
-	<!-- Defines the base style properties for each element. -->
+	<!-- Variables are used as $name in any attribute value. -->
+	<Var name="accent" value="#0060cb"/>
+
+	<!-- Defines the base style properties for each element, and named classes. -->
 	<Theme>
 		<!-- These tags don't actually make an element, they are base styles because they are inside a <Theme> tag. That's also why they are self-closing here. -->
-		<!-- Also, properties that have a colon after them are objects, and after the colon is the key. -->
-		<!-- Padding and margin have these keys, where right takes precedence over left: { u16 base, u16 x, u16 y, /* u16 top, right, bottom, left */ } -->
-		<!-- Lastly, the hover key for colors is implemented independently by the element, which the built-in Button does implement. -->
-		<Button background="#0060cb" background:hover="#2282ed" foreground="#f7f7f7" margin:top="8" alignItems:x="center" alignItems:y="center" padding:base="8" padding:x="12" cornerRadius="8" />
+		<!-- Properties that have a colon after them are parts of the property before it: padding:base, padding:x, padding:y and padding:top/right/bottom/left. A part that is more specific wins (sides, then x and y, then base). -->
+		<!-- The hover key for colors is implemented independently by the element, which the built-in Button does implement. -->
+		<Button background="$accent" background:hover="#2282ed" foreground="#f7f7f7" margin:top="8" alignItems:x="center" alignItems:y="center" padding:base="8" padding:x="12" cornerRadius="8" transition="0.12s ease-out"/>
+		<!-- An element opts into a class with classes="..." (and the class can be limited to one element with for="Button"). -->
+		<Class name="muted" foreground="#a9a9a9"/>
 	</Theme>
 	<Stack orientation="vertical">
 		<Text fontSize="24" fontWeight="600" margin:bottom="8">Hello, World!</Text>
-		<Text foreground="#a9a9a9">This page was created with XML and Pincel.</Text>
-		<!-- Accessed with Canvas::GetFromID("...") -->
-		<Button id="myButton" classes="button">
+		<Text classes="muted">This page was created with XML and Pincel.</Text>
+		<!-- Accessed with Canvas::Find("myButton") -->
+		<Button id="myButton">
 			<Text>Surprise Button</Text>
 		</Button>
 	</Stack>
 </Canvas>
 ```
 
+XML can do more than set a color and a size. Elements can be **faded** (`opacity`), **moved** (`translateX`, `translateY`), given **shadows**, **gradients** and a different radius on each corner, **animated** (transitions, and keyframe animations with `<Animation>`), and **attached** to each other or to the borders of the window the way Android's `RelativeLayout` and `ConstraintLayout` do (`anchor:left="@sidebar.right"`, `below="@title"`, `dock="bottom horizontal"`). Sizes can be pixels, percentages, `fill`, or a share of the room left (`weight`), with `minWidth` and `maxWidth` limits, and `margin` and `padding` can be given per side.
+
+Everything is described in [docs/XML.md](docs/XML.md): every element and attribute (generated from the table the loader uses, so it stays right), how layout, anchors, opacity and animation behave, and what a visual editor needs. A complete example is [src/pincel/rust/examples/layouts/showcase.xml](src/pincel/rust/examples/layouts/showcase.xml).
+
 ### Textures
-Pincel is not an engine that does the whole stack for you. Because Pincel is designed to be embedded, your application needs to handle the graphics backend, while Pincel provides the rasterized texture for you to render.
+Pincel is not an engine that does the whole stack for you. Because Pincel is designed to be embedded, your application handles the graphics backend, while Pincel gives you the pixels or the draw data to render. (There is also an optional managed OpenGL window, `Pincel::CreateWindow()`, that does the graphics for you; the example application uses it.)
 For the same reason, you also need to provide the input data Pincel uses to handle interactions.
+
+There are three ways to get what Pincel drew:
+- `Canvas::Draw()` rasterizes on the CPU into a `Texture` (RGBA8, premultiplied alpha) that you upload and draw as one quad. It only redraws, and tells you which rectangle changed, when something did.
+- `Canvas::BuildDrawData()` gives vertices, indices and image and glyph atlas views, for a renderer that draws the boxes, glyphs and images on the GPU itself (gradients and opacity are in the vertex colors).
+- `Canvas::DrawCommands()` gives the raw command list (the C `PincelDrawCmdList`).
 
 Here is an example that describes what you need to do each frame:
 ```cpp
 #include <Pincel/Pincel.hpp>
+#include <cstdio>
 
 using namespace Pincel;
 
-Canvas* canvas = nullptr;
-String pagePath = "pages/index.xml";
+Canvas canvas;
+std::uint64_t uploadedVersion = 0;
 
 // You call this in another file.
-void MyInit() {
-	Pincel::Init(); // You can just use Init(), but this is clearer.
-	Pincel::SetFlag("useAlpha", false); // This example is a desktop app, so disable alpha.
-	canvas = GetCanvas();
-	canvas->LoadFrom(pagePath); // The example above.
+void MyInit(std::uint32_t width, std::uint32_t height) {
+	Pincel::Init(); // Checks the pincel library is the version these headers are for.
+	canvas.SetSize(width, height); // Usually the size of your framebuffer.
+	canvas.SetBackground(Color::Hex("#262626"));
+	if (!canvas.LoadFrom("pages/index.xml")) { // The example above.
+		std::string_view why = Pincel::LastError(); // Every mistake, one per line: file:line:column: message
+		std::fprintf(stderr, "%.*s\n", static_cast<int>(why.size()), why.data());
+	}
 }
 
 // Called each frame by your graphics handler.
 void MyDrawMethod() {
 	// Provide inputs.
-	MouseInput mouse{};
-	KeyboardInput keyboard{};
-	// ...call your own input system methods...
-	
+	MouseInput mouse; // x and y are in canvas pixels
+	KeyboardInput keyboard;
+	// ...fill them in from your own input system...
+	canvas.SetInput(mouse, keyboard);
+
 	// Rasterize a texture from Pincel.
-	Texture* texture = canvas->Draw();
-	// ...upload the `texture->data` to the GPU...
+	Texture* texture = canvas.Draw();
+	if (texture->version != uploadedVersion) {
+		// ...upload `texture->data` (or only `texture->dirty`) to the GPU...
+		uploadedVersion = texture->version;
+	}
+
+	// Read what the user did to the elements.
+	if (auto button = canvas.Find("myButton"); button && button->WasClicked()) {
+		// ...
+	}
+
+	// Keep drawing while a transition or animation is running; an idle frame costs almost nothing.
+	bool needsAnotherFrame = canvas.IsAnimating();
 }
 ```
 
 ## Using Pincel
 If you are convinced by the stuff above, you'll be happy to know that Pincel is tiny!
 To use it, you have two options:
-1. **Linkng:** Add pincel.dll (or pincel.so) to your build system's link targets.
-2. **Bundling:** Place Pincel's header files somewhere in your code and include them in your build system.
+1. **Linking:** Build Pincel as a shared library (`-DPINCEL_BUILD_SHARED=ON` gives pincel.dll or pincel.so) and add it to your build system's link targets. `Pincel::Init()` refuses to start if the library and your headers are not the same version.
+2. **Bundling:** Build it as the static library it is by default (pincel.lib or libpincel.a) and link that, with the header files from `src/pincel/cpp/include` in your include path.
 
-It is recommended to use the linking approach.
+You need a Rust toolchain (cargo, which builds the core) and a C++20 compiler (the build files expect clang with Ninja: `scripts/CMake.ps1`, then `scripts/build.ps1`).
 
-If you need help getting started, just clone this repo, which uses the bundling approach and creates an example desktop application with GLFW, OpenGL 4.6, and Pincel.
+If you need help getting started, just clone this repo, which creates an example desktop application (a notes app) with GLFW and OpenGL, and a benchmark.
 
 
 ## Using Pincel from Rust
@@ -122,6 +148,6 @@ pincel_core = { path = "../Pincel/src/pincel/rust", default-features = false }
 [profile.dev.package.pincel_core]
 opt-level = 3
 ```
-`default-features = false` turns off the `ffi` feature, the C ABI that `pincel.dll` and the C++ API are built on, so those `pincel_*` symbols don't end up in your own binary or DLL. See `src/pincel/rust/examples/hello.rs` (`cargo run --example hello --no-default-features`) for a UI built in Rust and rasterized to a PNG.
+`default-features = false` turns off the `ffi` feature, the C ABI that `pincel.dll` and the C++ API are built on, so those `pincel_*` symbols don't end up in your own binary or DLL. See `src/pincel/rust/examples/hello.rs` (`cargo run --example hello --no-default-features`) for a UI built in Rust and rasterized to a PNG, and `src/pincel/rust/examples/xml_demo.rs` (`cargo run --example xml_demo --no-default-features -- layouts/showcase.xml out.png 640 480 0.4`) for one loaded from XML with `canvas.load_xml_file(path)`.
 
 One rule: don't hand a `Canvas` between your Rust copy of Pincel and a `pincel.dll`. Each copy has its own element registry, fonts and flags, so pointers and ids from one mean nothing to the other. Pass pixels or draw commands across instead.

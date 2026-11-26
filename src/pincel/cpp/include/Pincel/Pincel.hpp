@@ -21,6 +21,10 @@ PINCEL_API bool InitChecked(std::uint32_t headerVersion);
 
 PINCEL_API bool IsInitialized();
 PINCEL_API std::string_view Version();
+
+/// Everything an XML layout can say, as JSON: the elements, and every attribute with its type, group, default,
+/// description and the elements it applies to. For tools such as a visual editor. See docs/XML.md.
+PINCEL_API std::string_view MarkupSchema();
 PINCEL_API Canvas* GetCanvas();
 
 /// Starts Pincel. Call it before anything else.

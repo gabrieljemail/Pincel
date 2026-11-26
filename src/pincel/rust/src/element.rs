@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::anim::{ColorAnim, Transition};
+use crate::anchor::Anchors;
+use crate::anim::{AnimProps, Animation, ColorAnim, ScalarAnim, Transition};
 use crate::dirty::invalidate;
 use crate::draw_cmd::Rect;
 use crate::input::{Interaction, UpdateCtx, BUTTON_LEFT};
@@ -109,13 +110,16 @@ pub struct ScrollState {
     pub max_y: i32,
 }
 
-/// The colors an element is showing right now, which differ from its style's while a transition is under way.
+/// What an element is showing right now, which differs from its style's while a transition or animation is under way.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ShownColors {
+pub struct Shown {
     pub background: Color,
     pub border_color: Color,
     /// `None` while the element doesn't set a text color of its own, and takes its parent's.
     pub foreground: Option<Color>,
+    pub opacity: f32,
+    pub translate_x: f32,
+    pub translate_y: f32,
 }
 
 #[derive(Default)]
@@ -123,6 +127,9 @@ pub(crate) struct ColorAnims {
     background: ColorAnim,
     border_color: ColorAnim,
     foreground: ColorAnim,
+    opacity: ScalarAnim,
+    translate_x: ScalarAnim,
+    translate_y: ScalarAnim,
 }
 
 /// A node in the element tree.
@@ -130,6 +137,12 @@ pub struct Element {
     pub id: String,
     pub classes: String,
     pub style: Style,
+    /// What this element is attached to, if anything. An element with anchors is placed against them instead of
+    /// being in its parent's flow. See [`crate::anchor`].
+    pub anchors: Anchors,
+    /// A keyframe animation this element plays when it first appears and each time it is shown again after being
+    /// hidden. Set it (with [`crate::dirty::invalidate`] after) or leave it `None`.
+    pub animation: Option<Animation>,
     pub kind: ElementKind,
     /// Each child is boxed so its address never changes when siblings are added.
     /// The C++ side holds raw pointers to elements, and a `Vec<Element>` would move them on growth.
@@ -152,8 +165,11 @@ pub struct Element {
 
     /// What the element's colors are showing as of the last [`Element::advance`], or `None` before the first. Layout
     /// uses these (through [`Element::background`] and friends) rather than the style, so transitions can be drawn.
-    pub shown: Option<ShownColors>,
+    pub shown: Option<Shown>,
     pub(crate) anims: ColorAnims,
+    /// When the animation set off on the canvas's clock, or `None` while it isn't running because the element is
+    /// hidden (or hasn't been seen yet).
+    pub(crate) anim_started: Option<f64>,
 
     /// For an element whose `overflow` is `Scroll`. Layout keeps it within what the content allows.
     pub scroll: ScrollState,
@@ -163,6 +179,24 @@ impl Element {
     /// The background that is showing: the style's, except while it is fading to a new one.
     pub fn background(&self) -> Color {
         self.shown.map_or(self.style.background, |s| s.background)
+    }
+
+    /// How opaque the element is right now (1.0 is as drawn), after any fade or animation. Never outside 0.0 to 1.0.
+    pub fn opacity(&self) -> f32 {
+        let opacity = self.shown.map_or(self.style.opacity, |s| s.opacity);
+        if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) }
+    }
+
+    /// How far the element is moved right and down right now, in pixels, after any transition or animation.
+    pub fn translate(&self) -> (f32, f32) {
+        let (x, y) = self.shown.map_or((self.style.translate_x, self.style.translate_y), |s| (s.translate_x, s.translate_y));
+        (if x.is_finite() { x } else { 0.0 }, if y.is_finite() { y } else { 0.0 })
+    }
+
+    /// Whether the element is placed against something (an anchor, or a `position` other than `Flow`) instead of
+    /// being in its parent's flow.
+    pub fn is_placed(&self) -> bool {
+        self.style.position != crate::style::Position::Flow || !self.anchors.is_empty()
     }
 
     /// The background the element is heading for: the pressed one while pressed, the hover one while hovered (as of the
@@ -189,34 +223,78 @@ impl Element {
     /// The text properties this element passes down: its own where set, and `inherited` for the rest.
     pub fn text_style(&self, inherited: &TextStyle) -> TextStyle {
         let mut text = self.style.text_style(inherited);
-        if let (Some(_), Some(shown)) = (self.style.foreground, self.shown.and_then(|s| s.foreground)) {
+        if let Some(shown) = self.shown.and_then(|s| s.foreground) {
             text.foreground = shown;
         }
         text
     }
 
-    /// Brings the colors that are showing up to date for the time `now` (seconds on the canvas's clock), starting a
-    /// fade if the style's target changed. Returns whether anything showing changed, and whether a color is still
-    /// on its way somewhere.
-    pub fn advance(&mut self, now: f64) -> (bool, bool) {
+    /// Brings what is showing up to date for the time `now` (seconds on the canvas's clock), starting a change if the
+    /// style's target moved, and applying the keyframe animation. `shown_above` is whether everything this element is
+    /// inside is shown, which is what makes an animation start (and start again after being hidden). Returns whether
+    /// anything showing changed, and whether something is still on its way.
+    pub fn advance(&mut self, now: f64, shown_above: bool) -> (bool, bool) {
         let transition = self.style.transition;
-        let background = self.anims.background.update(self.target_background(), now, &transition);
-        let border_color = self.anims.border_color.update(self.style.border_color, now, &transition);
-        let foreground = match self.style.foreground {
+        let mut background = self.anims.background.update(self.target_background(), now, &transition);
+        let mut border_color = self.anims.border_color.update(self.style.border_color, now, &transition);
+        let mut foreground = match self.style.foreground {
             Some(target) => Some(self.anims.foreground.update(target, now, &transition)),
             None => {
                 self.anims.foreground.reset();
                 None
             }
         };
+        let mut opacity = self.anims.opacity.update(self.style.opacity, now, &transition);
+        let mut translate_x = self.anims.translate_x.update(self.style.translate_x, now, &transition);
+        let mut translate_y = self.anims.translate_y.update(self.style.translate_y, now, &transition);
+        let mut moving = self.anims.background.is_moving(now, &transition)
+            || self.anims.border_color.is_moving(now, &transition)
+            || self.anims.foreground.is_moving(now, &transition)
+            || self.anims.opacity.is_moving(now, &transition)
+            || self.anims.translate_x.is_moving(now, &transition)
+            || self.anims.translate_y.is_moving(now, &transition);
 
-        let shown = ShownColors { background, border_color, foreground };
+        // A keyframe animation starts when the element is first shown and starts over each time it comes back.
+        if !(shown_above && self.style.visible) {
+            self.anim_started = None;
+        } else if self.animation.is_some() && self.anim_started.is_none() {
+            self.anim_started = Some(now);
+        }
+        if let (Some(animation), Some(started)) = (&self.animation, self.anim_started) {
+            let base = AnimProps {
+                opacity: Some(opacity),
+                translate_x: Some(translate_x),
+                translate_y: Some(translate_y),
+                background: Some(background),
+                border_color: Some(border_color),
+                // An element that takes its text color from its parent has nothing to mix with, so the keyframes' own
+                // first color stands in for it.
+                foreground: foreground.or_else(|| animation.keyframes.frames.iter().find_map(|f| f.props.foreground)),
+            };
+            let (props, going) = animation.at(now - started, &base);
+            moving |= going;
+            if let Some(props) = props {
+                opacity = props.opacity.unwrap_or(opacity);
+                translate_x = props.translate_x.unwrap_or(translate_x);
+                translate_y = props.translate_y.unwrap_or(translate_y);
+                background = props.background.unwrap_or(background);
+                border_color = props.border_color.unwrap_or(border_color);
+                foreground = props.foreground.or(foreground);
+            }
+        }
+
+        let shown = Shown { background, border_color, foreground, opacity, translate_x, translate_y };
         let changed = self.shown != Some(shown);
         self.shown = Some(shown);
-        let moving = self.anims.background.is_moving(now, &transition)
-            || self.anims.border_color.is_moving(now, &transition)
-            || self.anims.foreground.is_moving(now, &transition);
         (changed, moving)
+    }
+
+    /// Starts the element's keyframe animation again from the beginning, at the next draw. Does nothing if it has none.
+    pub fn restart_animation(&mut self) {
+        if self.animation.is_some() {
+            self.anim_started = None;
+            invalidate();
+        }
     }
 
     pub fn new(kind: ElementKind) -> Element {
@@ -224,6 +302,8 @@ impl Element {
             id: String::new(),
             classes: String::new(),
             style: Style::default(),
+            anchors: Anchors::default(),
+            animation: None,
             kind,
             children: Vec::new(),
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
@@ -234,6 +314,7 @@ impl Element {
             parent: std::ptr::null_mut(),
             shown: None,
             anims: ColorAnims::default(),
+            anim_started: None,
             scroll: ScrollState::default(),
         }
     }

@@ -3,7 +3,7 @@
 use crate::draw_cmd::{DrawCmd, Rect};
 use crate::element::Image;
 use crate::font::{FontKey, Fonts};
-use crate::style::{Color, ImageFilter, TextShadow};
+use crate::style::{Color, Gradient, ImageFilter, TextShadow};
 
 /// RGBA8 pixels, 4 bytes each, rows tightly packed with row 0 at the top.
 /// Colors are premultiplied by alpha, so an opaque canvas background gives opaque pixels.
@@ -106,11 +106,11 @@ impl Texture {
                 }
             }
             match cmd {
-                DrawCmd::Box { rect, background, border, border_color, radius, clip } => {
+                DrawCmd::Box { rect, background, border, border_color, radii, gradient, clip } => {
                     let rect = Rect { y: rect.y + dy, ..*rect };
                     if !off_screen(rect.y, rect.h) {
                         let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
-                        self.draw_box(rect, *background, *border, *border_color, *radius, clip);
+                        self.draw_box(rect, *background, *border, *border_color, *radii, gradient.as_ref(), clip);
                     }
                 }
                 DrawCmd::Text { x, y, text, font, font_size, color, clip, shadow } => {
@@ -122,11 +122,11 @@ impl Texture {
                         self.draw_text(fonts, *x, y, text, *font, *font_size, *color, clip, *shadow);
                     }
                 }
-                DrawCmd::Image { rect, image, radius, filter, clip } => {
+                DrawCmd::Image { rect, image, radii, opacity, filter, clip } => {
                     let rect = Rect { y: rect.y + dy, ..*rect };
                     if !off_screen(rect.y, rect.h) {
                         let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
-                        self.draw_image(rect, image, *radius, *filter, clip);
+                        self.draw_image(rect, image, *radii, *opacity, *filter, clip);
                     }
                 }
             }
@@ -150,8 +150,28 @@ impl Texture {
         }
     }
 
+    /// Fills `rect` (corners rounded by `radii`) with a gradient, only inside `bounds`. `rect` is what the gradient
+    /// spans, so its ends land on the box's edges.
+    fn fill_gradient(&mut self, rect: Rect, radii: [i32; 4], gradient: &Gradient, bounds: Rect) {
+        let Some((x0, y0, x1, y1)) = self.clip(rect.intersect(bounds)) else { return };
+        let mask = radii.iter().any(|&r| r > 0).then(|| RoundRect::new(rect, radii));
+        let line = gradient.line(rect.w as f32, rect.h as f32);
+        for y in y0..y1 {
+            let fy = y as f32 + 0.5;
+            for x in x0..x1 {
+                let fx = x as f32 + 0.5;
+                let coverage = mask.as_ref().map_or(1.0, |m| m.coverage(fx, fy));
+                if coverage > 0.0 {
+                    let color = gradient.color_at(line.t(fx - rect.x as f32, fy - rect.y as f32));
+                    blend_color(self.pixel_mut(x, y), color, coverage);
+                }
+            }
+        }
+    }
+
     /// Draws a box with a border and rounded corners, only inside `clip` if there is one.
-    fn draw_box(&mut self, rect: Rect, background: Color, border: [i32; 4], border_color: Color, radius: i32, clip: Option<Rect>) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_box(&mut self, rect: Rect, background: Color, border: [i32; 4], border_color: Color, radii: [i32; 4], gradient: Option<&Gradient>, clip: Option<Rect>) {
         // With no clip, everything is fair game (and the texture's own edges are applied further down).
         let bounds = clip.unwrap_or(Rect { x: i32::MIN / 2, y: i32::MIN / 2, w: i32::MAX, h: i32::MAX });
         // Borders can't be wider than the box.
@@ -162,7 +182,20 @@ impl Texture {
         let right = right.min(rect.w - left);
         let border = [top, right, bottom, left];
 
-        let radius = radius.min(rect.w.min(rect.h) / 2);
+        let half = rect.w.min(rect.h) / 2;
+        let radii = radii.map(|r| r.clamp(0, half));
+        let radius = radii.into_iter().max().unwrap_or(0);
+
+        // A gradient is drawn first, inside the border, and the rest of the box is then just its border.
+        let background = if let Some(gradient) = gradient {
+            let inner_rect = Rect { x: rect.x + left, y: rect.y + top, w: rect.w - left - right, h: rect.h - top - bottom };
+            let widest = top.max(right).max(bottom).max(left);
+            self.fill_gradient(inner_rect, radii.map(|r| (r - widest).max(0)), gradient, bounds);
+            Color::TRANSPARENT
+        } else {
+            background
+        };
+
         if radius <= 0 {
             self.fill_straight_box(rect, rect.intersect(bounds), background, border, border_color);
             return;
@@ -170,7 +203,8 @@ impl Texture {
 
         // Only the four corner squares are curved. Everywhere else the edges are straight and the pixel grid
         // makes them exact, so the rest of the box is filled like a square one, in three rectangles. The curve
-        // is costly per pixel, and a big box is mostly not corner.
+        // is costly per pixel, and a big box is mostly not corner. (With different radii the squares are the size
+        // of the biggest, and the distance field gives each corner its own curve inside them.)
         let r = radius;
         let straight = [
             Rect { x: rect.x + r, y: rect.y, w: rect.w - 2 * r, h: r },
@@ -185,11 +219,11 @@ impl Texture {
         // the inner shape (the border box minus the border, with a smaller radius). The ring between them is the border.
         // The inner shape's curve fits inside the corner squares too, because its radius is the outer one minus the
         // widest border.
-        let outer = RoundRect::new(rect, radius);
+        let outer = RoundRect::new(rect, radii);
         let inner_rect = Rect { x: rect.x + left, y: rect.y + top, w: rect.w - left - right, h: rect.h - top - bottom };
         let inner = (inner_rect.w > 0 && inner_rect.h > 0).then(|| {
             let widest = top.max(right).max(bottom).max(left);
-            RoundRect::new(inner_rect, (radius - widest).max(0))
+            RoundRect::new(inner_rect, radii.map(|r| (r - widest).max(0)))
         });
 
         let corners = [
@@ -268,17 +302,21 @@ impl Texture {
         }
     }
 
-    /// Stretches `image` to fill `rect`, with its corners rounded by `radius`.
+    /// Stretches `image` to fill `rect`, with its corners rounded by `radii`, at `opacity` of its own alpha.
     ///
     /// Drawn at its own size, or with `Nearest`, it is a copy of the pixels (blended where they are translucent,
     /// and skipped where they are fully transparent), which is cheap. Otherwise upscaling is bilinear, and
     /// downscaling averages a grid of bilinear samples across each destination pixel's footprint in the source,
     /// so shrinking a large image doesn't alias.
     /// Only the part inside `clip`, if there is one, is drawn.
-    fn draw_image(&mut self, rect: Rect, image: &Image, radius: i32, filter: ImageFilter, clip: Option<Rect>) {
+    fn draw_image(&mut self, rect: Rect, image: &Image, radii: [i32; 4], opacity: f32, filter: ImageFilter, clip: Option<Rect>) {
         let visible = clip.map_or(rect, |c| rect.intersect(c));
         let Some((x0, y0, x1, y1)) = self.clip(visible) else { return };
-        let mask = (radius > 0).then(|| RoundRect::new(rect, radius));
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        let mask = radii.iter().any(|&r| r > 0).then(|| RoundRect::new(rect, radii));
 
         let same_size = rect.w == image.width as i32 && rect.h == image.height as i32;
         if filter == ImageFilter::Nearest || same_size {
@@ -296,10 +334,10 @@ impl Texture {
                     let texel = &image.data[i..i + 4];
                     let alpha = texel[3];
 
-                    if alpha == 255 && coverage >= 1.0 {
+                    if alpha == 255 && coverage >= 1.0 && opacity >= 1.0 {
                         self.pixel_mut(x, y).copy_from_slice(&[texel[0], texel[1], texel[2], 255]);
                     } else if alpha != 0 {
-                        let a = f32::from(alpha) / 255.0 * coverage;
+                        let a = f32::from(alpha) / 255.0 * coverage * opacity;
                         blend_color(self.pixel_mut(x, y), Color { r: texel[0], g: texel[1], b: texel[2], a }, 1.0);
                     }
                 }
@@ -334,7 +372,7 @@ impl Texture {
                 }
 
                 let count = (nx * ny) as f32;
-                let src = sum.map(|s| s / count * coverage);
+                let src = sum.map(|s| s / count * coverage * opacity);
                 let inv = 1.0 - src[3] / 255.0;
                 let px = self.pixel_mut(x, y);
                 for c in 0..4 {
@@ -366,33 +404,43 @@ pub fn cmd_bounds(cmd: &DrawCmd, dy: i32, fonts: &mut Fonts) -> Rect {
 }
 
 /// A rectangle with rounded corners, as a signed distance field, which gives anti-aliased edges for free.
+/// Each corner has its own radius.
 struct RoundRect {
     cx: f32,
     cy: f32,
-    /// Half the width and height, minus the radius.
-    hx: f32,
-    hy: f32,
-    r: f32,
+    /// Half the width and height.
+    hw: f32,
+    hh: f32,
+    /// `[top-left, top-right, bottom-right, bottom-left]`.
+    r: [f32; 4],
 }
 
 impl RoundRect {
-    fn new(rect: Rect, radius: i32) -> RoundRect {
-        let r = (radius.max(0) as f32).min(rect.w.min(rect.h) as f32 / 2.0);
+    fn new(rect: Rect, radii: [i32; 4]) -> RoundRect {
+        let limit = rect.w.min(rect.h) as f32 / 2.0;
         RoundRect {
             cx: rect.x as f32 + rect.w as f32 / 2.0,
             cy: rect.y as f32 + rect.h as f32 / 2.0,
-            hx: rect.w as f32 / 2.0 - r,
-            hy: rect.h as f32 / 2.0 - r,
-            r,
+            hw: rect.w as f32 / 2.0,
+            hh: rect.h as f32 / 2.0,
+            r: radii.map(|r| (r.max(0) as f32).min(limit)),
         }
     }
 
     /// How much of the pixel centered at `(x, y)` is inside the shape, 0.0 to 1.0.
     /// The distance to the edge in pixels, offset by half a pixel, is a good estimate of the covered area.
     fn coverage(&self, x: f32, y: f32) -> f32 {
-        let qx = (x - self.cx).abs() - self.hx;
-        let qy = (y - self.cy).abs() - self.hy;
-        let distance = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - self.r;
+        let (px, py) = (x - self.cx, y - self.cy);
+        // The corner this point is nearest decides which radius shapes the edge here.
+        let r = match (px >= 0.0, py >= 0.0) {
+            (false, false) => self.r[0],
+            (true, false) => self.r[1],
+            (true, true) => self.r[2],
+            (false, true) => self.r[3],
+        };
+        let qx = px.abs() - (self.hw - r);
+        let qy = py.abs() - (self.hh - r);
+        let distance = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
         (0.5 - distance).clamp(0.0, 1.0)
     }
 }
@@ -484,7 +532,8 @@ mod tests {
                 background: RED,
                 border: [1, 1, 1, 1],
                 border_color: BLUE,
-                radius: 0,
+                radii: [0; 4],
+                gradient: None,
                 clip: None,
             }],
         );
@@ -532,7 +581,7 @@ mod tests {
     }
 
     fn rounded(rect: Rect, radius: i32, border: i32) -> DrawCmd {
-        DrawCmd::Box { rect, background: RED, border: [border; 4], border_color: BLUE, radius, clip: None }
+        DrawCmd::Box { rect, background: RED, border: [border; 4], border_color: BLUE, radii: [radius; 4], gradient: None, clip: None }
     }
 
     #[test]
@@ -574,9 +623,9 @@ mod tests {
     /// The slow, obviously right way to draw a rounded box: ask the distance field about every pixel.
     fn reference_rounded_box(t: &mut Texture, rect: Rect, background: Color, border: [i32; 4], border_color: Color, radius: i32) {
         let [top, right, bottom, left] = border;
-        let outer = RoundRect::new(rect, radius);
+        let outer = RoundRect::new(rect, [radius; 4]);
         let inner_rect = Rect { x: rect.x + left, y: rect.y + top, w: rect.w - left - right, h: rect.h - top - bottom };
-        let inner = (inner_rect.w > 0 && inner_rect.h > 0).then(|| RoundRect::new(inner_rect, (radius - top.max(right).max(bottom).max(left)).max(0)));
+        let inner = (inner_rect.w > 0 && inner_rect.h > 0).then(|| RoundRect::new(inner_rect, [(radius - top.max(right).max(bottom).max(left)).max(0); 4]));
         let (x0, y0, x1, y1) = t.clip(rect).unwrap();
         for y in y0..y1 {
             for x in x0..x1 {
@@ -611,7 +660,7 @@ mod tests {
             let radius = radius.min(rect.w.min(rect.h) / 2);
             let mut fast = white(60, 50);
             let mut slow = white(60, 50);
-            fast.draw_box(rect, background, border, border_color, radius, None);
+            fast.draw_box(rect, background, border, border_color, [radius; 4], None, None);
             reference_rounded_box(&mut slow, rect, background, border, border_color, radius);
             assert!(fast.data == slow.data, "rounded box differs for {rect:?} radius {radius} border {border:?}");
         }
@@ -637,7 +686,7 @@ mod tests {
     }
 
     fn draw_image(t: &mut Texture, rect: Rect, image: &Arc<Image>, radius: i32) {
-        run(t, &[DrawCmd::Image { rect, image: image.clone(), radius, filter: ImageFilter::Smooth, clip: None }]);
+        run(t, &[DrawCmd::Image { rect, image: image.clone(), radii: [radius; 4], opacity: 1.0, filter: ImageFilter::Smooth, clip: None }]);
     }
 
     #[test]
@@ -764,7 +813,7 @@ mod tests {
     fn boxes_are_cut_off_at_their_clip() {
         let mut t = white(20, 20);
         let clip = Some(Rect { x: 5, y: 5, w: 6, h: 6 });
-        let cmd = |radius, border| DrawCmd::Box { rect: Rect { x: 0, y: 0, w: 20, h: 20 }, background: RED, border: [border; 4], border_color: BLUE, radius, clip };
+        let cmd = |radius, border| DrawCmd::Box { rect: Rect { x: 0, y: 0, w: 20, h: 20 }, background: RED, border: [border; 4], border_color: BLUE, radii: [radius; 4], gradient: None, clip };
         for (radius, border) in [(0, 0), (0, 2), (8, 0), (8, 3)] {
             let mut t = white(20, 20);
             run(&mut t, &[cmd(radius, border)]);
@@ -776,7 +825,7 @@ mod tests {
             }
             assert_ne!(pixel(&t, 7, 7), WHITE, "radius {radius} border {border}: and inside it is drawn");
         }
-        run(&mut t, &[DrawCmd::Box { rect: Rect { x: 0, y: 0, w: 4, h: 4 }, background: RED, border: [0; 4], border_color: BLUE, radius: 0, clip }]);
+        run(&mut t, &[DrawCmd::Box { rect: Rect { x: 0, y: 0, w: 4, h: 4 }, background: RED, border: [0; 4], border_color: BLUE, radii: [0; 4], gradient: None, clip }]);
         assert_eq!(pixel(&t, 1, 1), WHITE, "a box wholly outside its clip draws nothing");
     }
 
@@ -785,7 +834,7 @@ mod tests {
         // The same command drawn 10px higher: the clip has to go with it.
         let mut fonts = Fonts::new();
         let mut t = white(30, 30);
-        let cmd = DrawCmd::Box { rect: Rect { x: 0, y: 10, w: 30, h: 30 }, background: RED, border: [0; 4], border_color: BLUE, radius: 0, clip: Some(Rect { x: 0, y: 10, w: 30, h: 8 }) };
+        let cmd = DrawCmd::Box { rect: Rect { x: 0, y: 10, w: 30, h: 30 }, background: RED, border: [0; 4], border_color: BLUE, radii: [0; 4], gradient: None, clip: Some(Rect { x: 0, y: 10, w: 30, h: 8 }) };
         t.execute(&[cmd], -10, &mut fonts);
         assert_eq!(pixel(&t, 5, 7), RED_PIXEL);
         assert_eq!(pixel(&t, 5, 9), WHITE, "cut at the moved clip's bottom edge, which is at y = 8");
@@ -797,7 +846,7 @@ mod tests {
         for filter in [ImageFilter::Smooth, ImageFilter::Nearest] {
             let mut t = white(20, 20);
             let clip = Some(Rect { x: 4, y: 4, w: 5, h: 5 });
-            run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 20, h: 20 }, image: img.clone(), radius: 6, filter, clip }]);
+            run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 20, h: 20 }, image: img.clone(), radii: [6; 4], opacity: 1.0, filter, clip }]);
             assert_eq!(pixel(&t, 6, 6), [255, 0, 0, 255], "{filter:?}");
             assert_eq!(pixel(&t, 3, 6), WHITE, "{filter:?}");
             assert_eq!(pixel(&t, 9, 6), WHITE, "{filter:?}");
@@ -810,7 +859,7 @@ mod tests {
         let (b, w) = ([0, 0, 0, 255], [255, 255, 255, 255]);
         let img = image(2, 1, &[b, w]);
         let mut t = white(8, 2);
-        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 8, h: 2 }, image: img, radius: 0, filter: ImageFilter::Nearest, clip: None }]);
+        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 8, h: 2 }, image: img, radii: [0; 4], opacity: 1.0, filter: ImageFilter::Nearest, clip: None }]);
         let row: Vec<u8> = (0..8).map(|x| pixel(&t, x, 0)[0]).collect();
         assert_eq!(row, vec![0, 0, 0, 0, 255, 255, 255, 255], "no blending between the two pixels");
         assert_eq!(pixel(&t, 0, 1), pixel(&t, 0, 0), "and each source row is repeated");
@@ -821,7 +870,7 @@ mod tests {
         let (r, g) = ([255, 0, 0, 255], [0, 255, 0, 255]);
         let img = image(4, 1, &[r, r, g, g]);
         let mut t = white(2, 1);
-        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 2, h: 1 }, image: img, radius: 0, filter: ImageFilter::Nearest, clip: None }]);
+        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 2, h: 1 }, image: img, radii: [0; 4], opacity: 1.0, filter: ImageFilter::Nearest, clip: None }]);
         assert_eq!((pixel(&t, 0, 0), pixel(&t, 1, 0)), (r, g));
     }
 
@@ -829,7 +878,7 @@ mod tests {
     fn a_translucent_image_pixel_blends_in_the_copy_path_too() {
         let img = image(2, 1, &[[0, 0, 0, 128], [0, 0, 0, 0]]);
         let mut t = white(2, 1);
-        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 2, h: 1 }, image: img, radius: 0, filter: ImageFilter::Nearest, clip: None }]);
+        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 2, h: 1 }, image: img, radii: [0; 4], opacity: 1.0, filter: ImageFilter::Nearest, clip: None }]);
         assert!((126..=129).contains(&pixel(&t, 0, 0)[0]));
         assert_eq!(pixel(&t, 1, 0), WHITE, "fully transparent is skipped");
     }
@@ -913,4 +962,92 @@ mod tests {
         assert_ne!(ink(italic).1, ink(regular).1);
         assert!(ink(italic).0 > 0);
     }
+
+    // ---- Gradients, uneven corners and image opacity.
+
+    fn gradient_box(rect: Rect, border: i32, radii: [i32; 4], angle: f32) -> DrawCmd {
+        DrawCmd::Box {
+            rect,
+            background: RED,
+            border: [border; 4],
+            border_color: BLUE,
+            radii,
+            gradient: Some(Gradient { from: Color::BLACK, to: Color::WHITE, angle }),
+            clip: None,
+        }
+    }
+
+    #[test]
+    fn a_gradient_runs_from_one_color_to_the_other() {
+        let mut t = white(100, 10);
+        run(&mut t, &[gradient_box(Rect { x: 0, y: 0, w: 100, h: 10 }, 0, [0; 4], 90.0)]);
+        let lightness: Vec<u8> = (0..100).map(|x| pixel(&t, x, 5)[0]).collect();
+        assert!(lightness[0] < 6 && lightness[99] > 249, "black at one end and white at the other");
+        assert!(lightness.windows(2).all(|w| w[1] >= w[0]), "never going backwards");
+        assert!((i32::from(lightness[50]) - 128).abs() < 6, "halfway in the middle");
+        assert_eq!(pixel(&t, 50, 0)[0], pixel(&t, 50, 9)[0], "and the same all the way down at 90 degrees");
+    }
+
+    #[test]
+    fn a_vertical_gradient_changes_down_the_box() {
+        let mut t = white(10, 100);
+        run(&mut t, &[gradient_box(Rect { x: 0, y: 0, w: 10, h: 100 }, 0, [0; 4], 180.0)]);
+        assert!(pixel(&t, 5, 0)[0] < 6 && pixel(&t, 5, 99)[0] > 249);
+        assert_eq!(pixel(&t, 0, 40), pixel(&t, 9, 40));
+    }
+
+    #[test]
+    fn a_gradient_stays_inside_its_border_and_its_rounded_corners() {
+        let mut t = white(40, 40);
+        run(&mut t, &[gradient_box(Rect { x: 4, y: 4, w: 32, h: 32 }, 3, [12; 4], 90.0)]);
+        assert_eq!(pixel(&t, 4, 4), WHITE, "the corner is cut off");
+        assert_eq!(pixel(&t, 20, 5), [0, 0, 255, 255], "the border is its own color, over the gradient's edge");
+        assert!(pixel(&t, 20, 20)[0] > 100 && pixel(&t, 20, 20)[2] > 100 && pixel(&t, 20, 20)[0] == pixel(&t, 20, 20)[1], "gray inside");
+    }
+
+    #[test]
+    fn a_translucent_gradient_blends_with_what_is_behind() {
+        let mut t = white(10, 10);
+        let gradient = Gradient { from: Color { r: 255, g: 0, b: 0, a: 0.0 }, to: Color { r: 255, g: 0, b: 0, a: 1.0 }, angle: 90.0 };
+        run(&mut t, &[DrawCmd::Box { rect: Rect { x: 0, y: 0, w: 10, h: 10 }, background: Color::BLACK, border: [0; 4], border_color: BLUE, radii: [0; 4], gradient: Some(gradient), clip: None }]);
+        assert!(pixel(&t, 0, 5)[1] > 200, "nearly clear at the start, so the white shows");
+        assert!(pixel(&t, 9, 5)[1] < 40, "nearly opaque red at the end");
+    }
+
+    #[test]
+    fn corners_can_be_cut_by_different_amounts() {
+        let mut t = white(40, 40);
+        let cmd = DrawCmd::Box { rect: Rect { x: 0, y: 0, w: 40, h: 40 }, background: RED, border: [0; 4], border_color: BLUE, radii: [16, 0, 8, 0], gradient: None, clip: None };
+        run(&mut t, &[cmd]);
+        assert_eq!(pixel(&t, 0, 0), WHITE, "top-left is round");
+        assert_eq!(pixel(&t, 39, 0), RED_PIXEL, "top-right is square");
+        assert_eq!(pixel(&t, 0, 39), RED_PIXEL, "bottom-left is square");
+        assert_eq!(pixel(&t, 39, 39), WHITE, "bottom-right is round");
+        // The smaller radius leaves more of the corner than the bigger one does.
+        assert_eq!(pixel(&t, 2, 2), WHITE);
+        assert_ne!(pixel(&t, 37, 37), WHITE, "the radius-8 corner is already filled here, where a radius-16 one wouldn't be");
+    }
+
+    #[test]
+    fn an_image_can_be_drawn_part_way_transparent() {
+        let img = image(1, 1, &[[255, 0, 0, 255]]);
+        let mut t = white(2, 2);
+        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 1, h: 1 }, image: img.clone(), radii: [0; 4], opacity: 0.5, filter: ImageFilter::Smooth, clip: None }]);
+        let p = pixel(&t, 0, 0);
+        assert_eq!(p[0], 255);
+        assert!((i32::from(p[1]) - 128).abs() <= 1, "half red over white: {p:?}");
+
+        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 1, y: 1, w: 1, h: 1 }, image: img, radii: [0; 4], opacity: 0.0, filter: ImageFilter::Smooth, clip: None }]);
+        assert_eq!(pixel(&t, 1, 1), WHITE, "none of it at 0");
+    }
+
+    #[test]
+    fn a_scaled_image_fades_too() {
+        let img = image(2, 2, &[[0, 0, 255, 255]; 4]);
+        let mut t = white(8, 8);
+        run(&mut t, &[DrawCmd::Image { rect: Rect { x: 0, y: 0, w: 8, h: 8 }, image: img, radii: [0; 4], opacity: 0.25, filter: ImageFilter::Smooth, clip: None }]);
+        let p = pixel(&t, 4, 4);
+        assert!((i32::from(p[0]) - 191).abs() <= 2 && p[2] == 255, "a quarter blue: {p:?}");
+    }
 }
+

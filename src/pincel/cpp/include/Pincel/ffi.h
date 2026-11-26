@@ -21,7 +21,7 @@ extern "C" {
 // headers. It goes up whenever any of that changes in a way that code built against the old headers can't use. The
 // library (pincel.dll) has the version it was built with, and Pincel::Init() (or pincel_init_checked) refuses to start if
 // that isn't the version of the headers the program was built with, which catches a DLL that wasn't rebuilt to match.
-#define PINCEL_ABI_VERSION 6u
+#define PINCEL_ABI_VERSION 7u
 
 uint32_t pincel_abi_version(void);
 // Like pincel_init, but first checks `header_version` (pass PINCEL_ABI_VERSION) against the library's. Returns false,
@@ -64,9 +64,17 @@ typedef struct PincelDrawCmdBox {
 	PincelColor background;
 	int32_t border[4];
 	PincelColor border_color;
+	// The largest of `radii`, for a consumer that only draws one radius.
 	int32_t radius;
 	uint8_t has_clip;
 	PincelRect clip;
+	// Top-left, top-right, bottom-right, bottom-left.
+	int32_t radii[4];
+	// When 1, the box is filled with a gradient from gradient_from to gradient_to instead of `background`.
+	uint8_t has_gradient;
+	PincelColor gradient_from, gradient_to;
+	// CSS's angle in degrees: 0 runs bottom to top, 90 left to right, 180 top to bottom.
+	float gradient_angle;
 } PincelDrawCmdBox;
 
 typedef struct PincelDrawCmdFont {
@@ -104,11 +112,16 @@ typedef struct PincelDrawCmdImage {
 	uint32_t image_width, image_height;
 	// Identifies these pixels for a texture cache; it changes whenever the image is replaced.
 	uint64_t image_id;
+	// The largest of `radii`, for a consumer that only draws one radius.
 	int32_t radius;
 	// 0 smooth, 1 nearest.
 	uint8_t filter;
 	uint8_t has_clip;
 	PincelRect clip;
+	// Top-left, top-right, bottom-right, bottom-left.
+	int32_t radii[4];
+	// Multiplies the image's alpha, 0.0 to 1.0.
+	float opacity;
 } PincelDrawCmdImage;
 
 typedef union PincelDrawCmdPayload {
@@ -165,6 +178,17 @@ void pincel_canvas_free(PincelCanvas* canvas);
 PincelElement pincel_canvas_root(PincelCanvas* canvas);
 // The first element with this name (see pincel_element_set_id), going down the tree in order. 0 if there is none.
 PincelElement pincel_canvas_find(const PincelCanvas* canvas, const char* id);
+
+// Replaces everything in the canvas with the XML layout in `xml` (`len` bytes of UTF-8, no NUL needed). `base_dir` is
+// what an image's `src` is relative to (NULL for the current directory). Returns false, changing nothing, if the layout
+// has any mistake; pincel_last_error() then lists them all, one per line as `file:line:column: message`.
+// See docs/XML.md.
+bool pincel_canvas_load_xml(PincelCanvas* canvas, const uint8_t* xml, size_t len, const char* base_dir);
+// The same, reading the layout from a file. Images are found relative to the file.
+bool pincel_canvas_load_xml_file(PincelCanvas* canvas, const char* path);
+// Everything a layout can say, as NUL-terminated JSON: the elements, and every attribute with its type, group, default,
+// description and the elements it applies to. For tools such as a visual editor. Valid for the life of the program.
+const char* pincel_markup_schema_json(void);
 void pincel_canvas_set_background(PincelCanvas* canvas, PincelColor color);
 void pincel_canvas_set_size(PincelCanvas* canvas, uint32_t width, uint32_t height);
 // The text color that elements inherit when nothing between them and the canvas sets one.
@@ -297,6 +321,17 @@ void pincel_element_set_corner_radius(PincelElement el, uint16_t radius);
 // How the colors (background, border color, and the text color when set) change when set to something else: a fade of
 // `seconds`, or at once for 0. easing: 0 linear, 1 ease, 2 ease-in, 3 ease-out, 4 ease-in-out.
 void pincel_element_set_transition(PincelElement el, float seconds, uint8_t easing);
+// Sets one attribute exactly as the same attribute in a layout file would ("opacity" "0.5", "anchor:left" "@side.right",
+// "padding" "8 12"), so everything a layout can say can be set from code. `base_dir` is what an image's `src` is
+// relative to (NULL for the current directory). Returns false, and sets the last error, for an unknown attribute, a bad
+// value, or one that doesn't apply to this kind of element.
+bool pincel_element_set_attribute(PincelElement el, const char* name, const char* value, const char* base_dir);
+// How opaque the element and everything in it is: 1 as drawn, 0 invisible. Cheap enough to set every frame.
+void pincel_element_set_opacity(PincelElement el, float opacity);
+// Moves the element, and what is in it, by (x, y) pixels when it is drawn, without changing the room it takes.
+void pincel_element_set_translate(PincelElement el, float x, float y);
+// Plays the element's keyframe animation again from the start. Does nothing if it has none.
+void pincel_element_restart_animation(PincelElement el);
 
 // ---- Text (these properties are inherited: text uses the closest value set on it or an element it is inside) ----
 void pincel_element_set_foreground(PincelElement el, PincelColor color);

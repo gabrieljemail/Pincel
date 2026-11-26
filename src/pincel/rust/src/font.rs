@@ -314,7 +314,55 @@ impl Atlas {
     }
 }
 
+/// What identifies a measurement: the element, the width it was given, the sizes imposed on it from outside (`-1` for
+/// none), and the font properties it inherited that decide how big text is.
+pub(crate) type MeasureKey = (u32, i32, i32, i32, FontKey, u16);
+
+/// A fast hasher for the small integer keys of the measurement cache. (The default one is built to resist attackers, which
+/// these keys never face, and costs more than the measuring it saves for a small element.)
+#[derive(Default)]
+pub(crate) struct QuickHasher(u64);
+
+impl QuickHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for QuickHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    fn write_i32(&mut self, i: i32) {
+        self.add(i as u32 as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 pub struct Fonts {
+    /// Sizes worked out during the current layout pass. Measuring an element measures everything inside it, and layout
+    /// measures each element once for every level of nesting above it, so without this a deep tree is measured over and
+    /// over. `begin_pass` empties it, because a changed tree has different sizes. `None` turns it off.
+    measured: Option<HashMap<MeasureKey, (i32, i32), std::hash::BuildHasherDefault<QuickHasher>>>,
     /// Parsed on first use, since most programs only ever draw a few faces. Keyed by family and which of its four
     /// faces, after the choice of face has been made, so two requests that end up at the same file share one.
     faces: HashMap<(u16, usize), Font>,
@@ -326,10 +374,33 @@ pub struct Fonts {
 impl Fonts {
     pub fn new() -> Fonts {
         Fonts {
+            measured: Some(HashMap::default()),
             faces: HashMap::new(),
             atlas: Atlas::new(),
             glyphs: HashMap::new(),
             lines: HashMap::new(),
+        }
+    }
+
+    /// Starts a new layout pass: sizes measured for an earlier tree are forgotten.
+    pub fn begin_pass(&mut self) {
+        if let Some(measured) = &mut self.measured {
+            measured.clear();
+        }
+    }
+
+    /// Turns the per-pass measurement cache on or off. It changes nothing but speed; turning it off is for checking that.
+    pub fn set_measure_cache(&mut self, on: bool) {
+        self.measured = on.then(HashMap::default);
+    }
+
+    pub(crate) fn measured(&self, key: &MeasureKey) -> Option<(i32, i32)> {
+        self.measured.as_ref()?.get(key).copied()
+    }
+
+    pub(crate) fn remember(&mut self, key: MeasureKey, size: (i32, i32)) {
+        if let Some(measured) = &mut self.measured {
+            measured.insert(key, size);
         }
     }
 

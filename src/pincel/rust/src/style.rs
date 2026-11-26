@@ -223,6 +223,92 @@ impl Default for TextShadow {
     }
 }
 
+/// How an element's size on one axis depends on the box it is in, when it has no size in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Relative {
+    /// Whatever the content needs. The default.
+    #[default]
+    None,
+    /// This fraction (1.0 is all of it) of the room in the parent's content box, after the element's own margin.
+    /// It needs a parent whose size on that axis doesn't come from its content, or it is the content's size.
+    Percent(f32),
+    /// All the room the parent has left: across a stack, the whole content box; along it, a share of what the other
+    /// children leave (see `Style::weight`).
+    Fill,
+}
+
+/// A two-color linear gradient drawn in place of an element's background.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gradient {
+    pub from: Color,
+    pub to: Color,
+    /// CSS's angle in degrees: 0 runs from the bottom to the top, 90 from left to right, 180 (the default) from the
+    /// top to the bottom, and 270 from right to left.
+    pub angle: f32,
+}
+
+impl Gradient {
+    /// The direction and length of the gradient for a box `w` by `h`: the line is as long as it takes for the corners
+    /// to land exactly on 0.0 and 1.0.
+    pub fn line(&self, w: f32, h: f32) -> GradientLine {
+        let radians = self.angle.to_radians();
+        let (dx, dy) = (radians.sin(), -radians.cos());
+        GradientLine { dx, dy, length: (w * dx).abs() + (h * dy).abs(), half_w: w / 2.0, half_h: h / 2.0 }
+    }
+
+    /// Where along the gradient (0.0 at `from`, 1.0 at `to`) the point `(x, y)` is, for a box `w` by `h` whose
+    /// top-left is the origin.
+    pub fn position(&self, x: f32, y: f32, w: f32, h: f32) -> f32 {
+        self.line(w, h).t(x, y)
+    }
+
+    /// The color `t` of the way along (0.0 to 1.0). Mixed as premultiplied colors, like a transition, so fading
+    /// from a transparent color doesn't pass through gray.
+    pub fn color_at(&self, t: f32) -> Color {
+        crate::anim::lerp_color(self.from, self.to, t)
+    }
+}
+
+/// A gradient worked out for one box size, so the trigonometry isn't redone for each pixel.
+#[derive(Clone, Copy, Debug)]
+pub struct GradientLine {
+    dx: f32,
+    dy: f32,
+    length: f32,
+    half_w: f32,
+    half_h: f32,
+}
+
+impl GradientLine {
+    /// How far along the gradient the point is, 0.0 to 1.0, with the box's top-left at the origin.
+    pub fn t(&self, x: f32, y: f32) -> f32 {
+        if self.length <= 0.0 {
+            return 0.0;
+        }
+        (((x - self.half_w) * self.dx + (y - self.half_h) * self.dy) / self.length + 0.5).clamp(0.0, 1.0)
+    }
+}
+
+/// A soft shadow behind an element's box. It is drawn as a few stacked translucent boxes rather than blurred, which is
+/// far cheaper and looks the same at these sizes. It follows the element's rounded corners, and is drawn behind
+/// the element, so it shows through a translucent background (give the element an opaque one for the usual look).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: i32,
+    pub offset_y: i32,
+    /// How far the shadow fades out past its edge, in pixels. 0 is a hard-edged copy of the box.
+    pub blur: u16,
+    /// How much bigger (or, if negative, smaller) than the box the shadow is before it is blurred.
+    pub spread: i16,
+    pub color: Color,
+}
+
+impl BoxShadow {
+    pub fn is_visible(&self) -> bool {
+        self.color.a > 0.0
+    }
+}
+
 /// The text properties that elements inherit from their parent: a Text element draws with whatever it
 /// (or the closest ancestor that sets them) provides. The canvas supplies the values at the top of the tree.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -235,6 +321,9 @@ pub struct TextStyle {
     pub font_weight: u16,
     pub font_style: FontStyle,
     pub text_shadow: TextShadow,
+    /// Where each line of a Text sits in the room its element has, which only matters when that is more than the
+    /// text needs (the element has a width of its own, or fills its parent).
+    pub text_align: Align,
 }
 
 impl Default for TextStyle {
@@ -246,6 +335,7 @@ impl Default for TextStyle {
             font_weight: WEIGHT_NORMAL,
             font_style: FontStyle::Normal,
             text_shadow: TextShadow::NONE,
+            text_align: Align::Start,
         }
     }
 }
@@ -260,6 +350,20 @@ pub struct Style {
     pub border_size: Spacing,
     /// Width (x) and height (y) of the border box, so it includes padding and border. 0 is auto-calculated from the content.
     pub size: Spacing,
+    /// A size that depends on the parent, used on an axis where `size` is 0. See [`Relative`].
+    pub relative_width: Relative,
+    pub relative_height: Relative,
+    /// The least and most the border box may be on each axis, in pixels. A maximum of 0 means no limit.
+    pub min_width: u16,
+    pub min_height: u16,
+    pub max_width: u16,
+    pub max_height: u16,
+    /// How the room a stack has left over along its length is shared out: an element with a weight grows by its
+    /// share of it, in proportion to the weights. 0 (the default) keeps the content's size.
+    pub weight: f32,
+    /// Where this element goes across its parent stack (on the axis the stack doesn't run along), in place of the
+    /// stack's own `align_x` or `align_y`.
+    pub align_self: Option<Align>,
 
     // Colors.
     pub background: Color,
@@ -269,7 +373,6 @@ pub struct Style {
     pub hover_background: Option<Color>,
     pub pressed_background: Option<Color>,
     pub border_color: Color,
-    pub shadow_color: Color,
 
     // Text properties. `None` means "inherit from the parent", which is how they start.
     pub foreground: Option<Color>,
@@ -278,9 +381,26 @@ pub struct Style {
     pub font_weight: Option<u16>,
     pub font_style: Option<FontStyle>,
     pub text_shadow: Option<TextShadow>,
+    pub text_align: Option<Align>,
 
-    /// Radius in pixels of the border box's corners. Clamped to half the box's shorter side.
+    /// Radius in pixels of the border box's corners. Where two corners next to each other would overlap, all the
+    /// radii are scaled down together until they fit (so a huge radius makes a pill or a circle).
     pub corner_radius: u16,
+    /// A radius for one corner, in place of `corner_radius`, as `[top-left, top-right, bottom-right, bottom-left]`.
+    pub corner_radii: [Option<u16>; 4],
+
+    /// Fills the border box in place of `background`.
+    pub gradient: Option<Gradient>,
+    pub box_shadow: Option<BoxShadow>,
+
+    /// How see-through the element and everything in it is: 1.0 (the default) is as drawn, 0.0 is invisible. It
+    /// multiplies the alpha of each thing the subtree draws, so inner elements fade along with it. It fades with
+    /// `transition`, and an invisible element still takes room and gets input (use `visible` to remove it).
+    pub opacity: f32,
+    /// Moves the element and everything in it by this many pixels when it is drawn, without changing the room it takes
+    /// or where its siblings go. The mouse follows it. It moves with `transition`.
+    pub translate_x: f32,
+    pub translate_y: f32,
 
     /// How an Image element is sampled when it isn't drawn at its own size. Not inherited.
     pub image_filter: ImageFilter,
@@ -315,10 +435,6 @@ pub struct Style {
     pub align_x: Align,
     pub align_y: Align,
     pub gap: u16,
-
-    // Effects.
-    pub shadow_size: Spacing,
-    pub shadow_spread: Spacing,
 }
 
 impl Style {
@@ -331,7 +447,18 @@ impl Style {
             font_weight: self.font_weight.unwrap_or(inherited.font_weight),
             font_style: self.font_style.unwrap_or(inherited.font_style),
             text_shadow: self.text_shadow.unwrap_or(inherited.text_shadow),
+            text_align: self.text_align.unwrap_or(inherited.text_align),
         }
+    }
+
+    /// The four corner radii, `[top-left, top-right, bottom-right, bottom-left]`, in pixels, before they are fitted to a box.
+    pub fn radii(&self) -> [u16; 4] {
+        self.corner_radii.map(|r| r.unwrap_or(self.corner_radius))
+    }
+
+    /// Whether the element fills its parent along `axis_x` (width if true, height if not).
+    pub fn is_fill(&self, axis_x: bool) -> bool {
+        matches!(if axis_x { self.relative_width } else { self.relative_height }, Relative::Fill)
     }
 }
 
@@ -342,13 +469,20 @@ impl Default for Style {
             padding: Spacing::default(),
             border_size: Spacing::default(),
             size: Spacing::default(),
+            relative_width: Relative::None,
+            relative_height: Relative::None,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
+            weight: 0.0,
+            align_self: None,
 
             // Containers are see-through by default, so the canvas background shows.
             background: Color::TRANSPARENT,
             hover_background: None,
             pressed_background: None,
             border_color: Color::BLACK,
-            shadow_color: Color::BLACK,
 
             foreground: None,
             font_family: None,
@@ -356,8 +490,17 @@ impl Default for Style {
             font_weight: None,
             font_style: None,
             text_shadow: None,
+            text_align: None,
 
             corner_radius: 0,
+            corner_radii: [None; 4],
+
+            gradient: None,
+            box_shadow: None,
+
+            opacity: 1.0,
+            translate_x: 0.0,
+            translate_y: 0.0,
 
             image_filter: ImageFilter::Smooth,
 
@@ -377,9 +520,6 @@ impl Default for Style {
             align_x: Align::Start,
             align_y: Align::Start,
             gap: 0,
-
-            shadow_size: Spacing::default(),
-            shadow_spread: Spacing::default(),
         }
     }
 }

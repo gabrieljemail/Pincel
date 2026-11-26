@@ -32,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -1457,6 +1457,109 @@ pub unsafe extern "C" fn pincel_canvas_set_clipboard(
     (*canvas).clipboard.set_hooks(hooks);
 }
 
+// ---- Layout files ----------------------------------------------------------------------------
+
+/// Reports a layout problem to the caller: every mistake, one per line as `file:line:column: message`, in the last error.
+fn report_load(result: Result<(), crate::markup::LoadError>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            set_last_error(&error.to_string());
+            false
+        }
+    }
+}
+
+/// Replaces everything in the canvas with the XML layout in `xml` (`len` bytes of UTF-8; no NUL needed). `base_dir`
+/// (NUL-terminated, or NULL for the current directory) is what an image's `src` is relative to. Returns false, changing
+/// nothing, if the layout has any mistake; the last error then lists them all. See docs/XML.md.
+///
+/// # Safety
+/// `canvas` must be a live canvas, and `xml` must point at `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_load_xml(
+    canvas: *mut Canvas,
+    xml: *const u8,
+    len: usize,
+    base_dir: *const c_char,
+) -> bool {
+    let bytes = if xml.is_null() { &[][..] } else { std::slice::from_raw_parts(xml, len) };
+    let Ok(source) = std::str::from_utf8(bytes) else {
+        set_last_error("<xml>:1:1: the layout isn't valid UTF-8");
+        return false;
+    };
+    let base = if base_dir.is_null() { ".".to_string() } else { string(base_dir) };
+    report_load((*canvas).load_xml(source, std::path::Path::new(&base)))
+}
+
+/// Like `pincel_canvas_load_xml`, reading the layout from a file (a NUL-terminated UTF-8 path). Images are found
+/// relative to the file.
+///
+/// # Safety
+/// `canvas` must be a live canvas.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_load_xml_file(canvas: *mut Canvas, path: *const c_char) -> bool {
+    report_load((*canvas).load_xml_file(std::path::Path::new(&string(path))))
+}
+
+/// Everything a layout can say, as JSON: the elements, and every attribute with its type, group, default, description
+/// and the elements it applies to. For tools such as a visual editor. NUL-terminated, and valid for the life of the
+/// program.
+#[no_mangle]
+pub extern "C" fn pincel_markup_schema_json() -> *const c_char {
+    static SCHEMA: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| CString::new(crate::markup::schema_json().replace('\0', "")).unwrap_or_default()).as_ptr()
+}
+
+/// Sets one attribute exactly as the same attribute in a layout file would (`"opacity"` `"0.5"`, `"anchor:left"`
+/// `"@sidebar.right"`, `"padding"` `"8 12"`), so everything a layout can say can be set from code. `base_dir` is what
+/// an image's `src` is relative to (NULL for the current directory). Returns false, and sets the last error, for an
+/// unknown attribute, a bad value, or one that doesn't apply to this kind of element.
+///
+/// # Safety
+/// `name` and `value` must be NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_attribute(el: u64, name: *const c_char, value: *const c_char, base_dir: *const c_char) -> bool {
+    let Some(el) = element(el) else {
+        set_last_error("that element doesn't exist");
+        return false;
+    };
+    let base = if base_dir.is_null() { ".".to_string() } else { string(base_dir) };
+    match crate::markup::set_attribute(el, &string(name), &string(value), std::path::Path::new(&base)) {
+        Ok(()) => true,
+        Err(message) => {
+            set_last_error(&message);
+            false
+        }
+    }
+}
+
+/// How opaque the element and everything in it is: 1 as drawn, 0 invisible. Cheap enough to set every frame.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_opacity(el: u64, opacity: f32) {
+    if let Some(el) = element(el) {
+        set(&mut el.style.opacity, if opacity.is_nan() { 1.0 } else { opacity.clamp(0.0, 1.0) });
+    }
+}
+
+/// Moves the element, and what is in it, by `(x, y)` pixels when it is drawn, without changing the room it takes.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_set_translate(el: u64, x: f32, y: f32) {
+    if let Some(el) = element(el) {
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        set(&mut el.style.translate_x, finite(x));
+        set(&mut el.style.translate_y, finite(y));
+    }
+}
+
+/// Plays the element's keyframe animation again from the start. Does nothing if it has none.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_restart_animation(el: u64) {
+    if let Some(el) = element(el) {
+        el.restart_animation();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1819,4 +1922,108 @@ mod tests {
             pincel_canvas_free(canvas);
         }
     }
+
+    // ---- Layout files.
+
+    fn last_error() -> String {
+        unsafe { CStr::from_ptr(pincel_last_error()) }.to_string_lossy().into_owned()
+    }
+
+    unsafe fn load(canvas: *mut Canvas, xml: &str) -> bool {
+        pincel_canvas_load_xml(canvas, xml.as_ptr(), xml.len(), std::ptr::null())
+    }
+
+    #[test]
+    fn a_layout_can_be_loaded_found_by_id_and_replaced() {
+        unsafe {
+            let canvas = pincel_canvas_new();
+            pincel_canvas_set_size(canvas, 200, 100);
+            assert!(load(canvas, r##"<Canvas background="#102030"><Text id="hello">Hi</Text></Canvas>"##), "{}", last_error());
+            let hello = pincel_canvas_find(canvas, c("hello").as_ptr());
+            assert_ne!(hello, 0);
+            assert_eq!((*canvas).background, Color { r: 0x10, g: 0x20, b: 0x30, a: 1.0 });
+
+            // A second layout replaces the first, so the old handle is stale.
+            assert!(load(canvas, r#"<Canvas><Stack id="other"/></Canvas>"#));
+            assert!(!pincel_element_exists(hello));
+            assert_ne!(pincel_canvas_find(canvas, c("other").as_ptr()), 0);
+            pincel_canvas_free(canvas);
+        }
+    }
+
+    #[test]
+    fn a_bad_layout_changes_nothing_and_lists_every_mistake() {
+        unsafe {
+            let canvas = pincel_canvas_new();
+            assert!(load(canvas, r#"<Canvas><Stack id="keep"/></Canvas>"#));
+            assert!(!load(canvas, "<Canvas>
+<Stack nope=\"1\"/>
+<Bogus/>
+</Canvas>"));
+            let error = last_error();
+            assert_eq!(error.lines().count(), 2, "{error}");
+            assert!(error.lines().next().unwrap().starts_with("<xml>:2:"), "{error}");
+            assert_ne!(pincel_canvas_find(canvas, c("keep").as_ptr()), 0, "the old layout is still there");
+
+            assert!(!pincel_canvas_load_xml(canvas, [0xff, 0xfe].as_ptr(), 2, std::ptr::null()));
+            assert!(last_error().contains("UTF-8"));
+            assert!(!pincel_canvas_load_xml_file(canvas, c("definitely/not/here.xml").as_ptr()));
+            assert!(last_error().contains("definitely/not/here.xml") && last_error().contains("can't read"));
+            pincel_canvas_free(canvas);
+        }
+    }
+
+    #[test]
+    fn any_attribute_can_be_set_from_code_like_a_layout_would() {
+        unsafe {
+            let canvas = pincel_canvas_new();
+            let root = pincel_canvas_root(canvas);
+            let stack = pincel_element_add_stack(root, true);
+            let set = |name: &str, value: &str| pincel_element_set_attribute(stack, c(name).as_ptr(), c(value).as_ptr(), std::ptr::null());
+
+            assert!(set("padding", "8 12"));
+            assert!(set("anchor:left", "@side.right"));
+            assert!(set("shadow", "0 4 12 #00000066"));
+            let el = element(stack).unwrap();
+            assert_eq!(el.style.padding.resolve(), [8, 12, 8, 12]);
+            assert!(!el.anchors.is_empty() && el.style.box_shadow.is_some());
+
+            assert!(!set("paddin", "8"));
+            assert!(last_error().contains("did you mean `padding`"), "{}", last_error());
+            assert!(!set("padding", "lots"));
+            assert!(!set("src", "a.png"), "an image attribute on a stack");
+            assert!(!pincel_element_set_attribute(0, c("padding").as_ptr(), c("1").as_ptr(), std::ptr::null()));
+            pincel_canvas_free(canvas);
+        }
+    }
+
+    #[test]
+    fn opacity_and_translation_have_cheap_setters_that_clamp() {
+        unsafe {
+            let canvas = pincel_canvas_new();
+            let stack = pincel_element_add_stack(pincel_canvas_root(canvas), true);
+            pincel_element_set_opacity(stack, 2.0);
+            assert_eq!(element(stack).unwrap().style.opacity, 1.0);
+            pincel_element_set_opacity(stack, -1.0);
+            assert_eq!(element(stack).unwrap().style.opacity, 0.0);
+            pincel_element_set_opacity(stack, f32::NAN);
+            assert_eq!(element(stack).unwrap().style.opacity, 1.0);
+            pincel_element_set_translate(stack, 3.0, f32::INFINITY);
+            let style = element(stack).unwrap().style;
+            assert_eq!((style.translate_x, style.translate_y), (3.0, 0.0));
+
+            let before = crate::dirty::revision();
+            pincel_element_set_opacity(stack, 1.0);
+            assert_eq!(crate::dirty::revision(), before, "setting what is already set costs nothing");
+            pincel_canvas_free(canvas);
+        }
+    }
+
+    #[test]
+    fn the_schema_is_available_to_c() {
+        let schema = unsafe { CStr::from_ptr(pincel_markup_schema_json()) }.to_str().unwrap();
+        assert!(schema.starts_with("{\"version\":1") && schema.contains("\"name\":\"cornerRadius\""));
+        assert_eq!(pincel_markup_schema_json(), pincel_markup_schema_json(), "one copy for the life of the program");
+    }
 }
+
