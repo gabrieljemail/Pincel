@@ -21,7 +21,7 @@ extern "C" {
 // headers. It goes up whenever any of that changes in a way that code built against the old headers can't use. The
 // library (pincel.dll) has the version it was built with, and Pincel::Init() (or pincel_init_checked) refuses to start if
 // that isn't the version of the headers the program was built with, which catches a DLL that wasn't rebuilt to match.
-#define PINCEL_ABI_VERSION 10u
+#define PINCEL_ABI_VERSION 11u
 
 uint32_t pincel_abi_version(void);
 // Like pincel_init, but first checks `header_version` (pass PINCEL_ABI_VERSION) against the library's. Returns false,
@@ -522,6 +522,9 @@ typedef struct PincelTextSpan {
 PincelElement pincel_element_add_rich_text(PincelElement parent, const PincelTextSpan* spans, size_t count);
 // Returns false, changing nothing, if the element isn't rich text. The same spans as before cost nothing.
 bool pincel_element_set_spans(PincelElement el, const PincelTextSpan* spans, size_t count);
+// The index of the span under the point (x, y), in canvas pixels like pincel_element_get_rect, as of the last draw.
+// Returns -1 if the point isn't on any text, or the element isn't rich text.
+int64_t pincel_element_span_at(PincelElement el, int32_t x, int32_t y);
 
 // ---- Selection and the clipboard ----
 // Character positions (not bytes) in an Input, with the caret at `end`. Clamped to the text.

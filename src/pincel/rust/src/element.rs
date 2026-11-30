@@ -225,6 +225,9 @@ pub struct Element {
     pub widget: Widget,
     /// How far a Switch's knob has slid, 0.0 (off) to 1.0 (on), as of the last [`Element::advance`].
     pub(crate) knob: f32,
+    /// For a Rich element: where each piece of text was drawn as of the last layout (same coordinates as `rect`), and
+    /// which span it is from. See [`Element::span_at`].
+    pub(crate) span_hits: Vec<(Rect, usize)>,
     /// The states the discrete state-style properties (shadow, gradient, text alignment) were last resolved for.
     pub(crate) discrete_states: StateMask,
 
@@ -545,6 +548,7 @@ impl Element {
             anim_started: None,
             widget: Widget::None,
             knob: 0.0,
+            span_hits: Vec::new(),
             discrete_states: StateMask::NONE,
             scroll: ScrollState::default(),
             state_styles: Vec::new(),
@@ -789,6 +793,15 @@ impl Element {
             }
             _ => false,
         }
+    }
+
+    /// The index of the span of a Rich element that is under the point `(x, y)` (in the same coordinates as `rect`),
+    /// as of the last layout, or `None` for a point that isn't on any text, or for any other kind of element.
+    pub fn span_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.span_hits
+            .iter()
+            .find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+            .map(|&(_, span)| span)
     }
 
     pub fn rich(spans: Vec<TextSpan>) -> Element {

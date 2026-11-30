@@ -32,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -1501,6 +1501,15 @@ pub unsafe extern "C" fn pincel_element_set_spans(
 ) -> bool {
     let new_spans = spans(text_spans, count);
     element(el).is_some_and(|el| el.set_spans(new_spans))
+}
+
+/// The index of the span of a rich text element under the point `(x, y)` (canvas pixels, like `pincel_element_get_rect`),
+/// as of the last draw. Returns -1 if the point isn't on any text, or the element isn't rich text.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_element_span_at(el: u64, x: i32, y: i32) -> i64 {
+    element(el)
+        .and_then(|el| el.span_at(x, y))
+        .map_or(-1, |span| span as i64)
 }
 
 // ---- Selection and the clipboard -------------------------------------------------------------

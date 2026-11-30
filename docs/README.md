@@ -21,7 +21,7 @@ pages document the desktop-application features added on top of the core.
   See [Display scale](scale.md).
 - Examples are C++ unless marked Rust. The C++ API wraps a C ABI (`ffi.h`) implemented in Rust; every C++ call named
   here has a `pincel_*` C function, and the Rust core can also be used directly as the `pincel_core` crate.
-- The C ABI version (`PINCEL_ABI_VERSION`) is **10**. Hosts must be rebuilt against the matching headers;
+- The C ABI version (`PINCEL_ABI_VERSION`) is **11**. Hosts must be rebuilt against the matching headers;
   `Pincel::Init()` refuses a mismatched library.
 
 ## Running the tests
