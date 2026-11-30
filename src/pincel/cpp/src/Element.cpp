@@ -463,4 +463,10 @@ std::optional<Element::Rect> Element::GetInputPosition(std::size_t index) const 
 	return Rect{ x, y, 0, height };
 }
 
+std::optional<std::size_t> Element::GetSpanAt(int x, int y) const {
+	std::int32_t span = pincel_element_get_span_at(id, x, y);
+	if (span < 0) return std::nullopt;
+	return static_cast<std::size_t>(span);
+}
+
 } // namespace Pincel
