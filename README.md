@@ -4,7 +4,7 @@ Pincel (Spanish for 'paintbrush') is a performant retained-mode UI rendering eng
 This project was created to replace Dear ImGui in Volcano Client, my Minecraft client also written in C++.
 
 ## Documentation
-Guides are in [`docs/`](docs/README.md): [XML layouts](docs/XML.md) (elements, themes, animation, responsive states, triggers and hooks, and a reference of every attribute), [Pincel in the browser](docs/web.md) (WebAssembly), display scale (DPI/Retina), state styles (`hover:` and friends), fonts and TrueType Collections, cursors and shortcuts, smooth scrolling, and headless testing. The [Pincel Layout Designer](../Pincel-LayoutApp) is a visual editor for the XML.
+Guides are in [`docs/`](docs/README.md): [XML layouts](docs/XML.md) (elements, includes and stylesheets, animation, responsive states, triggers and hooks, and a reference of every attribute), [Pincel in the browser](docs/web.md) (WebAssembly), [the optional web server](docs/server.md) (live updates, hosting, proxying), display scale (DPI/Retina), state styles (`hover:` and friends), fonts and TrueType Collections, cursors and shortcuts, smooth scrolling, and headless testing. The [Pincel Layout Designer](../Pincel-LayoutApp) is a visual editor for the XML.
 
 ## How does it work?
 First, there are three concepts you'll need to understand:
@@ -77,6 +77,8 @@ Beyond that, a layout can **respond** to the canvas and to the user, without any
 - **Responsive:** every element can depend on the canvas size and shape (`compact:`, `medium:`, `expanded:`, `portrait:`, `landscape:`), so one file reflows from a phone to a desktop: `<Row compact:orientation="vertical" compact:gap="8"><Stack compact:visible="false"/></Row>`.
 - **Triggers and hooks:** `on:click="toggle(#drawer); play(pop); emit(opened)"` runs actions when something happens to an element (hover, press, click, focus, show, hide, change). `emit` is a hook the program reads with `canvas->PollEvent()`.
 - **Richer animation:** keyframes can animate `width`, `height`, `cornerRadius` and `scale`, each with its own easing (`spring`, `bounce`, `cubic-bezier(...)`, `steps(n)`...), and `<Defaults>` declares a house style for every element once.
+- **Include and themes:** `<Include src="parts/header.xml"/>` puts another file (elements, variables, animations, a theme) where it stands, and a `theme.xml` `<Stylesheet>` with `<Variant>`s (dark, light...) restyles a layout: `<Stylesheet src="theme.xml" variant="dark"/>`.
+- **Live variables:** a program (or a server pushing updates in real time) sets `$variables` and the layout follows: `canvas->SetVariable("score", "120")`, `canvas->SetVariant("light")`. The optional Rust web server hosts the web build, pushes those updates to every page and proxies other web apps.
 - **Switch and Select** elements, and a default layout a host declares once (`canvas->SetDefaultLayout("ui/home.xml")`).
 
 Everything is described in [docs/XML.md](docs/XML.md): every element and attribute (generated from the table the loader uses, so it stays right), how layout, anchors, opacity and animation behave, and what a visual editor needs. A complete example is [src/pincel/rust/examples/layouts/showcase.xml](src/pincel/rust/examples/layouts/showcase.xml).

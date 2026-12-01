@@ -40,6 +40,10 @@ with gzip or brotli, which any static host does).
 |---|---|
 | `Pincel.start(canvas, { wasm, layout, fit })` | loads the engine and the layout, starts drawing. `layout` is a URL, or XML text starting with `<`; `fit` is `"parent"` (default), `"window"` or `"none"` |
 | `ui.load(urlOrXml)` | replaces the UI; throws with every mistake (line:column: message) and keeps the old picture |
+| `ui.setVar(name, value)`, `ui.setVars({...})` | gives layout variables values (`$score`); they win over the layout's `<Var>`s and load the layout again, all or nothing |
+| `ui.setVariant("light")` | picks the variant of every `<Stylesheet>` (`null` for each one's default) |
+| `ui.reload()` | loads the layout again, fetching its files again |
+| `ui.connect(url)` | listens to a Pincel server for live updates (below); `live: true` in `start` does it for you |
 | `ui.addImage(name, urlOrBlob)` | gives the engine an image under `name`, for `<Image src="name">` (see below) |
 | `ui.set(id, name, value)` | `Set("opacity", "0.5")` on the element with that id |
 | `ui.on(name, (element) => ...)` | a layout's `emit(name)` arrives here; `"*"` gets every one as `(element, name)` |
@@ -48,6 +52,30 @@ with gzip or brotli, which any static host does).
 Mouse, touch (pointer events), wheel and keyboard are forwarded, the cursor follows the layout's `cursor`, and the canvas is
 drawn at the device pixel ratio so text stays sharp on high-DPI screens. Responsive states (`compact:`, `expanded:`...)
 follow the canvas's size, so a layout reflows when the window does.
+
+## Included files and stylesheets
+
+`<Include src>` and `<Stylesheet src>` work in the browser too: when `ui.load()` loads a layout, `pincel.js` finds every file it includes
+(and what those include, recursively), fetches them next to the layout, and hands their text to the engine, which includes them as
+on the desktop. A file that can't be fetched makes `ui.load()` throw, naming it. The designer's web export copies the layout's
+included files and stylesheets too. See [Including files, stylesheets and live variables](XML.md#including-files-stylesheets-and-live-variables).
+
+## Live updates
+
+With `Pincel.start(canvas, { live: true })` (or `data-live` on the canvas), the page listens to a [Pincel server](server.md) at its own
+address, or `{ live: "http://host:6767" }` for another. Variables, stylesheet variants and reloads sent to the server (`POST
+/_pincel/vars`, `/variant`, `/reload`, or editing a watched file) are applied as they arrive, in every open page at once:
+
+```text
+cargo run --release --example pincel_serve --no-default-features --features server -- --dir ../../../web --watch ../../../web
+curl -X POST localhost:6767/_pincel/vars -d "score=120"
+```
+
+## Resizing
+
+The canvas follows its box. Setting a canvas's size clears it, so `pincel.js` draws the new size in the same step, before the browser
+paints, and only when the size or pixel ratio really changed; dragging a window edge doesn't flash or jitter. If you hand the canvas
+a box of your own, give it a CSS size (`width: 100%; height: 100%`) and let `fit` match (`"parent"`, the default, `"window"` or `"none"`).
 
 ## Images
 

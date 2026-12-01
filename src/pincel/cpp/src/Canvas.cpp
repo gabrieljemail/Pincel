@@ -156,6 +156,11 @@ void Canvas::SetBreakpoints(std::uint32_t compactBelow, std::uint32_t expandedFr
 void Canvas::SetDefaultLayout(const std::string& path) { pincel_canvas_set_default_layout(handle, path.c_str()); }
 bool Canvas::LoadDefault() { return pincel_canvas_load_default_layout(handle); }
 
+bool Canvas::SetVariable(const std::string& name, const std::string& value) { return pincel_canvas_set_variable(handle, name.c_str(), value.c_str()); }
+bool Canvas::ClearVariable(const std::string& name) { return pincel_canvas_clear_variable(handle, name.c_str()); }
+bool Canvas::SetVariant(const std::string& variant) { return pincel_canvas_set_variant(handle, variant.c_str()); }
+bool Canvas::Reload() { return pincel_canvas_reload(handle); }
+
 void Canvas::SetSize(std::uint32_t width, std::uint32_t height) {
 	pincel_canvas_set_size(handle, width, height);
 }

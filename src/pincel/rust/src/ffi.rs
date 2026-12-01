@@ -32,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 12;
+pub const ABI_VERSION: u32 = 13;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -1795,6 +1795,45 @@ pub unsafe extern "C" fn pincel_canvas_set_default_layout(canvas: *mut Canvas, p
 #[no_mangle]
 pub unsafe extern "C" fn pincel_canvas_load_default_layout(canvas: *mut Canvas) -> bool {
     report_load((*canvas).load_default_layout())
+}
+
+/// Gives the variable `name` (a NUL-terminated name, as in `<Var name>`) the value `value`, which wins over any `<Var>` of that name,
+/// and loads the layout again so everything that uses `$name` follows. Returns false (the reason is in `pincel_last_error`) if the
+/// layout can't load with it; nothing changes then.
+///
+/// # Safety
+/// `canvas` must be live and the strings NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_variable(canvas: *mut Canvas, name: *const c_char, value: *const c_char) -> bool {
+    report_load((*canvas).set_variable(&string(name), &string(value)))
+}
+
+/// Takes the host's value for a variable away, so the layout's own `<Var>` applies again.
+///
+/// # Safety
+/// `canvas` must be live and `name` NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_clear_variable(canvas: *mut Canvas, name: *const c_char) -> bool {
+    report_load((*canvas).clear_variable(&string(name)))
+}
+
+/// Picks which `<Variant>` of every `<Stylesheet>` is used (NULL or empty for each stylesheet's own default) and loads again.
+///
+/// # Safety
+/// `canvas` must be live and `variant` NULL or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_variant(canvas: *mut Canvas, variant: *const c_char) -> bool {
+    let name = string(variant);
+    report_load((*canvas).set_variant(if name.is_empty() { None } else { Some(&name) }))
+}
+
+/// Loads the last layout again, reading its files again (so a changed `<Include>`d file shows up).
+///
+/// # Safety
+/// `canvas` must be a live canvas.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_reload(canvas: *mut Canvas) -> bool {
+    report_load((*canvas).reload())
 }
 
 /// Everything a layout can say, as JSON: the elements, and every attribute with its type, group, default, description

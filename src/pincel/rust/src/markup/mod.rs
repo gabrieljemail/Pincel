@@ -101,6 +101,9 @@ const TAGS: &[TagInfo] = &[
     TagInfo { tag: "Span", kinds: 0, contains: "text", doc: "A run of text inside RichText.", own: &[("foreground", "The text color (`color` also works)."), ("fontWeight", "A weight from 100 to 900, or a word like bold."), ("fontStyle", "normal or italic."), ("underline", "Draws a line under the text."), ("strikethrough", "Draws a line through the text.")] },
     TagInfo { tag: "Theme", kinds: 0, contains: "style rules", doc: "Base styles. Inside it, an element name (like `Button`) with attributes is a style for every element of that name, and `Class` is a style an element opts into with `classes`.", own: &[] },
     TagInfo { tag: "Defaults", kinds: 0, contains: "nothing", doc: "Attributes for every element that can take them, as the lowest-priority style: the Theme, classes and the element's own attributes all win over it. Goes directly inside Canvas (or a Theme).", own: &[] },
+    TagInfo { tag: "Include", kinds: 0, contains: "nothing", doc: "Puts another XML file here: elements, `Var`s, `Animation`s, a `Theme`, `Defaults`, or a whole `Canvas` or `Stylesheet`. Paths are relative to the file that includes it.", own: &[("src", "The path of the file to include."), ("variant", "For a stylesheet: which `Variant` to use (otherwise the host's choice, then the stylesheet's `default`).")] },
+    TagInfo { tag: "Stylesheet", kinds: 0, contains: "Var, Animation, Theme, Defaults and Variant elements", doc: "As an element in a layout, another spelling of `Include` for a theme file. As the root of a file, a stylesheet: shared definitions, plus `Variant`s (dark, light...) one of which is chosen when it is included.", own: &[("src", "The path of the stylesheet to include (when used as an element)."), ("variant", "Which `Variant` to use (when used as an element)."), ("default", "(On the root of a stylesheet file) the variant used when nothing else chooses.")] },
+    TagInfo { tag: "Variant", kinds: 0, contains: "Var, Animation, Theme and Defaults elements", doc: "One look of a stylesheet (`dark`, `light`, `compact`...), written inside its root. Its definitions apply only when it is the chosen variant.", own: &[("name", "What `variant` and the host call it.")] },
     TagInfo { tag: "Class", kinds: 0, contains: "nothing", doc: "A named style rule, inside a Theme. Its other attributes are the style.", own: &[("name", "What an element puts in `classes` to use it."), ("for", "Only applies to elements of this name, when set.")] },
     TagInfo { tag: "Var", kinds: 0, contains: "nothing", doc: "A named value, used as `$name` in any attribute value. Goes directly inside Canvas (or a Theme).", own: &[("name", "Letters, digits and `_`."), ("value", "What `$name` is replaced with. It can use earlier variables.")] },
     TagInfo { tag: "Animation", kinds: 0, contains: "Keyframe elements", doc: "A named keyframe animation, played by an element's `animation`. Goes directly inside Canvas (or a Theme).", own: &[("name", "What `animation` refers to it by."), ("duration", "How long one run takes (the default for elements that don't say)."), ("delay", "How long to wait before starting."), ("easing", "The easing between keyframes."), ("iterations", "How many runs, or `infinite`."), ("direction", "normal, reverse, alternate or alternate-reverse."), ("fill", "none, forwards, backwards or both.")] },
@@ -334,7 +337,7 @@ mod tests {
     }
 
     /// Every complete example in the documentation and the README (one that starts with the XML declaration or a
-    /// `<Canvas>`, possibly after a comment) has to load.
+    /// `<Canvas>`, possibly after a comment, and doesn't include files) has to load.
     #[test]
     fn the_whole_documents_in_the_docs_load() {
         let files = [
@@ -351,7 +354,9 @@ mod tests {
                 while let Some(rest) = start.strip_prefix("<!--") {
                     start = rest.split_once("-->").map_or("", |(_, after)| after).trim_start();
                 }
-                if start.starts_with("<?xml") || start.starts_with("<Canvas") {
+                // An example that includes other files can't load on its own: those files are the reader's to write.
+                let needs_files = start.contains("<Include") || start.contains("<Stylesheet src");
+                if (start.starts_with("<?xml") || start.starts_with("<Canvas")) && !needs_files {
                     found += 1;
                     if let Err(error) = load(block, Path::new("."), Some(name)) {
                         panic!("an example in {name} doesn't load:\n{error}\n{block}");

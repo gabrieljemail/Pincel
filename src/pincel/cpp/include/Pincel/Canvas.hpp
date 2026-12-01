@@ -67,6 +67,17 @@ public:
 	/// (`<Canvas compactBelow="480">`).
 	void SetBreakpoints(std::uint32_t compactBelow, std::uint32_t expandedFrom);
 
+	/// Gives a variable (`$name` in a layout) a value that wins over the layout's own <Var> and exists even if no layout declares
+	/// it, and loads the layout again so everything that uses it follows. Returns false, with the reason in Pincel::LastError(), if
+	/// the layout can't load with it (nothing changes then). Handles to elements from before become invalid, as after any load.
+	bool SetVariable(const std::string& name, const std::string& value);
+	/// Takes the host's value away, so the layout's own <Var> applies again.
+	bool ClearVariable(const std::string& name);
+	/// Picks which <Variant> of every <Stylesheet> is used ("" for each stylesheet's default), and loads again.
+	bool SetVariant(const std::string& variant);
+	/// Loads the last layout again, reading its files again (so a changed <Include>d file shows up).
+	bool Reload();
+
 	/// Declares which layout file is this canvas's default, and loads it. LoadDefault() fails like LoadFrom() does.
 	void SetDefaultLayout(const std::string& path);
 	bool LoadDefault();

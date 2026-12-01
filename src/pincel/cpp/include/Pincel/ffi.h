@@ -21,7 +21,7 @@ extern "C" {
 // headers. It goes up whenever any of that changes in a way that code built against the old headers can't use. The
 // library (pincel.dll) has the version it was built with, and Pincel::Init() (or pincel_init_checked) refuses to start if
 // that isn't the version of the headers the program was built with, which catches a DLL that wasn't rebuilt to match.
-#define PINCEL_ABI_VERSION 12u
+#define PINCEL_ABI_VERSION 13u
 
 uint32_t pincel_abi_version(void);
 // Like pincel_init, but first checks `header_version` (pass PINCEL_ABI_VERSION) against the library's. Returns false,
@@ -537,6 +537,16 @@ void pincel_canvas_set_breakpoints(PincelCanvas* canvas, uint32_t compact_below,
 // Declares which layout file is the canvas's default, and loads it. Loading fails like pincel_canvas_load_xml_file.
 void pincel_canvas_set_default_layout(PincelCanvas* canvas, const char* path);
 bool pincel_canvas_load_default_layout(PincelCanvas* canvas);
+
+// ---- Variables, stylesheet variants and reloading ----
+// Give a variable (`$name` in a layout) a value that wins over the layout's own <Var>, and load the layout again. False, with the
+// reason in pincel_last_error(), if it can't load with it (nothing changes then).
+bool pincel_canvas_set_variable(PincelCanvas* canvas, const char* name, const char* value);
+bool pincel_canvas_clear_variable(PincelCanvas* canvas, const char* name);
+// Picks the <Variant> of every <Stylesheet> (NULL or "" for each one's default) and loads again.
+bool pincel_canvas_set_variant(PincelCanvas* canvas, const char* variant);
+// Loads the last layout again, reading its files again.
+bool pincel_canvas_reload(PincelCanvas* canvas);
 
 // ---- Selection and the clipboard ----
 // Character positions (not bytes) in an Input, with the caret at `end`. Clamped to the text.

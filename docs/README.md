@@ -7,6 +7,7 @@ pages document the desktop-application features added on top of the core.
 | --- | --- |
 | [XML layouts](XML.md) | Describe a whole UI in a file: themes, variables, anchors and docking, opacity, animations, shadows, gradients, states, and what a visual editor needs |
 | [Web (WebAssembly)](web.md) | Build Pincel for the browser: `pincel.wasm`, the `pincel.js` loader, an HTML page, and the hooks a page can listen to |
+| [Web server](server.md) | The optional Rust server: static folders, live variable updates over Server-Sent Events, proxying other web apps (the Volcano Companion), your own handlers |
 | [Display scale](scale.md) | DPI and Retina support: logical vs. physical pixels, fractional scales, integer snapping, pixel fonts |
 | [State styles](state-styles.md) | `hover:`, `active:` and `focus:` rules on any property, with transitions |
 | [Fonts](fonts.md) | Weights 100-900, TrueType Collections such as `Inter.ttc`, pixel fonts, text pixel snapping |
@@ -22,7 +23,7 @@ pages document the desktop-application features added on top of the core.
   See [Display scale](scale.md).
 - Examples are C++ unless marked Rust. The C++ API wraps a C ABI (`ffi.h`) implemented in Rust; every C++ call named
   here has a `pincel_*` C function, and the Rust core can also be used directly as the `pincel_core` crate.
-- The C ABI version (`PINCEL_ABI_VERSION`) is **12**. Hosts must be rebuilt against the matching headers;
+- The C ABI version (`PINCEL_ABI_VERSION`) is **13**. Hosts must be rebuilt against the matching headers;
   `Pincel::Init()` refuses a mismatched library.
 
 ## Running the tests

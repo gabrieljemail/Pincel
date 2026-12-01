@@ -12,6 +12,8 @@ fails if the two disagree, so it can be trusted.
 - [Elements](#elements)
 - [Values](#values)
 - [Variables, themes and classes](#variables-themes-and-classes)
+- [Including files, stylesheets and live variables](#including-files-stylesheets-and-live-variables)
+  - [Include](#include) · [Stylesheets and themes](#stylesheets-and-themes) · [Variables from the host](#variables-from-the-host)
 - [Attribute reference](#attribute-reference)
 - [How layout works](#how-layout-works)
 - [Attaching elements: anchors, insets and docking](#attaching-elements-anchors-insets-and-docking)
@@ -249,6 +251,112 @@ the tags are styles, so they are written self-closing.
 Colors and sizes are *not* inherited from a parent by any attribute except the text ones: `foreground`, `fontFamily`,
 `fontSize`, `fontWeight`, `fontStyle`, `textShadow` and `textAlign` pass down to everything inside an element
 unless a child sets its own (or `inherit`s explicitly to undo a theme's).
+
+## Including files, stylesheets and live variables
+
+### Include
+
+`<Include src="parts/header.xml"/>` puts another XML file where it stands, before anything is read, so the result is exactly as
+if you had pasted the file in. It can hold any part of a layout: elements, `<Var>`s, `<Animation>`s, a `<Theme>`, `<Defaults>`,
+or all of them.
+
+```xml
+<Canvas>
+    <Include src="shared/colors.xml"/>        <!-- Vars and a Theme -->
+    <Include src="shared/animations.xml"/>    <!-- Animations -->
+    <Stack>
+        <Include src="parts/header.xml"/>     <!-- a piece of the layout -->
+        <Include src="parts/footer.xml"/>
+    </Stack>
+</Canvas>
+```
+
+- A file whose root is `<Canvas>` contributes what is inside it (its own attributes are ignored). A file whose root is
+  `<Stylesheet>` is a theme (below). Any other root is one element, taken as it is.
+- Paths are relative to the file that has the `<Include>`, so a part can include its own parts. Inside an included file, an
+  `<Image src>` is relative to *that* file; Pincel rewrites it so it means the same thing wherever the file is included from.
+- Order is meaning, as ever: later definitions beat earlier ones. A `<Var>` or `<Animation>` from an included file may have the
+  same name as an earlier one and simply replaces it (that is how a stylesheet restyles a layout); two in the *same* file are
+  still an error.
+- Mistakes in an included file are reported as `parts/header.xml:3:9: message`, at the line of the `<Include>`. An include
+  that includes itself, directly or around a loop, is caught, and includes go no more than 16 deep.
+- `src` can't use a `$variable` (the files have to be known before variables are read).
+- A host with no files (a browser) supplies them: `pincel.js` fetches every file a layout includes, and `register_file` in Rust
+  does the same job.
+- **SVG:** an `<Image src="logo.svg">` works in the browser build, where the browser decodes it. The native engine decodes
+  PNG and JPEG only; it has no SVG rasterizer yet, and `<Include>` does not take SVG markup.
+
+### Stylesheets and themes
+
+A theme is a file of shared definitions with *variants*: a dark and a light look, a compact one, a holiday one. Fonts, colors,
+images, backgrounds and animation keyframes all go through variables, theme rules and animations, so a variant can change any
+of them.
+
+```xml
+<!-- theme.xml -->
+<Stylesheet default="dark">
+    <Var name="font" value="Sans"/>                          <!-- in every variant -->
+    <Theme><Defaults fontFamily="$font" transition="0.15s"/></Theme>
+    <Animation name="appear" duration="0.3s"><Keyframe at="from" opacity="0"/></Animation>
+
+    <Variant name="dark">
+        <Var name="surface" value="#14161a"/>
+        <Var name="text" value="#e8eaed"/>
+        <Var name="logo" value="img/logo-dark.png"/>
+        <Theme><Class name="panel" background="#1f2329" cornerRadius="12"/></Theme>
+    </Variant>
+    <Variant name="light">
+        <Var name="surface" value="#f4f5f7"/>
+        <Var name="text" value="#1b1d21"/>
+        <Var name="logo" value="img/logo-light.png"/>
+        <Theme><Class name="panel" background="#ffffff" cornerRadius="12"/></Theme>
+        <Animation name="appear" duration="0.5s"><Keyframe at="from" opacity="0"/></Animation>
+    </Variant>
+</Stylesheet>
+
+<!-- layout.xml -->
+<Canvas background="$surface" foreground="$text">
+    <Stylesheet src="theme.xml" variant="dark"/>             <!-- or <Include src="theme.xml" variant="dark"/> -->
+    <Image src="$logo" width="120" height="40"/>
+    <Stack classes="panel" animation="appear"/>
+</Canvas>
+```
+
+- `<Stylesheet src="theme.xml" variant="dark"/>` is `<Include>` for a theme file. Its shared definitions and the chosen
+  variant's go where the tag stands, so they **apply over the layout's own** earlier definitions: put the `<Stylesheet>` after
+  the layout's `<Var>`s and `<Theme>` if the theme should win, before them if the layout should.
+- Which variant: the tag's `variant`, else the host's choice (`canvas->SetVariant("light")`, `ui.setVariant("light")`, or a
+  server's `POST /_pincel/variant`), else the stylesheet's `default`. A variant that doesn't exist is an error that names it.
+- Switching the variant loads the layout again with the other look. Several stylesheets can be included; each picks its own
+  variant the same way.
+- Images and backgrounds in a theme are variables holding a path or a color, used as `src="$logo"` and `background="$surface"`.
+
+### Variables from the host
+
+A program can give a layout values instead of editing its text. `$score` anywhere in an attribute follows:
+
+```cpp
+canvas->SetVariable("score", "120");     // wins over <Var name="score">, and works even if the layout doesn't declare it
+canvas->SetVariable("accent", "#22c55e");
+canvas->ClearVariable("accent");          // back to the layout's own value
+canvas->SetVariant("light");              // the stylesheets' light variant
+canvas->Reload();                         // read the files again (a changed <Include>d file shows up)
+```
+
+Rust: `canvas.set_variable(name, value)`, `set_variables(&[...])` (one load for several), `clear_variable`, `set_variant(Some("light"))`
+and `reload()`. C: `pincel_canvas_set_variable`, `pincel_canvas_clear_variable`, `pincel_canvas_set_variant`, `pincel_canvas_reload`.
+In the browser: `ui.setVar("score", 120)`, `ui.setVars({...})`, `ui.setVariant("light")`, `ui.reload()`.
+
+- A host's value wins over any `<Var>` of that name, including ones from stylesheets, and variables built from it
+  (`<Var name="label" value="Score $score"/>`) see the new value.
+- Each change loads the layout again, all or nothing: if the layout can't load with the value (`width="$w"` given `wide`), nothing
+  changes and the mistakes come back. Loading again makes new elements, so handles from before are invalid and state kept in
+  elements (an input's text, a switch's position) starts over; scroll position is kept. Use it for values that change now
+  and then (a score, a theme, a language), and the element setters (`SetOpacity`, `SetText`) for every frame.
+- **Live updates from a server:** Pincel's optional web server (see [server.md](server.md)) pushes variables, variant changes and
+  reloads to every page and program over a Server-Sent Events stream, so a layout can be driven from another machine.
+
+## Attribute reference
 
 <!-- BEGIN GENERATED REFERENCE -->
 ### Identity
