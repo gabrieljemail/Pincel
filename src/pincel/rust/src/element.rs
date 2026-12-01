@@ -9,6 +9,7 @@ use crate::draw_cmd::Rect;
 use crate::input::{Interaction, UpdateCtx, BUTTON_LEFT};
 use crate::registry;
 use crate::state_style::{self, Nums, StateMask, StateStyle, StyleDelta, Target};
+use crate::trigger::{self, Event, Trigger};
 use crate::style::{Align, Color, Easing, FontStyle, Spacing, Style, TextStyle};
 use crate::text_input::{InputKind, InputState};
 
@@ -131,6 +132,11 @@ pub struct Shown {
     pub translate_x: f32,
     pub translate_y: f32,
     pub scale: f32,
+    /// Size and corner radius while an animation (or a transition of a size) is driving them, else `None` and the
+    /// style's own apply.
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub corner_radius: Option<f32>,
 }
 
 /// The numbers (paddings, border widths, radius...) an element with state styles is showing right now.
@@ -150,6 +156,8 @@ pub(crate) struct ColorAnims {
     translate_x: ScalarAnim,
     translate_y: ScalarAnim,
     scale: ScalarAnim,
+    width: ScalarAnim,
+    height: ScalarAnim,
     knob: ScalarAnim,
     nums: NumAnim<{ state_style::NUM_COUNT }>,
 }
@@ -239,6 +247,16 @@ pub struct Element {
     pub state_styles: Vec<StateStyle>,
     /// The numbers the state styles resolve to as of the last [`Element::advance`], while there are state styles.
     pub shown_nums: Option<ShownNums>,
+    /// While a state style (a responsive one, usually) is overriding `visible` or the orientation, what the element's own
+    /// were, to go back to when it stops.
+    pub(crate) base_visible: Option<bool>,
+    /// What the element does when something happens to it. See [`crate::trigger`].
+    pub triggers: Vec<Trigger>,
+    /// Which of hovered, pressed, focused, shown and changed were true as of the last update, to notice when they change.
+    pub(crate) trigger_flags: u8,
+    pub(crate) base_orientation: Option<Orientation>,
+    /// For a canvas's root: where `compact` ends and `expanded` starts, in logical pixels, when the file says.
+    pub breakpoints: Option<(u32, u32)>,
     /// The element's own style, while [`Element::enter_layout_style`] has put the state-resolved one in its place.
     authored: Option<Style>,
 }
@@ -318,7 +336,7 @@ impl Element {
         if self.interaction.focused {
             state = state.union(StateMask::FOCUS);
         }
-        state
+        state.union(state_style::environment())
     }
 
     /// Sets a style property by name, from text: `el.set_style("hover:border_width", "2")`. See
@@ -366,6 +384,7 @@ impl Element {
     /// is shown, which is what makes an animation start (and start again after being hidden). Returns whether anything
     /// showing changed, and whether something is still on its way.
     pub fn advance(&mut self, now: f64, inherited: &TextStyle, shown_above: bool) -> (bool, bool) {
+        let structural = self.apply_structural_states();
         let transition = self.style.transition;
         let target = self.resolve_target(inherited);
         let mut background = self.anims.background.update(target.background, now, &transition);
@@ -381,6 +400,19 @@ impl Element {
         let mut translate_x = self.anims.translate_x.update(target.translate.0, now, &transition);
         let mut translate_y = self.anims.translate_y.update(target.translate.1, now, &transition);
         let mut scale = self.anims.scale.update(target.scale, now, &transition);
+        // A size eases only when it goes between two fixed values (auto has nothing to ease from).
+        let (mut width, mut height) = (None, None);
+        if transition.duration > 0.0 {
+            width = (target.size.0 > 0).then(|| self.anims.width.update(f32::from(target.size.0), now, &transition));
+            height = (target.size.1 > 0).then(|| self.anims.height.update(f32::from(target.size.1), now, &transition));
+        }
+        if width.is_none() {
+            self.anims.width.reset();
+        }
+        if height.is_none() {
+            self.anims.height.reset();
+        }
+        let mut corner_radius = None;
         if let Widget::Switch(s) = self.widget {
             self.knob = self.anims.knob.update(if s.on { 1.0 } else { 0.0 }, now, &transition);
         }
@@ -391,8 +423,21 @@ impl Element {
             || self.anims.translate_x.is_moving(now, &transition)
             || self.anims.translate_y.is_moving(now, &transition)
             || self.anims.scale.is_moving(now, &transition)
+            || (width.is_some() && self.anims.width.is_moving(now, &transition))
+            || (height.is_some() && self.anims.height.is_moving(now, &transition))
             || self.anims.knob.is_moving(now, &transition);
 
+        if !self.triggers.is_empty() {
+            const SHOWN: u8 = 8;
+            let now_shown = shown_above && self.style.visible;
+            if now_shown != (self.trigger_flags & SHOWN != 0) {
+                self.trigger_flags = (self.trigger_flags & !SHOWN) | if now_shown { SHOWN } else { 0 };
+                let event = if now_shown { Event::Show } else { Event::Hide };
+                if self.triggers.iter().any(|t| t.event == event) {
+                    trigger::fire(self.uid, event);
+                }
+            }
+        }
         // A keyframe animation starts when the element is first shown and starts over each time it comes back.
         if !(shown_above && self.style.visible) {
             self.anim_started = None;
@@ -410,6 +455,10 @@ impl Element {
                 // An element that takes its text color from its parent has nothing to mix with, so the keyframes' own
                 // first color stands in for it.
                 foreground: foreground.or_else(|| animation.keyframes.frames.iter().find_map(|f| f.props.foreground)),
+                width: width.or_else(|| (target.size.0 > 0).then(|| f32::from(target.size.0))),
+                height: height.or_else(|| (target.size.1 > 0).then(|| f32::from(target.size.1))),
+                corner_radius: Some(target.nums[state_style::RADIUS]),
+                easing: None,
             };
             let (props, going) = animation.at(now - started, &base);
             moving |= going;
@@ -421,11 +470,14 @@ impl Element {
                 background = props.background.unwrap_or(background);
                 border_color = props.border_color.unwrap_or(border_color);
                 foreground = props.foreground.or(foreground);
+                width = props.width.or(width);
+                height = props.height.or(height);
+                corner_radius = props.corner_radius.or(corner_radius);
             }
         }
 
-        let shown = Shown { background, border_color, foreground, opacity, translate_x, translate_y, scale };
-        let mut changed = self.shown != Some(shown);
+        let shown = Shown { background, border_color, foreground, opacity, translate_x, translate_y, scale, width, height, corner_radius };
+        let mut changed = structural || self.shown != Some(shown);
         self.shown = Some(shown);
         // Shadow, gradient and text alignment aren't eased: they switch when the states do, which needs a new layout.
         let states = self.state_mask();
@@ -447,15 +499,76 @@ impl Element {
         (changed, moving)
     }
 
+    /// Applies the `visible` and `orientation` that the matching state styles say, putting the element's own back when
+    /// none does. Returns whether something changed (so the tree needs a new layout).
+    fn apply_structural_states(&mut self) -> bool {
+        if self.state_styles.is_empty() && self.base_visible.is_none() && self.base_orientation.is_none() {
+            return false;
+        }
+        let (mut visible, mut orientation) = (None, None);
+        for rule in state_style::matching(&self.state_styles, self.state_mask()) {
+            visible = rule.delta.visible.or(visible);
+            orientation = rule.delta.orientation.or(orientation);
+        }
+        let mut changed = false;
+        match visible {
+            Some(v) => {
+                self.base_visible.get_or_insert(self.style.visible);
+                changed |= std::mem::replace(&mut self.style.visible, v) != v;
+            }
+            None => {
+                if let Some(own) = self.base_visible.take() {
+                    changed |= std::mem::replace(&mut self.style.visible, own) != own;
+                }
+            }
+        }
+        if let ElementKind::Stack(o) | ElementKind::Button(o) = &mut self.kind {
+            match orientation {
+                Some(wanted) => {
+                    self.base_orientation.get_or_insert(*o);
+                    changed |= std::mem::replace(o, wanted) != wanted;
+                }
+                None => {
+                    if let Some(own) = self.base_orientation.take() {
+                        changed |= std::mem::replace(o, own) != own;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// Puts the style that state styles resolved to in place of the element's own, for layout to read. The border
     /// width is left alone on purpose: layout always uses the normal one (see the module documentation of
     /// [`crate::state_style`]), and [`Element::painted_border`] says what is drawn. Does nothing for an element
     /// without state styles. Undo it with [`Element::exit_layout_style`].
     pub fn enter_layout_style(&mut self) {
-        let Some(shown) = self.shown_nums else { return };
+        let driven = self.shown.map_or((None, None, None), |s| (s.width, s.height, s.corner_radius));
+        let animated = driven != (None, None, None);
+        if self.shown_nums.is_none() && !animated {
+            return;
+        }
         if self.authored.is_some() {
             return;
         }
+        let authored = self.style;
+        if let Some(shown) = self.shown_nums {
+            self.enter_state_style(shown);
+        }
+        // Sizes and radius an animation or a size transition is driving.
+        if let Some(w) = driven.0 {
+            self.style.size.x = Some(w.round().max(0.0) as u16);
+        }
+        if let Some(h) = driven.1 {
+            self.style.size.y = Some(h.round().max(0.0) as u16);
+        }
+        if let Some(r) = driven.2 {
+            self.style.corner_radius = r.round().max(0.0) as u16;
+        }
+        self.authored = Some(authored);
+    }
+
+    fn enter_state_style(&mut self, shown: ShownNums) {
         let authored = self.style;
         let state = self.state_mask();
         let (mut box_shadow, mut gradient, mut text_align) = (authored.box_shadow, authored.gradient, authored.text_align);
@@ -498,7 +611,6 @@ impl Element {
         if touches(|d| d.height.is_some()) {
             style.size.y = Some(shown.size.1);
         }
-        self.authored = Some(authored);
     }
 
     /// Puts the element's own style back after [`Element::enter_layout_style`].
@@ -554,6 +666,11 @@ impl Element {
             state_styles: Vec::new(),
             shown_nums: None,
             authored: None,
+            base_visible: None,
+            triggers: Vec::new(),
+            trigger_flags: 0,
+            base_orientation: None,
+            breakpoints: None,
         }
     }
 
@@ -566,6 +683,50 @@ impl Element {
     /// [`crate::dirty::set`]), or the canvas will keep showing what it last drew.
     pub fn update(&mut self, ctx: &UpdateCtx) {
         self.update_widget(ctx);
+        self.update_inner(ctx);
+        if !self.triggers.is_empty() {
+            self.notice_events(ctx);
+        }
+    }
+
+    /// Fires an event for each thing that just became (or stopped being) true of the element since the last update.
+    fn notice_events(&mut self, ctx: &UpdateCtx) {
+        const HOVERED: u8 = 1;
+        const PRESSED: u8 = 2;
+        const FOCUSED: u8 = 4;
+        const CHANGED: u8 = 16;
+        let i = ctx.interaction;
+        let changed = match &self.kind {
+            ElementKind::Input(state) => state.changed,
+            _ => self.widget_changed(),
+        };
+        let mut now = self.trigger_flags & !(HOVERED | PRESSED | FOCUSED | CHANGED);
+        for (on, bit) in [(i.hovered, HOVERED), (i.pressed, PRESSED), (i.focused, FOCUSED), (changed, CHANGED)] {
+            if on {
+                now |= bit;
+            }
+        }
+        let before = self.trigger_flags;
+        let rose = |bit: u8| now & bit != 0 && before & bit == 0;
+        let fell = |bit: u8| now & bit == 0 && before & bit != 0;
+        for (happened, event) in [
+            (rose(HOVERED), Event::Hover),
+            (fell(HOVERED), Event::Leave),
+            (rose(PRESSED), Event::Press),
+            (fell(PRESSED), Event::Release),
+            (i.clicked, Event::Click),
+            (rose(FOCUSED), Event::Focus),
+            (fell(FOCUSED), Event::Blur),
+            (rose(CHANGED), Event::Change),
+        ] {
+            if happened && self.triggers.iter().any(|t| t.event == event) {
+                trigger::fire(self.uid, event);
+            }
+        }
+        self.trigger_flags = now;
+    }
+
+    fn update_inner(&mut self, ctx: &UpdateCtx) {
         match &mut self.kind {
             ElementKind::Stack(_) | ElementKind::Button(_) | ElementKind::Text(_) | ElementKind::Rich(_) | ElementKind::Image(_) => {}
             ElementKind::Input(state) => {
@@ -1012,6 +1173,22 @@ impl Element {
             invalidate();
             self.children.clear();
         }
+    }
+
+    /// The first element at or below this one with the given `id`, going down in order, to change it.
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut Element> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children.iter_mut().find_map(|child| child.find_mut(id))
+    }
+
+    /// The element at or below this one with this `uid`.
+    pub fn find_uid_mut(&mut self, uid: u32) -> Option<&mut Element> {
+        if self.uid == uid {
+            return Some(self);
+        }
+        self.children.iter_mut().find_map(|child| child.find_uid_mut(uid))
     }
 
     /// The first element at or below this one with the given `id`, going down in order.

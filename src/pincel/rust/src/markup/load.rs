@@ -117,7 +117,7 @@ fn element_for(tag: &str) -> Option<(Element, u16)> {
 }
 
 fn is_definition(tag: &str) -> bool {
-    matches!(tag, "theme" | "var" | "animation" | "class" | "keyframe")
+    matches!(tag, "theme" | "var" | "animation" | "class" | "keyframe" | "defaults")
 }
 
 /// Turns runs of whitespace into single spaces, and trims the ends.
@@ -273,6 +273,20 @@ fn collect_definitions(canvas: &XmlElement, defs: &mut Defs, diags: &mut Vec<Dia
         reject_other_attrs(theme, &[], diags);
         collect_theme(theme, defs, diags);
     }
+    for rule in definition_children(canvas).filter(|x| value::word(&x.name) == "defaults") {
+        collect_defaults(rule, defs, diags);
+    }
+}
+
+/// `<Defaults transition="0.15s" cornerRadius="6"/>`: attributes for every element that has them (the rest skip them), under
+/// the theme's tag rules, classes and the element's own. Nothing can be written inside it.
+fn collect_defaults(rule: &XmlElement, defs: &mut Defs, diags: &mut Vec<Diagnostic>) {
+    if !rule.children.iter().all(|n| matches!(n, Node::Text(t, _) if t.trim().is_empty())) {
+        diags.push(Diagnostic { line: rule.pos.line, column: rule.pos.column, message: "<Defaults> is a style, so it can't contain anything (write it self-closing)".to_string() });
+    }
+    let settings = settings_of(rule, &[], &defs.vars, diags);
+    validate_rule(&settings, None, defs, diags);
+    defs.tag_rules.entry("*".to_string()).or_default().extend(settings);
 }
 
 fn reject_other_attrs(x: &XmlElement, allowed: &[&str], diags: &mut Vec<Diagnostic>) {
@@ -306,6 +320,10 @@ fn collect_theme(theme: &XmlElement, defs: &mut Defs, diags: &mut Vec<Diagnostic
                 }
                 if !rule.children.iter().all(|n| matches!(n, Node::Text(t, _) if t.trim().is_empty())) {
                     diags.push(Diagnostic { line: rule.pos.line, column: rule.pos.column, message: format!("<{}> in a <Theme> is a style, so it can't contain anything (write it self-closing)", rule.name) });
+                }
+                if tag == "defaults" {
+                    collect_defaults(rule, defs, diags);
+                    continue;
                 }
                 if tag == "class" {
                     let Some(name) = rule.attr("name").map(|a| a.value.trim().to_string()).filter(|n| !n.is_empty() && !n.contains(char::is_whitespace)) else {
@@ -434,12 +452,17 @@ fn parse_animation(x: &XmlElement, vars: &HashMap<String, String>, diags: &mut V
     ok.then(|| Keyframes::new(name, frames, timing))
 }
 
+fn non_negative(text: &str) -> Parsed<f32> {
+    let v = value::number(text)?;
+    if v < 0.0 { Err("can't be negative".to_string()) } else { Ok(v) }
+}
+
 fn parse_keyframe(k: &XmlElement, vars: &HashMap<String, String>, diags: &mut Vec<Diagnostic>) -> Option<Keyframe> {
     let mut ok = true;
     let mut at = None;
     let mut props = AnimProps::default();
     for attr in &k.attrs {
-        if !known_attr(diags, "Keyframe", attr, &["at", "opacity", "translateX", "translateY", "scale", "background", "borderColor", "foreground"]) {
+        if !known_attr(diags, "Keyframe", attr, &["at", "opacity", "translateX", "translateY", "scale", "width", "height", "cornerRadius", "easing", "background", "borderColor", "foreground"]) {
             ok = false;
             continue;
         }
@@ -479,6 +502,10 @@ fn parse_keyframe(k: &XmlElement, vars: &HashMap<String, String>, diags: &mut Ve
                     }
                     props.scale = Some(k);
                 }
+                "width" => props.width = Some(non_negative(&text)?),
+                "height" => props.height = Some(non_negative(&text)?),
+                "cornerRadius" => props.corner_radius = Some(non_negative(&text)?),
+                "easing" => props.easing = Some(value::easing(&text)?),
                 "background" => props.background = Some(value::color(&text)?),
                 "borderColor" => props.border_color = Some(value::color(&text)?),
                 _ => props.foreground = Some(value::color(&text)?),
@@ -506,6 +533,14 @@ fn parse_keyframe(k: &XmlElement, vars: &HashMap<String, String>, diags: &mut Ve
 /// Applies the theme's rules for a tag and the element's classes, then the element's own attributes.
 fn apply_attributes(cx: &mut Ctx, build: &mut Build, x: &XmlElement, tag: &str) {
     let defs = cx.defs;
+    // `<Defaults>` first: every element takes the ones that apply to it, and anything below overrides them.
+    if let Some(rules) = defs.tag_rules.get("*") {
+        for s in rules {
+            if let Err(message) = attrs::apply(build, &s.name, &s.value, false) {
+                cx.error(s.pos, message);
+            }
+        }
+    }
     if let Some(rules) = defs.tag_rules.get(tag) {
         for s in rules {
             if let Err(message) = attrs::apply(build, &s.name, &s.value, true) {
@@ -1025,7 +1060,7 @@ mod tests {
         assert!(errors("<Canvas><Animation name=\"a\"/></Canvas>")[0].contains("no <Keyframe>"));
         assert!(errors("<Canvas><Animation name=\"a\"><Keyframe/></Animation></Canvas>")[0].contains("needs an `at`"));
         assert!(errors("<Canvas><Animation name=\"a\"><Keyframe at=\"2\"/></Animation></Canvas>")[0].contains("between 0% and 100%"));
-        assert!(errors("<Canvas><Animation name=\"a\"><Keyframe at=\"0\" width=\"4\"/></Animation></Canvas>")[0].contains("isn't an attribute of <Keyframe>"));
+        assert!(errors("<Canvas><Animation name=\"a\"><Keyframe at=\"0\" rotate=\"4\"/></Animation></Canvas>")[0].contains("isn't an attribute of <Keyframe>"));
     }
 
     #[test]

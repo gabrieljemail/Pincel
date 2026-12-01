@@ -142,6 +142,20 @@ bool Canvas::LoadFromString(const std::string& xml, const std::string& baseDir) 
 		baseDir.empty() ? nullptr : baseDir.c_str());
 }
 
+std::optional<Canvas::Event> Canvas::PollEvent() {
+	char name[256];
+	char element[256];
+	if (!pincel_canvas_take_event(handle, name, sizeof(name), element, sizeof(element))) return std::nullopt;
+	return Event{ name, element };
+}
+
+void Canvas::SetBreakpoints(std::uint32_t compactBelow, std::uint32_t expandedFrom) {
+	pincel_canvas_set_breakpoints(handle, compactBelow, expandedFrom);
+}
+
+void Canvas::SetDefaultLayout(const std::string& path) { pincel_canvas_set_default_layout(handle, path.c_str()); }
+bool Canvas::LoadDefault() { return pincel_canvas_load_default_layout(handle); }
+
 void Canvas::SetSize(std::uint32_t width, std::uint32_t height) {
 	pincel_canvas_set_size(handle, width, height);
 }

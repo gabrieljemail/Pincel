@@ -98,15 +98,16 @@ const TAGS: &[TagInfo] = &[
     TagInfo { tag: "Input", kinds: attrs::INPUT, contains: "nothing", doc: "A field the user types into.", own: &[] },
     TagInfo { tag: "Span", kinds: 0, contains: "text", doc: "A run of text inside RichText.", own: &[("foreground", "The text color (`color` also works)."), ("fontWeight", "A weight from 100 to 900, or a word like bold."), ("fontStyle", "normal or italic."), ("underline", "Draws a line under the text."), ("strikethrough", "Draws a line through the text.")] },
     TagInfo { tag: "Theme", kinds: 0, contains: "style rules", doc: "Base styles. Inside it, an element name (like `Button`) with attributes is a style for every element of that name, and `Class` is a style an element opts into with `classes`.", own: &[] },
+    TagInfo { tag: "Defaults", kinds: 0, contains: "nothing", doc: "Attributes for every element that can take them, as the lowest-priority style: the Theme, classes and the element's own attributes all win over it. Goes directly inside Canvas (or a Theme).", own: &[] },
     TagInfo { tag: "Class", kinds: 0, contains: "nothing", doc: "A named style rule, inside a Theme. Its other attributes are the style.", own: &[("name", "What an element puts in `classes` to use it."), ("for", "Only applies to elements of this name, when set.")] },
     TagInfo { tag: "Var", kinds: 0, contains: "nothing", doc: "A named value, used as `$name` in any attribute value. Goes directly inside Canvas (or a Theme).", own: &[("name", "Letters, digits and `_`."), ("value", "What `$name` is replaced with. It can use earlier variables.")] },
     TagInfo { tag: "Animation", kinds: 0, contains: "Keyframe elements", doc: "A named keyframe animation, played by an element's `animation`. Goes directly inside Canvas (or a Theme).", own: &[("name", "What `animation` refers to it by."), ("duration", "How long one run takes (the default for elements that don't say)."), ("delay", "How long to wait before starting."), ("easing", "The easing between keyframes."), ("iterations", "How many runs, or `infinite`."), ("direction", "normal, reverse, alternate or alternate-reverse."), ("fill", "none, forwards, backwards or both.")] },
-    TagInfo { tag: "Keyframe", kinds: 0, contains: "nothing", doc: "How an element looks at a point in an Animation.", own: &[("at", "Where in the run: `0%` to `100%`, `from` or `to`."), ("opacity", "The opacity at that point."), ("translateX", "How far right, in pixels."), ("translateY", "How far down, in pixels."), ("scale", "How many times as big."), ("background", "The background color."), ("borderColor", "The border color."), ("foreground", "The text color.")] },
+    TagInfo { tag: "Keyframe", kinds: 0, contains: "nothing", doc: "How an element looks at a point in an Animation.", own: &[("at", "Where in the run: `0%` to `100%`, `from` or `to`."), ("opacity", "The opacity at that point."), ("translateX", "How far right, in pixels."), ("translateY", "How far down, in pixels."), ("scale", "How many times as big."), ("width", "The width in pixels (it takes room, so what is around it moves)."), ("height", "The height in pixels."), ("cornerRadius", "The corner radius in pixels."), ("easing", "The easing from this keyframe to the next, instead of the animation's."), ("background", "The background color."), ("borderColor", "The border color."), ("foreground", "The text color.")] },
 ];
 
 /// The properties a state (`hover:`, `active:`, `focus:`) can change, written as in a layout (`hover:opacity="0.8"` or
 /// `opacity:hover="0.8"`). They are the ones the style system supports; see `docs/state-styles.md`.
-pub const STATE_PROPERTIES: &[&str] = &["background", "borderColor", "foreground", "cornerRadius", "borderWidth", "padding", "margin", "gap", "width", "height", "fontSize", "fontWeight", "opacity", "translateX", "translateY", "scale", "shadow", "gradient", "textAlign"];
+pub const STATE_PROPERTIES: &[&str] = &["background", "borderColor", "foreground", "cornerRadius", "borderWidth", "padding", "margin", "gap", "width", "height", "fontSize", "fontWeight", "opacity", "translateX", "translateY", "scale", "shadow", "gradient", "textAlign", "visible", "orientation"];
 
 fn json_string(out: &mut String, text: &str) {
     out.push('"');
@@ -161,7 +162,7 @@ fn describe_type(ty: &str) -> String {
 /// pasted into `docs/XML.md` between its `BEGIN`/`END` markers, and a test fails if the two disagree. To update the
 /// document, run `cargo run --example xml_reference --no-default-features` and paste what it prints.
 pub fn reference_markdown() -> String {
-    const GROUPS: &[&str] = &["Identity", "Content", "Layout", "Size", "Spacing", "Border", "Colors", "Shape", "Effects", "Text", "Placement", "Anchors", "Animation", "Interaction"];
+    const GROUPS: &[&str] = &["Identity", "Content", "Layout", "Size", "Spacing", "Border", "Colors", "Shape", "Effects", "Text", "Placement", "Anchors", "Animation", "Responsive", "Interaction"];
     let table = attrs::table();
     let cell = |text: &str| text.replace('|', r"\|");
     let mut out = String::new();
@@ -211,7 +212,9 @@ pub fn schema_json() -> String {
         }
         out.push_str("]}");
     }
-    out.push_str("],\"states\":[\"hover\",\"active\",\"focus\"],\"stateProperties\":[");
+    out.push_str("],\"states\":[\"hover\",\"active\",\"focus\",\"compact\",\"medium\",\"expanded\",\"portrait\",\"landscape\"],\"triggers\":{\"events\":[");
+    out.push_str(&crate::trigger::EVENT_NAMES.iter().map(|(n, _)| format!("\"{n}\"")).collect::<Vec<_>>().join(","));
+    out.push_str("],\"actions\":[\"play\",\"set\",\"toggle\",\"show\",\"hide\",\"emit\"]},\"stateProperties\":[");
     for (i, name) in STATE_PROPERTIES.iter().enumerate() {
         if i > 0 {
             out.push(',');

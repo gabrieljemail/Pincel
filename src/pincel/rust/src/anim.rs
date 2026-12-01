@@ -61,6 +61,47 @@ pub fn ease(easing: Easing, t: f32) -> f32 {
         Easing::EaseIn => cubic_bezier(0.42, 0.0, 1.0, 1.0, t),
         Easing::EaseOut => cubic_bezier(0.0, 0.0, 0.58, 1.0, t),
         Easing::EaseInOut => cubic_bezier(0.42, 0.0, 0.58, 1.0, t),
+        Easing::EaseInBack => cubic_bezier(0.36, 0.0, 0.66, -0.56, t),
+        Easing::EaseOutBack => cubic_bezier(0.34, 1.56, 0.64, 1.0, t),
+        Easing::EaseInOutBack => cubic_bezier(0.68, -0.6, 0.32, 1.6, t),
+        Easing::EaseOutBounce => bounce(t),
+        Easing::EaseOutElastic => {
+            if t <= 0.0 || t >= 1.0 {
+                t
+            } else {
+                2f32.powf(-10.0 * t) * ((t * 10.0 - 0.75) * (2.0 * std::f32::consts::PI / 3.0)).sin() + 1.0
+            }
+        }
+        Easing::Spring => {
+            if t >= 1.0 {
+                1.0
+            } else {
+                1.0 - (-6.0 * t).exp() * (t * 14.0).cos()
+            }
+        }
+        Easing::CubicBezier(x1, y1, x2, y2) => cubic_bezier(x1.clamp(0.0, 1.0), y1, x2.clamp(0.0, 1.0), y2, t),
+        Easing::Steps(n) => {
+            let n = f32::from(n.max(1));
+            if t >= 1.0 { 1.0 } else { (t * n).floor() / n }
+        }
+    }
+}
+
+/// The classic four-bounce ease-out.
+fn bounce(t: f32) -> f32 {
+    const N: f32 = 7.5625;
+    const D: f32 = 2.75;
+    if t < 1.0 / D {
+        N * t * t
+    } else if t < 2.0 / D {
+        let t = t - 1.5 / D;
+        N * t * t + 0.75
+    } else if t < 2.5 / D {
+        let t = t - 2.25 / D;
+        N * t * t + 0.9375
+    } else {
+        let t = t - 2.625 / D;
+        N * t * t + 0.984375
     }
 }
 
@@ -172,6 +213,13 @@ pub struct AnimProps {
     pub background: Option<Color>,
     pub border_color: Option<Color>,
     pub foreground: Option<Color>,
+    /// Size in logical pixels. An element that is `auto` along an axis has nothing to start from, so a keyframe that
+    /// sets it starts from the first keyframe's own value.
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub corner_radius: Option<f32>,
+    /// The easing from this keyframe to the next, instead of the animation's. Not a property: it is never applied.
+    pub easing: Option<Easing>,
 }
 
 /// How the element looks `at` a point of the way through one run of the animation (0.0 is the start, 1.0 the end).
@@ -251,12 +299,13 @@ impl Keyframes {
     /// `None` if no keyframe sets it.
     fn track<T: Mix>(&self, get: impl Fn(&AnimProps) -> Option<T>, t: f32, easing: Easing, base: T) -> Option<T> {
         let (mut before, mut after): (Option<(f32, T)>, Option<(f32, T)>) = (None, None);
-        let mut any = false;
+        let (mut any, mut easing) = (false, easing);
         for frame in &self.frames {
             if let Some(value) = get(&frame.props) {
                 any = true;
                 if frame.at <= t {
                     before = Some((frame.at, value));
+                    easing = frame.props.easing.unwrap_or(easing);
                 } else if after.is_none() {
                     after = Some((frame.at, value));
                 }
@@ -277,6 +326,7 @@ impl Keyframes {
     pub fn sample(&self, t: f32, easing: Easing, base: &AnimProps) -> AnimProps {
         let or_zero = |v: Option<f32>| v.unwrap_or(0.0);
         let or_clear = |v: Option<Color>| v.unwrap_or(Color::TRANSPARENT);
+        let first = |get: fn(&AnimProps) -> Option<f32>| self.frames.iter().find_map(|f| get(&f.props));
         AnimProps {
             opacity: self.track(|p| p.opacity, t, easing, base.opacity.unwrap_or(1.0)),
             translate_x: self.track(|p| p.translate_x, t, easing, or_zero(base.translate_x)),
@@ -285,6 +335,10 @@ impl Keyframes {
             background: self.track(|p| p.background, t, easing, or_clear(base.background)),
             border_color: self.track(|p| p.border_color, t, easing, or_clear(base.border_color)),
             foreground: self.track(|p| p.foreground, t, easing, or_clear(base.foreground)),
+            width: self.track(|p| p.width, t, easing, base.width.or_else(|| first(|p| p.width)).unwrap_or(0.0)),
+            height: self.track(|p| p.height, t, easing, base.height.or_else(|| first(|p| p.height)).unwrap_or(0.0)),
+            corner_radius: self.track(|p| p.corner_radius, t, easing, base.corner_radius.or_else(|| first(|p| p.corner_radius)).unwrap_or(0.0)),
+            easing: None,
         }
     }
 }

@@ -186,6 +186,9 @@ pub fn table() -> &'static Table {
 /// Sets one attribute on an element being built. With `check_kind`, an attribute that doesn't apply to this kind of
 /// element is an error (from a theme class, it is skipped instead).
 pub fn apply(build: &mut Build, name: &str, text: &str, check_kind: bool) -> Parsed<()> {
+    if name.len() > 3 && name[..3].eq_ignore_ascii_case("on:") {
+        return apply_trigger(build, &name[3..], text).map_err(|e| format!("`{name}`: {e}"));
+    }
     let table = table();
     let Some(def) = table.get(name) else {
         // Not in the table: it may be a state (`hover:opacity`, `border_width:hover`) or another spelling the style
@@ -207,6 +210,27 @@ pub fn apply(build: &mut Build, name: &str, text: &str, check_kind: bool) -> Par
     }
     (def.apply)(build, text).map_err(|e| format!("`{name}`: {e}"))?;
     build.applied.insert(def.name);
+    Ok(())
+}
+
+/// `on:click="toggle(#menu); play(pop)"`: what the element does when the event happens. See [`crate::trigger`].
+fn apply_trigger(build: &mut Build, event: &str, text: &str) -> Parsed<()> {
+    let event = crate::trigger::parse_event(event)?;
+    let actions = crate::trigger::parse_actions(text)?;
+    for action in &actions {
+        if let crate::trigger::Action::Play { animation, .. } = action {
+            let name = animation.split_whitespace().next().unwrap_or("");
+            if !build.animations.contains_key(name) && crate::anim::find(name).is_none() {
+                return Err(format!("there is no animation named `{name}` (define it with <Animation name=\"{name}\">)"));
+            }
+        }
+    }
+    let triggers = &mut build.el.triggers;
+    match triggers.iter_mut().find(|t| t.event == event) {
+        Some(existing) => existing.actions = actions,
+        None => triggers.push(crate::trigger::Trigger { event, actions }),
+    }
+    crate::dirty::invalidate();
     Ok(())
 }
 
@@ -923,6 +947,18 @@ fn build_table() -> Vec<AttrDef> {
     });
     def!(t, "translateY", "number", "Effects", ALL, "0", "Moves the element and what is in it this many pixels down when it is drawn, without changing the room it takes. It moves with `transition`.", |b, v| {
         b.el.style.translate_y = value::number(v)?;
+        Ok(())
+    });
+    def!(t, "compactBelow", "px", "Responsive", CANVAS, "600", "The canvas width, in logical pixels, below which the `compact` state holds (a phone). `compact:`, `medium:` and `expanded:` rules on any element then apply.", |b, v| {
+        let below = value::int(v, 1, 100_000)? as u32;
+        let from = b.el.breakpoints.map_or(900, |p| p.1).max(below);
+        b.el.breakpoints = Some((below, from));
+        Ok(())
+    });
+    def!(t, "expandedFrom", "px", "Responsive", CANVAS, "900", "The canvas width, in logical pixels, from which the `expanded` state holds (a desktop). Between `compactBelow` and this is `medium`.", |b, v| {
+        let from = value::int(v, 1, 100_000)? as u32;
+        let below = b.el.breakpoints.map_or(600, |p| p.0).min(from);
+        b.el.breakpoints = Some((below, from));
         Ok(())
     });
     def!(t, "scale", "number", "Effects", ALL, "1", "Makes the element and everything in it this many times as big when it is drawn (`1.1` or `110%`), about its center, without changing the room it takes. Text scales with it, and the mouse follows it. It moves with `transition`, and can be a state (`hover:scale` set to `1.05`) or a keyframe.", |b, v| {

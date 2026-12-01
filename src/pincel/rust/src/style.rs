@@ -121,16 +121,30 @@ pub struct Insets {
 }
 
 /// The shape of a transition: how its speed changes from start to end. These are CSS's timing functions.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Easing {
-    Linear = 0,
+    Linear,
     /// Quick to start, slow to settle. The usual default.
     #[default]
-    Ease = 1,
-    EaseIn = 2,
-    EaseOut = 3,
-    EaseInOut = 4,
+    Ease,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    /// Pulls back a little before it heads for the end.
+    EaseInBack,
+    /// Overshoots the end a little and settles back.
+    EaseOutBack,
+    EaseInOutBack,
+    /// Drops to the end and bounces there.
+    EaseOutBounce,
+    /// Overshoots and wobbles in to the end, like a plucked string.
+    EaseOutElastic,
+    /// A damped spring: overshoots and settles, a little slower to finish than `EaseOutElastic`.
+    Spring,
+    /// CSS's `cubic-bezier(x1, y1, x2, y2)`. The x values are kept between 0 and 1.
+    CubicBezier(f32, f32, f32, f32),
+    /// CSS's `steps(n)`: jumps to the end in this many equal steps (at least 1) instead of moving smoothly.
+    Steps(u8),
 }
 
 /// Whether an element can be the target of the mouse: hovered, pressed and clicked, and counted as something under the

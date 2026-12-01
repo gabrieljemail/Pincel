@@ -32,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -1741,6 +1741,60 @@ pub unsafe extern "C" fn pincel_canvas_load_xml(
 #[no_mangle]
 pub unsafe extern "C" fn pincel_canvas_load_xml_file(canvas: *mut Canvas, path: *const c_char) -> bool {
     report_load((*canvas).load_xml_file(std::path::Path::new(&string(path))))
+}
+
+/// Takes the oldest event a layout raised with `emit(name)` in a trigger, writing its name and the `id` of the element
+/// that raised it as NUL-terminated UTF-8 into the buffers (cut short to fit; either buffer may be NULL with a capacity of 0).
+/// Returns false when there is none. Call it in a loop once a frame.
+///
+/// # Safety
+/// `canvas` must be live, and each buffer must have room for its capacity.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_take_event(canvas: *mut Canvas, name: *mut c_char, name_capacity: usize, element: *mut c_char, element_capacity: usize) -> bool {
+    let Some(event) = (*canvas).take_event() else { return false };
+    let write = |text: &str, out: *mut c_char, capacity: usize| {
+        if out.is_null() || capacity == 0 {
+            return;
+        }
+        let mut n = text.len().min(capacity - 1);
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), out as *mut u8, n);
+        *out.add(n) = 0;
+    };
+    write(&event.name, name, name_capacity);
+    write(&event.element, element, element_capacity);
+    true
+}
+
+/// Where the responsive states change: a canvas narrower than `compact_below` (logical pixels) is `compact`, at least
+/// `expanded_from` is `expanded`, and between is `medium`. 600 and 900 by default; a layout file can say its own.
+///
+/// # Safety
+/// `canvas` must be a live canvas.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_breakpoints(canvas: *mut Canvas, compact_below: u32, expanded_from: u32) {
+    (*canvas).breakpoints = (compact_below.max(1), expanded_from.max(compact_below.max(1)));
+}
+
+/// Declares which layout file is the canvas's default (a NUL-terminated UTF-8 path).
+///
+/// # Safety
+/// `canvas` must be live and `path` NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_default_layout(canvas: *mut Canvas, path: *const c_char) {
+    (*canvas).set_default_layout(string(path));
+}
+
+/// Loads the layout declared with `pincel_canvas_set_default_layout`, as `pincel_canvas_load_xml_file` does. Returns false
+/// (the reason is in `pincel_last_error`) if none was declared or the file has a mistake.
+///
+/// # Safety
+/// `canvas` must be a live canvas.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_load_default_layout(canvas: *mut Canvas) -> bool {
+    report_load((*canvas).load_default_layout())
 }
 
 /// Everything a layout can say, as JSON: the elements, and every attribute with its type, group, default, description

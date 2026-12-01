@@ -89,6 +89,17 @@ What loading does:
 
 A file whose root is not `<Canvas>` is one element; it is added to the canvas as it is.
 
+**A default layout.** A host declares which file is the canvas's default once, and loads it without repeating the path:
+
+| Language | Call |
+|---|---|
+| C++ | `canvas->SetDefaultLayout("ui/home.xml")`, then `canvas->LoadDefault()` |
+| Rust | `canvas.set_default_layout(path)`, then `canvas.load_default_layout()` |
+| C | `pincel_canvas_set_default_layout(canvas, path)`, then `pincel_canvas_load_default_layout(canvas)` |
+
+Loading it fails like any load (and says so when none was declared). The web export (`pincel.js`) loads its default from the page's
+`data-layout`, and the designer app's workspace has a default layout too.
+
 ## Elements
 
 | Element | Holds | What it is |
@@ -221,6 +232,11 @@ Rules are applied in this order, each over the last, so **the element's own attr
 2. the theme's classes, in the order the element lists them in `classes` (and, for one class, its rules in the order
    written). A `<Class for="Button">` only applies to Buttons;
 3. the element's own attributes.
+
+`<Defaults>` is a rule for *every* element, under all of those: `<Defaults cornerRadius="6" transition="0.15s"/>`, directly
+inside `<Canvas>` or inside a `<Theme>`, gives each element that has those attributes that look unless the theme, a class
+or the element says otherwise (an attribute an element can't take, like `src` on a Stack, is skipped for it). It is how a
+file declares its house style once.
 
 A theme's attributes are checked where they are written, so a typo is reported once, at the theme. Inside a theme
 the tags are styles, so they are written self-closing.
@@ -419,6 +435,13 @@ unless a child sets its own (or `inherit`s explicitly to undo a theme's).
 | `animation:direction` | `normal`, `reverse`, `alternate`, `alternate-reverse` | `normal` | every element | Whether runs go forwards, backwards, or alternate. |
 | `animation:easing` | `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out` | `ease` | every element | The easing between one keyframe and the next. |
 | `animation:fill` | `none`, `forwards`, `backwards`, `both` | `none` | every element | What the element looks like outside the animation's run: `forwards` keeps the last look, `backwards` has the first during the delay, `both` does both. |
+
+### Responsive
+
+| Attribute | Value | Default | Applies to | What it does |
+|---|---|---|---|---|
+| `compactBelow` | px (0 or more) | `600` |  | The canvas width, in logical pixels, below which the `compact` state holds (a phone). `compact:`, `medium:` and `expanded:` rules on any element then apply. |
+| `expandedFrom` | px (0 or more) | `900` |  | The canvas width, in logical pixels, from which the `expanded` state holds (a desktop). Between `compactBelow` and this is `medium`. |
 
 ### Interaction
 
@@ -651,9 +674,83 @@ after the property, in either order, and combine several:
 
 The properties that can depend on a state are `background`, `borderColor`, `foreground`, `cornerRadius`, `borderWidth`,
 `padding`, `margin`, `gap`, `width`, `height`, `fontSize`, `fontWeight`, `opacity`, `translateX`, `translateY` and `scale`, which
-fade with the element's `transition` (`width` and `height` change at once), and `shadow`, `gradient` and `textAlign`, which switch
+fade with the element's `transition` (`width` and `height` ease too, between two fixed sizes), and `shadow`, `gradient` and `textAlign`, which switch
 when the state does (`hover:shadow="0 6 16 #00000066"`, or `none` to take one away). A rule that needs more states beats one that needs
 fewer, and among equals the later one wins; `unset` removes a property from a state's rule.
+
+Two more properties, `visible` and `orientation`, are structural: they replace the element's own value as soon as the states hold, and
+give it back when they stop. They are made for the responsive states below.
+
+### Responsive layouts
+
+Besides what the mouse does, an element can depend on the size and shape of the canvas, with the same syntax. These states are
+true for every element at once:
+
+| State | Holds when the canvas is |
+|---|---|
+| `compact` | narrower than 600 logical pixels (a phone) |
+| `medium` | from 600 up to 900 (a tablet, or a small window) |
+| `expanded` | 900 or wider (a desktop) |
+| `portrait` | taller than it is wide |
+| `landscape` | at least as wide as it is tall |
+
+```xml
+<Canvas compactBelow="480" expandedFrom="1024">
+    <Row orientation="horizontal" compact:orientation="vertical" gap="16" compact:gap="8" padding="24" compact:padding="12">
+        <Stack id="sidebar" width="240" compact:visible="false"/>
+        <Stack id="content" weight="1" portrait:padding="8"/>
+    </Row>
+</Canvas>
+```
+
+`compactBelow` and `expandedFrom` on the `<Canvas>` move the two breakpoints (the host can too: `canvas->SetBreakpoints(480, 1024)`).
+They combine with the others like any states (`compact:hover:background`, `landscape:expanded:width`), and change layout when the
+canvas is resized, with no code. The size that counts is the canvas's *logical* size, so a Retina screen and a 1x one at the same
+logical width pick the same class. Rules on `<Canvas>` itself work too.
+
+### Triggers
+
+A trigger is something an element does by itself when something happens to it. It is an `on:` attribute with an event and a list of
+actions, separated by `;`:
+
+```xml
+<Button id="menu" on:click="toggle(#drawer); play(pop)"
+        on:hover="set(scale=1.05)" on:leave="set(scale=1)"/>
+<Stack id="drawer" visible="false" on:show="play(slide-in)" on:hide="emit(drawer-closed)"/>
+<Switch id="sound" on:change="emit(sound-toggled)"/>
+```
+
+| Event | The moment... |
+|---|---|
+| `hover` / `leave` | the cursor arrives over the element (or something in it) / leaves |
+| `press` / `release` | the left button goes down on it / comes up after a press that began on it |
+| `click` | the press and the release were both on it |
+| `focus` / `blur` | it gets / loses keyboard focus |
+| `show` (also `load`) / `hide` | it becomes shown (when it first appears, and each time it comes back) / stops being shown |
+| `change` | a Switch flipped, a Select picked another option, or an Input's text changed |
+
+| Action | Does |
+|---|---|
+| `play(name)`, `play(name 0.5s ease-out, #id)` | starts an `<Animation>` from the beginning (on this element, or the one with that `id`) |
+| `set(attr=value)`, `set(#id, attr=value)` | sets any attribute, as `Set("attr", "value")` does, so `transition` eases it |
+| `toggle(#id)`, `show(#id)`, `hide(#id)` | flips, shows or hides an element (this one without an argument) |
+| `emit(name)` | tells the host: the hook for game or app code |
+
+An action can name any element in the canvas with `#id`, not only a sibling. A `set` that doesn't work (an unknown attribute, a bad
+value) is skipped quietly at run time, because a layout can be edited while it runs; the same text in an `on:` attribute is checked when
+the file loads for the event, the action's name, its shape and the animation `play` names.
+
+**Hooks for the host.** `emit(name)` queues an event the host reads once a frame:
+
+```cpp
+while (auto event = canvas->PollEvent())   // event->name, event->element (the id of the element that raised it)
+{
+    if (event->name == "play") StartGame();
+}
+```
+
+(Rust: `canvas.take_events()`; C: `pincel_canvas_take_event`.) At most 1024 wait unread; the oldest are dropped after that. Events
+queue while the canvas is drawn, so they arrive with the frame that caused them.
 
 Colors, radius, border width, opacity and translation are *paint-only*: they never move anything. (A border always draws
 inside the box, over the padding, so a border that grows on hover moves nothing.) The others change layout while they
@@ -668,9 +765,19 @@ change. Everything here is also how `SetStyle("hover:border_width", "3")` works 
 `transition="0.2s ease-out"` makes a *change* to an element's **colors** (`background`, `borderColor`, `foreground`),
 **`opacity`**, **`translateX`** and **`translateY`** ease in over that time instead of jumping, whatever causes the change:
 the mouse moving over `background:hover`, the program calling `SetOpacity`, or `Set("opacity", "0")`. Changing it again halfway
-starts from what is showing, so it never jumps. Easings are `linear`, `ease` (the default), `ease-in`, `ease-out`, `ease-in-out`.
+starts from what is showing, so it never jumps. Easings are `linear`, `ease` (the default), `ease-in`, `ease-out` and `ease-in-out`, and for more character:
 
-Sizes, gradients and shadows don't transition yet; they change at once.
+| Easing | Feels like |
+|---|---|
+| `ease-in-back`, `ease-out-back`, `ease-in-out-back` | pulls back before going, or overshoots the end and settles |
+| `bounce` | drops to the end and bounces there |
+| `elastic` | overshoots and wobbles in, like a plucked string |
+| `spring` | a damped spring: overshoots and settles |
+| `cubic-bezier(x1, y1, x2, y2)` | any CSS curve (x1 and x2 between 0 and 1; y can go past to overshoot) |
+| `steps(n)` | jumps in n equal steps instead of moving smoothly (`step-end` is `steps(1)`) |
+
+`width` and `height` transition too, but only between two fixed sizes: an `auto` size has nothing to ease from, so it changes at
+once. Gradients and shadows don't transition yet; they change at once.
 
 ### Keyframe animations
 
@@ -685,8 +792,10 @@ Sizes, gradients and shadows don't transition yet; they change at once.
 <Stack animation="pulse 1s ease-in-out infinite alternate"/>
 ```
 
-A `<Keyframe>` has an `at` (`0%` to `100%`, or `from`/`to`) and any of `opacity`, `translateX`, `translateY`, `background`,
-`borderColor`, `foreground`. Things a keyframe leaves out aren't animated by it; a property that is set at some points
+A `<Keyframe>` has an `at` (`0%` to `100%`, or `from`/`to`) and any of `opacity`, `translateX`, `translateY`, `scale`, `width`,
+`height`, `cornerRadius`, `background`, `borderColor`, `foreground`, and an `easing` for the way from it to the next keyframe
+(`<Keyframe at="from" scale="1" easing="spring"/>`), which beats the animation's own. `width` and `height` take room, so what is
+around the element moves as it grows; an `auto` size starts from the first keyframe's value, so give `from` a size to grow from. Things a keyframe leaves out aren't animated by it; a property that is set at some points
 but not at the start or end is mixed with **the element's own value** there (so `<Keyframe at="50%" opacity="0"/>` alone
 dips from the element's opacity to 0 and back).
 
@@ -909,7 +1018,7 @@ should be offered as a list of the siblings that have ids.
 ### Animation timeline
 
 An `<Animation>` is a duration, easing and a list of keyframes at `0..1` each with some of
-`opacity translateX translateY background borderColor foreground`, so a timeline with a row per property is a good fit. To scrub
+`opacity translateX translateY scale width height cornerRadius background borderColor foreground` (and an `easing` per keyframe), so a timeline with a row per property is a good fit. To scrub
 it, draw once at time 0 so the animation starts there, then `canvas->SetTime(t)` and draw again (the
 `xml_demo` example does exactly this). Use a different `Canvas` clock only for the preview.
 
@@ -963,8 +1072,11 @@ rules into one, and renumbers nothing: what the editor writes is what loads.
 - A Select opens in place (it pushes what is below it down) instead of floating over it, because there are no overlay layers yet.
   A Switch and a Select don't take keyboard focus.
 - Opacity is applied to each thing drawn, not to the finished group (see [Opacity, movement and effects](#opacity-movement-and-effects)).
-- `transition` doesn't cover sizes, shadows or gradients (they change at once); keyframes don't animate them either, and there is
-  no `rotate`.
+- `transition` covers sizes only between two fixed values; shadows and gradients change at once, and keyframes don't animate them.
+  There is no `rotate`: it needs a renderer that can draw tilted boxes.
+- Triggers run on events the element can notice (the list under [Triggers](#triggers)); there is no timer event, no `on:scroll`
+  and no condition inside a trigger. Keep logic in the host and use `emit`.
+- A responsive `visible` or `orientation` overwrites what code set on the element while its states hold.
 - States (`hover:`, `active:`, `focus:`) exist for the properties listed under [States](#states), not for everything (not
   anchors, position or colors of a Switch's knob). Other changes come from code or an animation.
 - Anchors target siblings, `parent` and `screen`, not an element elsewhere in the tree.

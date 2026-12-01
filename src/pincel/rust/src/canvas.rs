@@ -52,6 +52,13 @@ pub struct Canvas {
     /// which blur at a scale like 1.25. At a scale of 1.5 everything is drawn at 1, and the canvas takes up the whole
     /// texture, so there is more logical room rather than empty margin. See also [`crate::font::set_pixel_grid`].
     pub snap_scale: bool,
+    /// Where the responsive states change, in logical pixels: narrower than `.0` is `compact`, at least `.1` is
+    /// `expanded`, and between is `medium`. See [`crate::state_style::StateMask`].
+    pub breakpoints: (u32, u32),
+    /// What a layout's `emit(...)` triggers have told the host, oldest first. Read them with [`Canvas::take_events`].
+    events: std::collections::VecDeque<HostEvent>,
+    /// The layout file this canvas loads when asked for its default. See [`Canvas::set_default_layout`].
+    default_layout: Option<std::path::PathBuf>,
 
     /// How far the content is scrolled up, in logical pixels. Always between 0 and the content's overflow after a draw.
     pub scroll_y: f32,
@@ -160,6 +167,9 @@ impl Canvas {
             height: 0,
             scale: 1.0,
             snap_scale: false,
+            breakpoints: (600, 900),
+            events: std::collections::VecDeque::new(),
+            default_layout: None,
             scroll_y: 0.0,
             scroll_step: DEFAULT_SCROLL_STEP,
             smooth_scroll: false,
@@ -253,6 +263,10 @@ impl Canvas {
         self.root.animation = page.root.animation.take();
         self.root.anim_started = None;
         self.root.shown = None;
+        self.root.state_styles = std::mem::take(&mut page.root.state_styles);
+        self.root.triggers = std::mem::take(&mut page.root.triggers);
+        self.root.trigger_flags = 0;
+        self.breakpoints = page.root.breakpoints.unwrap_or((600, 900));
         for child in std::mem::take(&mut page.root.children) {
             self.root.add_child(*child);
         }
@@ -355,6 +369,13 @@ impl Canvas {
     }
 
     fn prepare_draw_logical(&mut self) -> bool {
+        // The responsive states first: they depend only on the canvas's size, and everything below reads them.
+        crate::state_style::set_environment(crate::state_style::environment_for(
+            self.logical_width(),
+            self.logical_height(),
+            self.breakpoints.0,
+            self.breakpoints.1,
+        ));
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
         let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text, true);
@@ -680,6 +701,7 @@ impl Canvas {
         let just_focused = apply_focus_requests(&mut self.root, &mut self.focus);
         interact(&mut self.root, &self.input, self.press_targets, released, self.focus, None);
         run_updates(&mut self.root, &self.input, &self.clipboard, &mut self.focus, just_focused);
+        self.run_triggers();
 
         // The caret shows only while focused, so a change of focus has to be drawn.
         if self.focus != focus_before {
@@ -960,6 +982,103 @@ fn clear_interaction(el: &mut Element) {
 /// Whether the element with this id is in the tree and shown, which means it can have focus and be pressed.
 fn is_shown(el: &Element, uid: u32) -> bool {
     el.style.visible && (el.uid == uid || el.children.iter().any(|child| is_shown(child, uid)))
+}
+
+/// A hook the layout raised for the host: `emit(name)` in a trigger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostEvent {
+    /// What the layout calls it.
+    pub name: String,
+    /// The `id` of the element whose trigger raised it (empty if it has none).
+    pub element: String,
+}
+
+/// How many events wait for a host that isn't reading them before the oldest are dropped.
+const MAX_HOST_EVENTS: usize = 1024;
+
+impl Canvas {
+    /// The events the layout's triggers raised with `emit(name)` since the last call, oldest first. A host that wants to
+    /// react to the layout (start a game, save settings) reads these once a frame.
+    pub fn take_events(&mut self) -> Vec<HostEvent> {
+        self.events.drain(..).collect()
+    }
+
+    /// The oldest event the layout raised with `emit(name)`, if any (one at a time, for hosts that read them in a loop).
+    pub fn take_event(&mut self) -> Option<HostEvent> {
+        self.events.pop_front()
+    }
+
+    /// Declares which layout file is this canvas's default: the one [`Canvas::load_default_layout`] loads. A host sets
+    /// it once at startup (and a visual editor can write it into a project), so "show the UI" doesn't need the path again.
+    pub fn set_default_layout(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.default_layout = Some(path.into());
+    }
+
+    pub fn default_layout(&self) -> Option<&Path> {
+        self.default_layout.as_deref()
+    }
+
+    /// Loads the layout declared with [`Canvas::set_default_layout`]. Like any load, it changes nothing if the file has a
+    /// mistake. Without a default declared, that is an error too.
+    pub fn load_default_layout(&mut self) -> Result<(), LoadError> {
+        let Some(path) = self.default_layout.clone() else {
+            return Err(LoadError { diagnostics: vec![Diagnostic { line: 0, column: 0, message: "no default layout was declared (set_default_layout)".to_string() }], file: None });
+        };
+        self.load_xml_file(&path)
+    }
+
+    /// Runs the actions of the triggers whose events the elements noticed this frame.
+    fn run_triggers(&mut self) {
+        use crate::trigger::{self, Action, Target};
+        let fired = trigger::drain();
+        for event in fired {
+            let Some(source) = self.root.find_uid_mut(event.uid) else {
+                // Another canvas's element: leave it for that canvas.
+                trigger::fire(event.uid, event.event);
+                continue;
+            };
+            let actions: Vec<Action> = source.triggers.iter().filter(|t| t.event == event.event).flat_map(|t| t.actions.clone()).collect();
+            let source_id = source.id.clone();
+            for action in &actions {
+                fn target<'a>(root: &'a mut Element, uid: u32, t: &Target) -> Option<&'a mut Element> {
+                    match t {
+                        Target::This => root.find_uid_mut(uid),
+                        Target::Id(id) => root.find_mut(id),
+                    }
+                }
+                match action {
+                    Action::Play { animation, target: t } => {
+                        if let Some(el) = target(&mut self.root, event.uid, t) {
+                            if markup::set_attribute(el, "animation", animation, Path::new(".")).is_ok() {
+                                el.restart_animation();
+                            }
+                        }
+                    }
+                    Action::Set { name, value, target: t } => {
+                        if let Some(el) = target(&mut self.root, event.uid, t) {
+                            let _ = markup::set_attribute(el, name, value, Path::new("."));
+                        }
+                    }
+                    Action::Toggle(t) | Action::Show(t) | Action::Hide(t) => {
+                        if let Some(el) = target(&mut self.root, event.uid, t) {
+                            el.style.visible = match action {
+                                Action::Toggle(_) => !el.style.visible,
+                                Action::Show(_) => true,
+                                _ => false,
+                            };
+                            dirty::invalidate();
+                        }
+                    }
+                    Action::Emit(name) => {
+                        if self.events.len() >= MAX_HOST_EVENTS {
+                            self.events.pop_front();
+                        }
+                        self.events.push_back(HostEvent { name: name.clone(), element: source_id.clone() });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Calls `Element::update` on each element, parents before children.

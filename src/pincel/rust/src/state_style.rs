@@ -28,12 +28,14 @@
 //! `hover:border_width` and the older `border_width:hover` spelling mean the same thing, and names can be written
 //! `border_width`, `border-width` or `borderWidth`.
 
-use crate::element::Element;
+use std::cell::Cell;
+
+use crate::element::{Element, ElementKind, Orientation};
 use crate::style::{Align, BoxShadow, Color, Gradient, Spacing};
 
 /// Which states an element is in, or which a rule needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct StateMask(pub u8);
+pub struct StateMask(pub u16);
 
 impl StateMask {
     pub const NONE: StateMask = StateMask(0);
@@ -43,6 +45,18 @@ impl StateMask {
     pub const ACTIVE: StateMask = StateMask(2);
     /// The element has keyboard focus.
     pub const FOCUS: StateMask = StateMask(4);
+    // The next five describe the canvas, not the mouse: they are true for every element at once, and are what makes a
+    // layout responsive (`compact:padding="8"`, `landscape:orientation="horizontal"`).
+    /// The canvas is narrower than its `compactBelow` (600 logical pixels unless the file says otherwise): a phone.
+    pub const COMPACT: StateMask = StateMask(8);
+    /// Between compact and expanded: a tablet, or a small window.
+    pub const MEDIUM: StateMask = StateMask(16);
+    /// The canvas is at least `expandedFrom` wide (900 unless the file says otherwise): a desktop.
+    pub const EXPANDED: StateMask = StateMask(32);
+    /// The canvas is taller than it is wide.
+    pub const PORTRAIT: StateMask = StateMask(64);
+    /// The canvas is at least as wide as it is tall.
+    pub const LANDSCAPE: StateMask = StateMask(128);
 
     pub fn contains(self, other: StateMask) -> bool {
         self.0 & other.0 == other.0
@@ -62,9 +76,42 @@ impl StateMask {
             "hover" => Some(StateMask::HOVER),
             "active" | "pressed" => Some(StateMask::ACTIVE),
             "focus" => Some(StateMask::FOCUS),
+            "compact" => Some(StateMask::COMPACT),
+            "medium" => Some(StateMask::MEDIUM),
+            "expanded" => Some(StateMask::EXPANDED),
+            "portrait" => Some(StateMask::PORTRAIT),
+            "landscape" => Some(StateMask::LANDSCAPE),
             _ => None,
         }
     }
+}
+
+thread_local! {
+    // Per thread, so canvases drawn on different threads don't see each other's size.
+    static ENVIRONMENT: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// What the canvas being drawn right now looks like, as states every element is in. The canvas sets this at the start of
+/// each frame from its logical size, so [`Element::state_mask`] includes it.
+pub fn set_environment(mask: StateMask) {
+    ENVIRONMENT.with(|e| e.set(mask.0));
+}
+
+pub fn environment() -> StateMask {
+    StateMask(ENVIRONMENT.with(Cell::get))
+}
+
+/// The responsive states for a canvas `width` by `height` logical pixels, given where compact ends and expanded starts.
+pub fn environment_for(width: i32, height: i32, compact_below: u32, expanded_from: u32) -> StateMask {
+    let w = width.max(0) as u32;
+    let size = if w < compact_below {
+        StateMask::COMPACT
+    } else if w >= expanded_from {
+        StateMask::EXPANDED
+    } else {
+        StateMask::MEDIUM
+    };
+    size.union(if height > width { StateMask::PORTRAIT } else { StateMask::LANDSCAPE })
 }
 
 /// Four optional values for top, right, bottom and left.
@@ -96,6 +143,9 @@ pub struct StyleDelta {
     pub box_shadow: Option<Option<BoxShadow>>,
     pub gradient: Option<Option<Gradient>>,
     pub text_align: Option<Align>,
+    // Structural: these apply as soon as the states hold, not at layout, and replace the element's own value.
+    pub visible: Option<bool>,
+    pub orientation: Option<Orientation>,
 }
 
 impl StyleDelta {
@@ -252,6 +302,8 @@ enum Property {
     Shadow,
     Gradient,
     TextAlign,
+    Visible,
+    Orientation,
     Cursor,
 }
 
@@ -279,6 +331,8 @@ impl Property {
             "shadow" | "boxshadow" => Property::Shadow,
             "gradient" => Property::Gradient,
             "textalign" => Property::TextAlign,
+            "visible" => Property::Visible,
+            "orientation" | "direction" => Property::Orientation,
             "cursor" => Property::Cursor,
             _ => return None,
         })
@@ -487,10 +541,20 @@ pub fn set_style_property(el: &mut Element, key: &str, value: &str) -> Result<()
         Property::Shadow => delta.box_shadow = if unset { None } else { Some(parse_through_table("shadow", value)?.box_shadow) },
         Property::Gradient => delta.gradient = if unset { None } else { Some(parse_through_table("gradient", value)?.gradient) },
         Property::TextAlign => delta.text_align = if unset { None } else { Some(parse_through_table("textAlign", value)?.text_align.unwrap_or(Align::Start)) },
+        Property::Visible => delta.visible = if unset { None } else { Some(crate::markup::value::boolean(value)?) },
+        Property::Orientation => delta.orientation = if unset { None } else { Some(parse_orientation(value)?) },
         Property::Cursor => unreachable!("refused above"),
     }
     el.set_state_style(states, delta);
     Ok(())
+}
+
+fn parse_orientation(value: &str) -> Result<Orientation, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "vertical" | "column" => Ok(Orientation::Vertical),
+        "horizontal" | "row" => Ok(Orientation::Horizontal),
+        _ => Err(format!("`{value}` isn't an orientation (vertical or horizontal)")),
+    }
 }
 
 fn set_base(
@@ -535,6 +599,16 @@ fn set_base(
         Property::Shadow => style.box_shadow = if unset { None } else { parse_through_table("shadow", value)?.box_shadow },
         Property::Gradient => style.gradient = if unset { None } else { parse_through_table("gradient", value)?.gradient },
         Property::TextAlign => style.text_align = if unset { None } else { parse_through_table("textAlign", value)?.text_align },
+        Property::Visible => style.visible = if unset { true } else { crate::markup::value::boolean(value)? },
+        Property::Orientation => {
+            let wanted = parse_orientation(value)?;
+            if let ElementKind::Stack(o) | ElementKind::Button(o) = &mut el.kind {
+                if *o != wanted {
+                    *o = wanted;
+                    dirty::invalidate();
+                }
+            }
+        }
         Property::Cursor => {
             style.cursor = if unset {
                 None
@@ -645,7 +719,7 @@ mod tests {
         rule_mut(&mut styles, StateMask::HOVER.union(StateMask::FOCUS)).gap = Some(3);
         rule_mut(&mut styles, StateMask::HOVER).gap = Some(1);
         rule_mut(&mut styles, StateMask::FOCUS).gap = Some(2);
-        let order: Vec<u8> = styles.iter().map(|s| s.states.0).collect();
+        let order: Vec<u16> = styles.iter().map(|s| s.states.0).collect();
         assert_eq!(order, vec![1, 4, 5], "one-state rules (in the order set) before the two-state one");
 
         let apply = |state| {

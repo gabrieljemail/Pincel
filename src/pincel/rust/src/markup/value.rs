@@ -71,6 +71,21 @@ pub fn seconds(text: &str) -> Parsed<f32> {
 }
 
 pub fn easing(text: &str) -> Parsed<Easing> {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(args) = lower.strip_prefix("cubic-bezier(").and_then(|r| r.strip_suffix(')')) {
+        let numbers: Result<Vec<f32>, _> = args.split(',').map(|n| number(n.trim())).collect();
+        return match numbers.as_deref() {
+            Ok([a, b, c, d]) if (0.0..=1.0).contains(a) && (0.0..=1.0).contains(c) => Ok(Easing::CubicBezier(*a, *b, *c, *d)),
+            _ => Err(format!("`{t}` isn't a curve: `cubic-bezier(x1, y1, x2, y2)` takes four numbers, and x1 and x2 are between 0 and 1")),
+        };
+    }
+    if let Some(args) = lower.strip_prefix("steps(").and_then(|r| r.strip_suffix(')')) {
+        return match args.trim().parse::<u8>() {
+            Ok(n) if n >= 1 => Ok(Easing::Steps(n)),
+            _ => Err(format!("`{t}` isn't a step count: `steps(n)` takes a whole number from 1 to 255")),
+        };
+    }
     choice(
         text,
         &[
@@ -79,6 +94,13 @@ pub fn easing(text: &str) -> Parsed<Easing> {
             ("ease-in", Easing::EaseIn),
             ("ease-out", Easing::EaseOut),
             ("ease-in-out", Easing::EaseInOut),
+            ("ease-in-back", Easing::EaseInBack),
+            ("ease-out-back", Easing::EaseOutBack),
+            ("ease-in-out-back", Easing::EaseInOutBack),
+            ("bounce", Easing::EaseOutBounce),
+            ("elastic", Easing::EaseOutElastic),
+            ("spring", Easing::Spring),
+            ("step-end", Easing::Steps(1)),
         ],
     )
 }
@@ -288,7 +310,7 @@ mod tests {
         assert_eq!(easing("ease-in-out"), Ok(Easing::EaseInOut));
         assert_eq!(easing("easeInOut"), Ok(Easing::EaseInOut));
         assert_eq!(easing("EASE_OUT"), Ok(Easing::EaseOut));
-        assert!(easing("bounce").unwrap_err().contains("linear, ease, ease-in"));
+        assert!(easing("wobble").unwrap_err().contains("linear, ease, ease-in"));
         assert_eq!(boolean("TRUE"), Ok(true));
         assert_eq!(boolean("no"), Ok(false));
         assert!(boolean("maybe").is_err());

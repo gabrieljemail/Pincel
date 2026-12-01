@@ -51,6 +51,26 @@ public:
 	/// The same, from XML in memory. `baseDir` is what an image's `src` is relative to ("" for the working directory).
 	bool LoadFromString(const std::string& xml, const std::string& baseDir = "");
 
+	/// What a layout's `emit(name)` trigger tells the host (`on:click="emit(play)"`): the name, and the id of the element whose
+	/// trigger raised it.
+	struct Event
+	{
+		std::string name;
+		std::string element;
+	};
+
+	/// Takes the oldest event a layout raised, or nothing if none is waiting. Call it in a loop once a frame.
+	std::optional<Event> PollEvent();
+
+	/// Where the responsive states change, in logical pixels: narrower than `compactBelow` is `compact`, at least
+	/// `expandedFrom` is `expanded`, and between is `medium`. 600 and 900 unless the layout file says its own
+	/// (`<Canvas compactBelow="480">`).
+	void SetBreakpoints(std::uint32_t compactBelow, std::uint32_t expandedFrom);
+
+	/// Declares which layout file is this canvas's default, and loads it. LoadDefault() fails like LoadFrom() does.
+	void SetDefaultLayout(const std::string& path);
+	bool LoadDefault();
+
 	/// The clock transitions run on, in seconds, which has to only go forward. Without it the canvas uses a clock of
 	/// its own, which is right for most programs. Give it your own to run transitions on game time, so they pause
 	/// when the game does.
