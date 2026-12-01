@@ -30,6 +30,7 @@ struct Web {
     error: String,
     event_name: String,
     event_element: String,
+    staged_vars: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -80,6 +81,7 @@ pub extern "C" fn pincel_web_init(width: u32, height: u32, scale: f32) {
             error: String::new(),
             event_name: String::new(),
             event_element: String::new(),
+            staged_vars: Vec::new(),
         });
     });
 }
@@ -333,6 +335,83 @@ pub unsafe extern "C" fn pincel_web_set(id: *const u8, id_len: usize, name: *con
                     false
                 }
             },
+        },
+        false,
+    )
+}
+
+fn text(p: *const u8, n: usize) -> String {
+    // SAFETY: callers pass memory JavaScript wrote from `pincel_web_alloc`.
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, n) }).into_owned()
+}
+
+/// Gives `<Include>` a file the page fetched, by its path relative to the layout (`parts/header.xml`). Do it before loading
+/// the layout that includes it.
+///
+/// # Safety
+/// Each pointer and length must describe bytes written from [`pincel_web_alloc`].
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_file(name: *const u8, name_len: usize, content: *const u8, content_len: usize) {
+    crate::markup::include::register_file(&text(name, name_len), &text(content, content_len));
+}
+
+/// Forgets every registered file (before registering the ones a reload needs).
+#[no_mangle]
+pub extern "C" fn pincel_web_clear_files() {
+    crate::markup::include::clear_registered_files();
+}
+
+/// Stages a variable value; [`pincel_web_apply_vars`] sets everything staged with one reload.
+///
+/// # Safety
+/// Each pointer and length must describe bytes written from [`pincel_web_alloc`].
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_var(name: *const u8, name_len: usize, value: *const u8, value_len: usize) {
+    let pair = (text(name, name_len), text(value, value_len));
+    with(|w| w.staged_vars.push(pair), ());
+}
+
+/// Sets the staged variables and loads the layout again. Returns false, with the mistakes in [`pincel_web_error`], if the layout
+/// can't load with them (then nothing changed).
+#[no_mangle]
+pub extern "C" fn pincel_web_apply_vars() -> bool {
+    with(
+        |w| {
+            let pairs = std::mem::take(&mut w.staged_vars);
+            match w.canvas.set_variables(&pairs) {
+                Ok(()) => {
+                    w.error.clear();
+                    w.version = u64::MAX;
+                    true
+                }
+                Err(e) => {
+                    w.error = e.to_string();
+                    false
+                }
+            }
+        },
+        false,
+    )
+}
+
+/// Picks the stylesheet variant (an empty name for each stylesheet's default) and loads the layout again.
+///
+/// # Safety
+/// The pointer and length must describe bytes written from [`pincel_web_alloc`].
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_set_variant(name: *const u8, name_len: usize) -> bool {
+    let name = text(name, name_len);
+    with(
+        |w| match w.canvas.set_variant(if name.is_empty() { None } else { Some(&name) }) {
+            Ok(()) => {
+                w.error.clear();
+                w.version = u64::MAX;
+                true
+            }
+            Err(e) => {
+                w.error = e.to_string();
+                false
+            }
         },
         false,
     )

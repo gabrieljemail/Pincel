@@ -76,4 +76,23 @@ assert.deepEqual(pixel(20, 20).slice(0, 3), [200, 30, 60], "the registered image
 [p, n] = put(`<Canvas><Image src="pics/other.png" width="40" height="40"/></Canvas>`);
 assert.ok(!w.pincel_web_load(p, n), "an image that was never registered is an error, not a blank");
 assert.match(text(w.pincel_web_error(), w.pincel_web_error_len()), /other\.png/);
+
+// Files for <Include>, variables and variants, handed over by the page.
+w.pincel_web_clear_files();
+const file = (name, content) => { const [a, al] = put(name), [b, bl] = put(content); w.pincel_web_file(a, al, b, bl); };
+file("parts/box.xml", `<Stack id="box" width="30" height="30" background="$tint"/>`);
+file("theme.xml", `<Stylesheet default="dark"><Variant name="dark"><Var name="tint" value="#111111"/></Variant><Variant name="light"><Var name="tint" value="#eeeeee"/></Variant></Stylesheet>`);
+[p, n] = put(`<Canvas background="#000000"><Stylesheet src="theme.xml"/><Include src="parts/box.xml"/></Canvas>`);
+assert.ok(w.pincel_web_load(p, n), text(w.pincel_web_error(), w.pincel_web_error_len()));
+w.pincel_web_frame(0.8);
+assert.deepEqual(pixel(5, 5).slice(0, 3), [0x11, 0x11, 0x11], "included box, themed by the default variant");
+const [vn, vl] = put("light");
+assert.ok(w.pincel_web_set_variant(vn, vl));
+w.pincel_web_frame(0.9);
+assert.deepEqual(pixel(5, 5).slice(0, 3), [0xee, 0xee, 0xee], "the variant switched without a new load");
+const [kn, kl] = put("tint"), [kv, kvl] = put("#ff0000");
+w.pincel_web_var(kn, kl, kv, kvl);
+assert.ok(w.pincel_web_apply_vars());
+w.pincel_web_frame(1.0);
+assert.deepEqual(pixel(5, 5).slice(0, 3), [255, 0, 0], "a variable the host set beats the stylesheet's");
 console.log("web smoke test passed");

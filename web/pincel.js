@@ -6,6 +6,7 @@
 //     import { Pincel } from "./pincel.js";
 //     const ui = await Pincel.start(document.getElementById("ui"), { layout: "layout.xml" });
 //     ui.on("play", () => startGame());          // `emit(play)` in a trigger
+//     ui.setVar("score", "120");                 // `$score` in the layout follows
 //   </script>
 
 const KEYS = {
@@ -39,6 +40,21 @@ async function decodeBlob(blob) {
   }
 }
 
+/** A path with `.` and `..` worked out and `/` between the parts, as the engine names files. */
+function normalize(path) {
+  const parts = [];
+  for (const part of path.split(/[\/\\]/)) {
+    if (part === "" || part === ".") continue;
+    if (part === ".." && parts.length && parts[parts.length - 1] !== "..") parts.pop();
+    else parts.push(part);
+  }
+  return parts.join("/");
+}
+
+const dirOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+const joinPath = (dir, path) => normalize(dir ? dir + "/" + path : path);
+const isPlain = (src) => src && !src.includes("$") && !/^([a-z][a-z0-9+.-]+:|\/)/i.test(src);
+
 export class Pincel {
   /**
    * Starts Pincel in `canvas`. Options:
@@ -47,15 +63,21 @@ export class Pincel {
    *           (default: the canvas's `data-layout` attribute)
    *   fit     "window" resizes the canvas to the window, "parent" to its parent, "none" keeps its size attributes
    *           (default "parent")
+   *   live    listen to a Pincel server for live updates: true (this page's own server), or the server's address
+   *           (default: the canvas's `data-live` attribute)
+   *   vars    variables to set before the layout loads, as an object
    */
   static async start(canvas, options = {}) {
     const wasmUrl = options.wasm ?? new URL("pincel.wasm", import.meta.url);
     const bytes = await (await fetch(wasmUrl)).arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const ui = new Pincel(canvas, instance.exports, options.fit ?? "parent");
+    if (options.vars) ui.initialVars = options.vars;
     const layout = options.layout ?? canvas.dataset.layout;
     if (layout) await ui.load(layout);
     ui.run();
+    const live = options.live ?? canvas.dataset.live;
+    if (live !== undefined && live !== false && live !== "false") ui.connect(live === true || live === "" || live === "true" ? "" : live);
     return ui;
   }
 
@@ -71,6 +93,9 @@ export class Pincel {
     this.running = false;
     this.image = null;
     this.dpr = 1;
+    this.size = "";
+    this.layout = null;
+    this.initialVars = null;
     this.w.pincel_web_init(canvas.width || 300, canvas.height || 150, 1);
     this.resize();
     this.bind();
@@ -78,25 +103,125 @@ export class Pincel {
 
   // ---- Loading ----
 
-  /** Replaces the UI with a layout: a URL, or the XML itself when it starts with `<`. Throws with every mistake. */
+  /**
+   * Finds what a layout's text needs from the network: the files it includes (`<Include src>`, `<Stylesheet src>`, and what
+   * they include in turn) and the images it shows, each named as the engine will ask for it (a path relative to the layout).
+   */
+  async gather(xml, base, dir, seen, failed) {
+    const found = [...xml.matchAll(/<([A-Za-z]+)\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/g)];
+    await Promise.all(found.map(async (m) => {
+      const tag = m[1].toLowerCase(), src = (m[2] ?? m[3]).trim();
+      if (!isPlain(src)) return;
+      const name = joinPath(dir, src);
+      if (seen.has(name)) return;
+      seen.add(name);
+      try {
+        if (tag === "include" || tag === "stylesheet") {
+          const response = await fetch(new URL(name, base));
+          if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+          const text = await response.text();
+          const [n, nl] = this.put(name), [t, tl] = this.put(text);
+          this.w.pincel_web_file(n, nl, t, tl);
+          this.w.pincel_web_free(n, nl);
+          this.w.pincel_web_free(t, tl);
+          await this.gather(text, base, dirOf(name), seen, failed);
+        } else {
+          await this.addImage(name, new URL(name, base));
+        }
+      } catch (e) {
+        failed.push(`${name}: ${e.message}`);
+      }
+    }));
+  }
+
+  /**
+   * Replaces the UI with a layout: a URL, or the XML itself when it starts with `<`. The files it includes and the images it
+   * shows are fetched first (images decoded by the browser) and handed to the engine. Throws with every mistake, and keeps
+   * the old picture.
+   */
   async load(layoutOrUrl) {
     const isXml = layoutOrUrl.trimStart().startsWith("<");
-    const xml = isXml ? layoutOrUrl : await (await fetch(layoutOrUrl)).text();
-    // Images are fetched and decoded by the browser, then handed to the engine under the name the layout uses.
-    // Relative names are found next to the layout file (or the page, for XML given as text).
-    const base = new URL(isXml ? "." : layoutOrUrl, document.baseURI);
-    const names = [...new Set([...xml.matchAll(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/g)].map((m) => m[1] ?? m[2]))].filter((n) => !n.includes("$"));
+    const url = isXml ? new URL(".", document.baseURI) : new URL(layoutOrUrl, document.baseURI);
+    const xml = isXml ? layoutOrUrl : await (await fetch(url)).text();
+    const base = isXml ? url : new URL(".", url);
     const failed = [];
-    await Promise.all(names.map((name) => this.addImage(name, new URL(name, base)).catch((e) => failed.push(`${name}: ${e.message}`))));
+    await this.gather(xml, base, "", new Set(), failed);
+    this.stageVars(this.initialVars);
+    this.initialVars = null;
     const [ptr, len] = this.put(xml);
     const ok = this.w.pincel_web_load(ptr, len);
     this.w.pincel_web_free(ptr, len);
     if (!ok) {
       const why = this.text(this.w.pincel_web_error(), this.w.pincel_web_error_len());
-      throw new Error(failed.length ? why + '\nImages that could not be fetched:\n' + failed.join('\n') : why);
+      throw new Error(failed.length ? why + "\nFiles that could not be fetched:\n" + failed.join("\n") : why);
     }
+    this.layout = layoutOrUrl;
     this.image = null;
     this.flags |= FLAG_CHANGED;
+  }
+
+  /** Loads the layout again, fetching its files again, so a changed file shows up. */
+  reload() {
+    return this.layout ? this.load(this.layout) : Promise.resolve();
+  }
+
+  stageVars(vars) {
+    for (const [name, value] of Object.entries(vars ?? {})) {
+      const [n, nl] = this.put(name), [v, vl] = this.put(String(value));
+      this.w.pincel_web_var(n, nl, v, vl);
+      this.w.pincel_web_free(n, nl);
+      this.w.pincel_web_free(v, vl);
+    }
+  }
+
+  /**
+   * Sets variables (`{ score: 120 }`): `$score` in the layout and everything built from it follows. The values win over the
+   * layout's own `<Var>`, and a variable the layout doesn't declare exists anyway. Throws, changing nothing, if the layout
+   * can't load with them.
+   */
+  setVars(vars) {
+    this.stageVars(vars);
+    if (!this.w.pincel_web_apply_vars()) throw new Error(this.text(this.w.pincel_web_error(), this.w.pincel_web_error_len()));
+    this.image = null;
+    this.flags |= FLAG_CHANGED;
+  }
+
+  setVar(name, value) {
+    this.setVars({ [name]: value });
+  }
+
+  /** Picks the variant of every stylesheet (`"light"`), or `null` for each one's default. */
+  setVariant(name) {
+    const [n, nl] = this.put(name ?? "");
+    const ok = this.w.pincel_web_set_variant(n, nl);
+    this.w.pincel_web_free(n, nl);
+    if (!ok) throw new Error(this.text(this.w.pincel_web_error(), this.w.pincel_web_error_len()));
+    this.image = null;
+    this.flags |= FLAG_CHANGED;
+  }
+
+  /**
+   * Listens to a Pincel server (`pincel_serve`, or `Server` in Rust) for live updates: variables, the stylesheet variant and
+   * reloads, which it applies as they arrive. `base` is the server's address, or "" for the one that served this page.
+   */
+  connect(base = "") {
+    this.events?.close();
+    const events = new EventSource(base.replace(/\/$/, "") + "/_pincel/events");
+    this.events = events;
+    const guard = (what) => (e) => {
+      try {
+        what(e);
+      } catch (err) {
+        console.warn("Pincel live update failed:", err.message);
+      }
+    };
+    events.addEventListener("vars", guard((e) => {
+      const vars = JSON.parse(e.data);
+      if (Object.keys(vars).length) this.setVars(vars);
+    }));
+    events.addEventListener("variant", guard((e) => this.setVariant(JSON.parse(e.data) || null)));
+    events.addEventListener("reload", guard(() => this.reload().catch((err) => console.warn("Pincel reload failed:", err.message))));
+    return this;
   }
 
   /**
@@ -159,6 +284,7 @@ export class Pincel {
   stop() {
     this.running = false;
     this.observer?.disconnect();
+    this.events?.close();
     this.unbind?.();
   }
 
@@ -188,20 +314,35 @@ export class Pincel {
 
   // ---- Size ----
 
+  /**
+   * Fits the canvas to its box. Setting a canvas's size clears it, so the new size is drawn in the same breath, before the
+   * browser paints: otherwise every step of a window drag flashes an empty canvas, which looks like the content jittering.
+   * It does nothing when neither the size nor the pixel ratio changed, so the observer and the window event can both call it.
+   */
   resize() {
     const target = this.fit === "window" ? document.documentElement : this.fit === "parent" ? this.canvas.parentElement : null;
     const cssW = target ? target.clientWidth : this.canvas.clientWidth || this.canvas.width;
     const cssH = target ? target.clientHeight : this.canvas.clientHeight || this.canvas.height;
-    this.dpr = window.devicePixelRatio || 1;
-    const width = Math.max(1, Math.round(cssW * this.dpr)), height = Math.max(1, Math.round(cssH * this.dpr));
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.max(1, Math.round(cssW * dpr)), height = Math.max(1, Math.round(cssH * dpr));
+    const key = `${width}x${height}@${dpr}`;
+    if (key === this.size) return;
+    this.size = key;
+    this.dpr = dpr;
     if (target) {
-      this.canvas.style.width = cssW + "px";
-      this.canvas.style.height = cssH + "px";
+      // Only when they differ, so a layout of the page's own doesn't see its box change under it.
+      if (this.canvas.style.width !== cssW + "px") this.canvas.style.width = cssW + "px";
+      if (this.canvas.style.height !== cssH + "px") this.canvas.style.height = cssH + "px";
     }
     this.canvas.width = width;
     this.canvas.height = height;
-    this.w.pincel_web_resize(width, height, this.dpr);
+    this.w.pincel_web_resize(width, height, dpr);
     this.image = null;
+    // Draw now, in this task, so the browser never paints the cleared canvas.
+    if (this.running) {
+      this.frame(performance.now() / 1000);
+      this.paint();
+    }
   }
 
   // ---- Input ----
@@ -241,6 +382,7 @@ export class Pincel {
     ];
     if (!c.hasAttribute("tabindex")) c.tabIndex = 0;
     if (this.fit !== "none" && "ResizeObserver" in window) {
+      // The observer fires just before the browser paints, which is when the new size has to be drawn.
       const target = this.fit === "window" ? document.documentElement : c.parentElement;
       this.observer = new ResizeObserver(() => this.resize());
       this.observer.observe(target);

@@ -286,6 +286,19 @@ impl Canvas {
         result
     }
 
+    /// [`Canvas::set_variable`] for several at once, with one load. All or nothing.
+    pub fn set_variables(&mut self, pairs: &[(String, String)]) -> Result<(), LoadError> {
+        let before = self.options.vars.clone();
+        for (k, v) in pairs {
+            self.options.vars.insert(k.clone(), v.clone());
+        }
+        let result = self.reload();
+        if result.is_err() {
+            self.options.vars = before;
+        }
+        result
+    }
+
     /// Takes the host's value for a variable away, so the layout's own `<Var>` applies again.
     pub fn clear_variable(&mut self, name: &str) -> Result<(), LoadError> {
         if self.options.vars.remove(name).is_none() {
