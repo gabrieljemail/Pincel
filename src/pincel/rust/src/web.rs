@@ -1,0 +1,321 @@
+//! The browser entry points: the same engine, built for `wasm32-unknown-unknown`, driven from JavaScript with a handful
+//! of plain functions (no wasm-bindgen). `web/pincel.js` is the glue that calls them; this is the other half.
+//!
+//! One canvas lives in the module. JavaScript copies the layout and any strings in with [`pincel_web_alloc`], feeds it
+//! input, calls [`pincel_web_frame`] once per animation frame, and copies the pixels out to a `<canvas>`.
+//!
+//! ```text
+//! cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown --no-default-features --features web
+//! ```
+
+use std::cell::RefCell;
+use std::path::Path;
+
+use crate::canvas::Canvas;
+use crate::input::{Key, KeyAction, KeyEvent};
+use crate::style::Cursor;
+use crate::testing::straight_rgba;
+
+struct Web {
+    canvas: Canvas,
+    mouse: (f32, f32),
+    buttons: u8,
+    scroll: (f32, f32),
+    keys: Vec<KeyEvent>,
+    text: String,
+    modifiers: u8,
+    pixels: Vec<u8>,
+    version: u64,
+    dirty: [u32; 4],
+    error: String,
+    event_name: String,
+    event_element: String,
+}
+
+thread_local! {
+    static WEB: RefCell<Option<Web>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Web) -> R, otherwise: R) -> R {
+    WEB.with(|w| w.borrow_mut().as_mut().map_or(otherwise, f))
+}
+
+/// Memory for JavaScript to put bytes in (the layout, a string). Give it back with [`pincel_web_free`].
+#[no_mangle]
+pub extern "C" fn pincel_web_alloc(len: usize) -> *mut u8 {
+    let mut buffer = vec![0u8; len.max(1)];
+    let ptr = buffer.as_mut_ptr();
+    std::mem::forget(buffer);
+    ptr
+}
+
+/// # Safety
+/// `ptr` and `len` must be exactly what [`pincel_web_alloc`] returned and was asked for.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_free(ptr: *mut u8, len: usize) {
+    drop(Vec::from_raw_parts(ptr, len.max(1), len.max(1)));
+}
+
+/// Makes the canvas (replacing one that exists). `width` and `height` are in physical pixels, `scale` is the device pixel
+/// ratio.
+#[no_mangle]
+pub extern "C" fn pincel_web_init(width: u32, height: u32, scale: f32) {
+    let mut canvas = Canvas::new();
+    canvas.width = width.max(1);
+    canvas.height = height.max(1);
+    canvas.scale = scale;
+    canvas.set_time(0.0);
+    WEB.with(|w| {
+        *w.borrow_mut() = Some(Web {
+            canvas,
+            mouse: (f32::NAN, f32::NAN),
+            buttons: 0,
+            scroll: (0.0, 0.0),
+            keys: Vec::new(),
+            text: String::new(),
+            modifiers: 0,
+            pixels: Vec::new(),
+            version: u64::MAX,
+            dirty: [0; 4],
+            error: String::new(),
+            event_name: String::new(),
+            event_element: String::new(),
+        });
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_resize(width: u32, height: u32, scale: f32) {
+    with(
+        |w| {
+            w.canvas.width = width.max(1);
+            w.canvas.height = height.max(1);
+            w.canvas.scale = scale;
+        },
+        (),
+    );
+}
+
+/// Loads a layout (UTF-8 XML in memory). Returns false, with the mistakes in [`pincel_web_error`], if it has any; the
+/// canvas is left as it was.
+///
+/// # Safety
+/// `ptr` and `len` must describe bytes JavaScript wrote into memory from [`pincel_web_alloc`].
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_load(ptr: *const u8, len: usize) -> bool {
+    let xml = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
+    with(
+        |w| match w.canvas.load_xml(&xml, Path::new(".")) {
+            Ok(()) => {
+                w.error.clear();
+                w.version = u64::MAX;
+                true
+            }
+            Err(e) => {
+                w.error = e.to_string();
+                false
+            }
+        },
+        false,
+    )
+}
+
+/// The mistakes from the last failed load, one per line as `line:column: message`.
+#[no_mangle]
+pub extern "C" fn pincel_web_error() -> *const u8 {
+    with(|w| w.error.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_error_len() -> usize {
+    with(|w| w.error.len(), 0)
+}
+
+/// The mouse in physical pixels from the top-left (NaN when it is outside), and the buttons down (1 left, 2 right, 4 middle).
+#[no_mangle]
+pub extern "C" fn pincel_web_mouse(x: f32, y: f32, buttons: u8) {
+    with(
+        |w| {
+            w.mouse = (x, y);
+            w.buttons = buttons;
+        },
+        (),
+    );
+}
+
+/// Wheel movement in notches (positive is up and right), added up until the next frame.
+#[no_mangle]
+pub extern "C" fn pincel_web_wheel(dx: f32, dy: f32) {
+    with(
+        |w| {
+            w.scroll.0 += dx;
+            w.scroll.1 += dy;
+        },
+        (),
+    );
+}
+
+/// A key (see `Key`: 1 backspace, 2 delete, 3 enter, 4 tab, 5 escape, 6-9 arrows, 10 home, 11 end, 12-13 page, 14 space,
+/// 32-57 A-Z) with an action of 0 press, 1 repeat or 2 release.
+#[no_mangle]
+pub extern "C" fn pincel_web_key(key: u8, action: u8) {
+    with(
+        |w| {
+            if let Some(action) = KeyAction::from_u8(action) {
+                w.keys.push(KeyEvent { key: Key::from_u8(key), action });
+            }
+        },
+        (),
+    );
+}
+
+/// A typed character (a Unicode code point).
+#[no_mangle]
+pub extern "C" fn pincel_web_text(code_point: u32) {
+    with(
+        |w| {
+            if let Some(c) = char::from_u32(code_point) {
+                w.text.push(c);
+            }
+        },
+        (),
+    );
+}
+
+/// The modifiers held: 1 shift, 2 control, 4 alt, 8 super.
+#[no_mangle]
+pub extern "C" fn pincel_web_modifiers(modifiers: u8) {
+    with(|w| w.modifiers = modifiers, ());
+}
+
+/// Runs one frame at `seconds` (a clock that only goes forward): input, animations, layout and drawing. Returns flags:
+/// 1 the picture changed (copy the pixels), 2 something is still animating (keep calling), 4 the keyboard belongs to the
+/// canvas (a text field has focus), 8 the mouse is over something that takes it.
+#[no_mangle]
+pub extern "C" fn pincel_web_frame(seconds: f64) -> u32 {
+    with(
+        |w| {
+            let c = &mut w.canvas;
+            c.set_time(seconds);
+            c.input.set_mouse(w.mouse.0, w.mouse.1, w.buttons, std::mem::take(&mut w.scroll.0), std::mem::take(&mut w.scroll.1));
+            c.input.set_keyboard(std::mem::take(&mut w.keys), std::mem::take(&mut w.text), w.modifiers);
+            let (version, dirty) = {
+                let texture = c.draw();
+                let changed_all = w.pixels.len() != texture.data.len();
+                w.pixels = if changed_all { straight_rgba(texture) } else { straight_rgba_into(texture, std::mem::take(&mut w.pixels)) };
+                (c.version, c.dirty)
+            };
+            let changed = version != w.version;
+            w.version = version;
+            w.dirty = [dirty.x.max(0) as u32, dirty.y.max(0) as u32, dirty.w.max(0) as u32, dirty.h.max(0) as u32];
+            u32::from(changed) | u32::from(c.is_animating()) << 1 | u32::from(c.wants_keyboard()) << 2 | u32::from(c.wants_mouse()) << 3
+        },
+        0,
+    )
+}
+
+fn straight_rgba_into(texture: &crate::raster::Texture, mut out: Vec<u8>) -> Vec<u8> {
+    out.copy_from_slice(&texture.data);
+    for px in out.chunks_exact_mut(4) {
+        let a = u32::from(px[3]);
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// The picture from the last frame: `width * height * 4` bytes of straight RGBA, row 0 at the top.
+#[no_mangle]
+pub extern "C" fn pincel_web_pixels() -> *const u8 {
+    with(|w| w.pixels.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_width() -> u32 {
+    with(|w| w.canvas.width, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_height() -> u32 {
+    with(|w| w.canvas.height, 0)
+}
+
+/// Part of the picture the last frame changed: 0 x, 1 y, 2 width, 3 height (in pixels). All of it, after a resize.
+#[no_mangle]
+pub extern "C" fn pincel_web_dirty(part: u32) -> u32 {
+    with(|w| w.dirty.get(part as usize).copied().unwrap_or(0), 0)
+}
+
+/// The cursor the canvas wants, as a `Cursor` number (0 default, 1 pointer, 2 text, 3 grab, 4 grabbing, 5 not-allowed,
+/// 6 crosshair, 7 ew-resize, 8 ns-resize, 9 nwse-resize, 10 nesw-resize, 11 move, 12 wait, 13 none).
+#[no_mangle]
+pub extern "C" fn pincel_web_cursor() -> u32 {
+    with(|w| if w.canvas.wants_mouse() { w.canvas.cursor() as u32 } else { Cursor::Default as u32 }, 0)
+}
+
+/// Takes the oldest event the layout raised with `emit(name)`. Returns false when there is none; otherwise read its name and
+/// the id of the element that raised it with the functions below, before the next call.
+#[no_mangle]
+pub extern "C" fn pincel_web_event() -> bool {
+    with(
+        |w| match w.canvas.take_event() {
+            Some(event) => {
+                w.event_name = event.name;
+                w.event_element = event.element;
+                true
+            }
+            None => false,
+        },
+        false,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_event_name() -> *const u8 {
+    with(|w| w.event_name.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_event_name_len() -> usize {
+    with(|w| w.event_name.len(), 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_event_element() -> *const u8 {
+    with(|w| w.event_element.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_event_element_len() -> usize {
+    with(|w| w.event_element.len(), 0)
+}
+
+/// Sets an attribute on the element with this `id`, as `Set` does from code (`name`, `value` and `id` are UTF-8 in memory).
+/// Returns false, with the reason in [`pincel_web_error`], if there is no such element or the attribute is wrong.
+///
+/// # Safety
+/// Each pointer and length must describe bytes written from [`pincel_web_alloc`].
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_set(id: *const u8, id_len: usize, name: *const u8, name_len: usize, value: *const u8, value_len: usize) -> bool {
+    let text = |p: *const u8, n: usize| String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned();
+    let (id, name, value) = (text(id, id_len), text(name, name_len), text(value, value_len));
+    with(
+        |w| match w.canvas.root.find_mut(&id) {
+            None => {
+                w.error = format!("there is no element with the id `{id}`");
+                false
+            }
+            Some(el) => match crate::markup::set_attribute(el, &name, &value, Path::new(".")) {
+                Ok(()) => true,
+                Err(e) => {
+                    w.error = e;
+                    false
+                }
+            },
+        },
+        false,
+    )
+}

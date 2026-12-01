@@ -6,6 +6,7 @@ pages document the desktop-application features added on top of the core.
 | Page | What it covers |
 | --- | --- |
 | [XML layouts](XML.md) | Describe a whole UI in a file: themes, variables, anchors and docking, opacity, animations, shadows, gradients, states, and what a visual editor needs |
+| [Web (WebAssembly)](web.md) | Build Pincel for the browser: `pincel.wasm`, the `pincel.js` loader, an HTML page, and the hooks a page can listen to |
 | [Display scale](scale.md) | DPI and Retina support: logical vs. physical pixels, fractional scales, integer snapping, pixel fonts |
 | [State styles](state-styles.md) | `hover:`, `active:` and `focus:` rules on any property, with transitions |
 | [Fonts](fonts.md) | Weights 100-900, TrueType Collections such as `Inter.ttc`, pixel fonts, text pixel snapping |

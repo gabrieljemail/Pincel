@@ -14,6 +14,8 @@ crate-type = ["staticlib", "rlib"]
 # dragged into its own binary or DLL (where they could clash with a pincel.dll loaded by the same process).
 default = ["ffi"]
 ffi = []
+# The browser entry points (`pincel_web_*`), for the WebAssembly build. See `web.rs`.
+web = []
 
 [profile.release]
 lto = true

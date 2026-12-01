@@ -102,7 +102,7 @@ pub struct Canvas {
     focus: Option<u32>,
 
     time: Option<f64>,
-    epoch: std::time::Instant,
+    epoch: Epoch,
     animating: bool,
 
     /// Goes up every time the texture is redrawn, so the host can tell when there are new pixels to upload.
@@ -188,7 +188,7 @@ impl Canvas {
             wheel_used: (false, false),
             focus: None,
             time: None,
-            epoch: std::time::Instant::now(),
+            epoch: Epoch::now(),
             animating: false,
             version: 0,
             layouts: 0,
@@ -313,7 +313,7 @@ impl Canvas {
     }
 
     fn now(&self) -> f64 {
-        self.time.unwrap_or_else(|| self.epoch.elapsed().as_secs_f64())
+        self.time.unwrap_or_else(|| self.epoch.elapsed())
     }
 
     /// Whether a transition is still running as of the last draw. A host that only draws when something changed
@@ -982,6 +982,27 @@ fn clear_interaction(el: &mut Element) {
 /// Whether the element with this id is in the tree and shown, which means it can have focus and be pressed.
 fn is_shown(el: &Element, uid: u32) -> bool {
     el.style.visible && (el.uid == uid || el.children.iter().any(|child| is_shown(child, uid)))
+}
+
+/// When the canvas was made, for the clock it keeps when the host doesn't give one. A browser build has no clock to ask
+/// (`Instant::now` panics there), so it stands still at 0 and the host sets the time every frame.
+#[derive(Clone, Copy)]
+struct Epoch(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+
+impl Epoch {
+    fn now() -> Epoch {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Epoch(std::time::Instant::now());
+        #[cfg(target_arch = "wasm32")]
+        Epoch()
+    }
+
+    fn elapsed(&self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.0.elapsed().as_secs_f64();
+        #[cfg(target_arch = "wasm32")]
+        0.0
+    }
 }
 
 /// A hook the layout raised for the host: `emit(name)` in a trigger.

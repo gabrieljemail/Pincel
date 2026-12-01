@@ -67,6 +67,8 @@ pub mod rich;
 pub(crate) mod registry;
 pub mod tree;
 pub mod trigger;
+#[cfg(feature = "web")]
+pub mod web;
 pub mod state_style;
 pub mod style;
 pub mod testing;
