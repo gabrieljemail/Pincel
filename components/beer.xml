@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Pincel Components: a Material 3 style component theme, in the spirit of BeerCSS (https://www.beercss.com/), for Pincel.
+  Pincel Components: a Material 3 style component theme, in the spirit of JiniesLuna (https://www.JiniesLuna.com/), for Pincel.
 
-  Include it in a layout, after the layout's own definitions:   <Stylesheet src="components/beer.xml"/>
+  Include it in a layout, after the layout's own definitions:   <Stylesheet src="components/luna.xml"/>
   Pick a look with variant="light" or variant="dark" (or canvas->SetVariant("dark") / ui.setVariant("dark")).
 
   What it holds:
@@ -80,27 +80,27 @@
 		<Var name="shadow" value="#00000099"/>
 	</Variant>
 
-	<Animation name="beer-fade-in" duration="0.18s" easing="ease-out" fill="both">
+	<Animation name="luna-fade-in" duration="0.18s" easing="ease-out" fill="both">
 		<Keyframe at="from" opacity="0"/>
 		<Keyframe at="to" opacity="1"/>
 	</Animation>
-	<Animation name="beer-rise" duration="0.25s" easing="ease-out" fill="both">
+	<Animation name="luna-rise" duration="0.25s" easing="ease-out" fill="both">
 		<Keyframe at="from" opacity="0" translateY="16"/>
 		<Keyframe at="to" opacity="1" translateY="0"/>
 	</Animation>
-	<Animation name="beer-pop" duration="0.28s" easing="ease-out-back" fill="both">
+	<Animation name="luna-pop" duration="0.28s" easing="ease-out-back" fill="both">
 		<Keyframe at="from" opacity="0" scale="0.85"/>
 		<Keyframe at="to" opacity="1" scale="1"/>
 	</Animation>
-	<Animation name="beer-slide-left" duration="0.25s" easing="ease-out" fill="both">
+	<Animation name="luna-slide-left" duration="0.25s" easing="ease-out" fill="both">
 		<Keyframe at="from" translateX="-32" opacity="0"/>
 		<Keyframe at="to" translateX="0" opacity="1"/>
 	</Animation>
-	<Animation name="beer-slide-right" duration="0.25s" easing="ease-out" fill="both">
+	<Animation name="luna-slide-right" duration="0.25s" easing="ease-out" fill="both">
 		<Keyframe at="from" translateX="32" opacity="0"/>
 		<Keyframe at="to" translateX="0" opacity="1"/>
 	</Animation>
-	<Animation name="beer-indeterminate" duration="1.4s" easing="ease-in-out" iterations="infinite">
+	<Animation name="luna-indeterminate" duration="1.4s" easing="ease-in-out" iterations="infinite">
 		<Keyframe at="from" translateX="-60"/>
 		<Keyframe at="to" translateX="260"/>
 	</Animation>
@@ -237,9 +237,9 @@
 		<Class name="page-active" background="$primary" foreground="$onPrimary"/>
 
 		<!-- ===== Feedback ===== -->
-		<Class name="snackbar" padding="14 16" gap="16" cornerRadius="4" alignItems:y="center" background="$inverseSurface" foreground="$inverseOnSurface" shadow="0 6 14 0 $shadow" animation="beer-rise"/>
+		<Class name="snackbar" padding="14 16" gap="16" cornerRadius="4" alignItems:y="center" background="$inverseSurface" foreground="$inverseOnSurface" shadow="0 6 14 0 $shadow" animation="luna-rise"/>
 		<Class name="snackbar-action" foreground="$primary" fontWeight="bold" cursor="pointer"/>
-		<Class name="tooltip" padding="4 8" cornerRadius="4" background="$inverseSurface" foreground="$inverseOnSurface" fontSize="12" animation="beer-fade-in"/>
+		<Class name="tooltip" padding="4 8" cornerRadius="4" background="$inverseSurface" foreground="$inverseOnSurface" fontSize="12" animation="luna-fade-in"/>
 		<Class name="alert" padding="14 16" gap="12" cornerRadius="12" alignItems:y="center" background="$secondaryContainer" foreground="$onSecondaryContainer"/>
 		<Class name="alert-error" background="$errorContainer" foreground="$error"/>
 		<Class name="alert-success" background="$successContainer" foreground="$success"/>
@@ -248,16 +248,16 @@
 		<Class name="progress" height="4" cornerRadius="2" background="$surfaceHighest" overflow="hidden" width="fill"/>
 		<Class name="progress-bar" height="4" cornerRadius="2" background="$primary"/>
 		<Class name="progress-thick" height="10" cornerRadius="5"/>
-		<Class name="progress-indeterminate" width="60" animation="beer-indeterminate"/>
+		<Class name="progress-indeterminate" width="60" animation="luna-indeterminate"/>
 		<Class name="skeleton" cornerRadius="8" background="$surfaceHigh"/>
 
 		<!-- ===== Overlays ===== -->
-		<Class name="dialog" width="312" padding="24" gap="16" cornerRadius="28" background="$surfaceHigh" foreground="$onSurface" shadow="0 12 30 0 $shadow" animation="beer-pop"/>
+		<Class name="dialog" width="312" padding="24" gap="16" cornerRadius="28" background="$surfaceHigh" foreground="$onSurface" shadow="0 12 30 0 $shadow" animation="luna-pop"/>
 		<Class name="dialog-wide" width="480"/>
 		<Class name="dialog-actions" gap="8" alignItems:x="right" width="fill"/>
-		<Class name="sheet-bottom" width="fill" padding="16 24 24 24" gap="12" cornerRadius="28 28 0 0" background="$surfaceLow" foreground="$onSurface" shadow="0 -6 20 0 $shadow" animation="beer-rise"/>
-		<Class name="sheet-side" width="340" height="fill" padding="24" gap="12" cornerRadius="16 0 0 16" background="$surfaceLow" foreground="$onSurface" shadow="-6 0 20 0 $shadow" animation="beer-slide-right"/>
-		<Class name="menu" padding="8 0" cornerRadius="4" background="$surfaceContainer" foreground="$onSurface" shadow="0 6 16 0 $shadow" animation="beer-fade-in"/>
+		<Class name="sheet-bottom" width="fill" padding="16 24 24 24" gap="12" cornerRadius="28 28 0 0" background="$surfaceLow" foreground="$onSurface" shadow="0 -6 20 0 $shadow" animation="luna-rise"/>
+		<Class name="sheet-side" width="340" height="fill" padding="24" gap="12" cornerRadius="16 0 0 16" background="$surfaceLow" foreground="$onSurface" shadow="-6 0 20 0 $shadow" animation="luna-slide-right"/>
+		<Class name="menu" padding="8 0" cornerRadius="4" background="$surfaceContainer" foreground="$onSurface" shadow="0 6 16 0 $shadow" animation="luna-fade-in"/>
 		<Class name="menu-item" width="fill" padding="12 16" cursor="pointer" gap="12" alignItems:y="center" hover:background="$surfaceHigh"/>
 	</Theme>
 </Stylesheet>

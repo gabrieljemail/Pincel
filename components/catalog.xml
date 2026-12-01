@@ -3,7 +3,7 @@
   The Pincel component catalog: every component and variant of the library, as a ready-to-use snippet. This file is the one
   source for the designer's Components palette, the generated showcase pages (web/showcase/) and docs/components.md.
 
-  Each <Component> holds ONE element, written with the classes from beer.xml. A component that needs ids (a toggle, a menu)
+  Each <Component> holds ONE element, written with the classes from luna.xml. A component that needs ids (a toggle, a menu)
   has them written in; the designer makes them unique when it inserts one.
 -->
 <Catalog>

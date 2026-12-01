@@ -1,4 +1,4 @@
-//! The component library (components/beer.xml and components/catalog.xml): every snippet loads, in both variants, and the
+//! The component library (components/luna.xml and components/catalog.xml): every snippet loads, in both variants, and the
 //! interactive ones work.
 
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ fn catalog() -> Vec<(String, String, String)> {
 }
 
 fn page(snippet: &str, variant: &str) -> String {
-    format!(r#"<Canvas><Stylesheet src="components/beer.xml" variant="{variant}"/>{snippet}</Canvas>"#)
+    format!(r#"<Canvas><Stylesheet src="components/luna.xml" variant="{variant}"/>{snippet}</Canvas>"#)
 }
 
 fn load(xml: &str) -> Canvas {
