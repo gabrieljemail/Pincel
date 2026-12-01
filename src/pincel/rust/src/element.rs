@@ -191,6 +191,19 @@ pub struct SwitchState {
     pub changed: bool,
 }
 
+/// A Modal: a scrim over the whole canvas with its content on top. Hidden until shown; clicking the scrim (not the content) or
+/// pressing Escape hides it again when it can be dismissed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModalState {
+    pub dismiss: bool,
+}
+
+impl Default for ModalState {
+    fn default() -> ModalState {
+        ModalState { dismiss: true }
+    }
+}
+
 /// A Select: a list of options (its children) that shows the picked one, and all of them while it is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SelectState {
@@ -209,6 +222,7 @@ pub enum Widget {
     None,
     Switch(SwitchState),
     Select(SelectState),
+    Modal(ModalState),
 }
 
 /// A node in the element tree.
@@ -271,6 +285,8 @@ pub struct Element {
     /// While a state style (a responsive one, usually) is overriding `visible` or the orientation, what the element's own
     /// were, to go back to when it stops.
     pub(crate) base_visible: Option<bool>,
+    /// When the element was shown, while it has `auto_hide`.
+    pub(crate) shown_at: Option<f64>,
     /// What the element does when something happens to it. See [`crate::trigger`].
     pub triggers: Vec<Trigger>,
     /// Which of hovered, pressed, focused, shown and changed were true as of the last update, to notice when they change.
@@ -405,7 +421,7 @@ impl Element {
     /// is shown, which is what makes an animation start (and start again after being hidden). Returns whether anything
     /// showing changed, and whether something is still on its way.
     pub fn advance(&mut self, now: f64, inherited: &TextStyle, shown_above: bool) -> (bool, bool) {
-        let structural = self.apply_structural_states();
+        let mut structural = self.apply_structural_states();
         let transition = self.style.transition;
         let target = self.resolve_target(inherited);
         let mut background = self.anims.background.update(target.background, now, &transition);
@@ -458,6 +474,20 @@ impl Element {
                     trigger::fire(self.uid, event);
                 }
             }
+        }
+        // Hides itself some seconds after being shown, when it says to.
+        if shown_above && self.style.visible && self.style.auto_hide > 0.0 {
+            let since = *self.shown_at.get_or_insert(now);
+            if now - since >= f64::from(self.style.auto_hide) {
+                self.style.visible = false;
+                crate::dirty::invalidate();
+                self.shown_at = None;
+                structural = true;
+            } else {
+                moving = true;
+            }
+        } else {
+            self.shown_at = None;
         }
         // A keyframe animation starts when the element is first shown and starts over each time it comes back.
         if !(shown_above && self.style.visible) {
@@ -688,6 +718,7 @@ impl Element {
             shown_nums: None,
             authored: None,
             base_visible: None,
+            shown_at: None,
             triggers: Vec::new(),
             trigger_flags: 0,
             base_orientation: None,
@@ -791,6 +822,18 @@ impl Element {
     fn update_widget(&mut self, ctx: &UpdateCtx) {
         match self.widget {
             Widget::None => {}
+            Widget::Modal(state) => {
+                if state.dismiss && self.style.visible {
+                    let escape = ctx.input.keyboard.events.iter().any(|e| e.key == crate::input::Key::Escape && e.action == crate::input::KeyAction::Press);
+                    // A click that landed on the scrim and not on the content.
+                    let m = &ctx.input.mouse;
+                    let on_content = self.children.iter().any(|c| c.style.visible && c.rect.contains(m.x, m.y));
+                    if escape || (ctx.interaction.clicked && !on_content) {
+                        self.style.visible = false;
+                        invalidate();
+                    }
+                }
+            }
             Widget::Switch(mut state) => {
                 let was_on = state.on;
                 state.changed = false;
@@ -1047,6 +1090,30 @@ impl Element {
     /// A Select: shows the picked option, and opens to show them all when it is clicked. `options` are its children, which
     /// are Text (add more with [`Element::add_child`] and style them like anything else). Read the pick with
     /// [`Element::selected`]. Give it a `width` or it is as wide as the option showing.
+    pub fn modal() -> Element {
+        let mut el = Element::stack(Orientation::Vertical);
+        el.style.position = crate::style::Position::Fixed;
+        el.style.inset = crate::style::Insets { left: Some(0), top: Some(0), right: Some(0), bottom: Some(0), center_x: false, center_y: false };
+        el.style.background = Color { r: 0, g: 0, b: 0, a: 0.6 };
+        el.style.align_x = Align::Center;
+        el.style.align_y = Align::Center;
+        el.style.visible = false;
+        el.style.transition = Transition { duration: 0.15, easing: Easing::Ease };
+        el.widget = Widget::Modal(ModalState::default());
+        el
+    }
+
+    /// Whether a Modal can be dismissed by clicking its scrim or pressing Escape.
+    pub fn set_modal_dismiss(&mut self, dismiss: bool) -> bool {
+        match &mut self.widget {
+            Widget::Modal(state) => {
+                state.dismiss = dismiss;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn select(options: &[&str], selected: usize) -> Element {
         let mut el = Element::stack(Orientation::Vertical);
         let color = |r, g, b| Color { r, g, b, a: 1.0 };
@@ -1138,7 +1205,7 @@ impl Element {
         match self.widget {
             Widget::Switch(state) => state.changed,
             Widget::Select(state) => state.changed,
-            Widget::None => false,
+            Widget::Modal(_) | Widget::None => false,
         }
     }
 

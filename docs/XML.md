@@ -121,6 +121,7 @@ Loading it fails like any load (and says so when none was declared). The web exp
 | `<Image>` | nothing | A PNG or JPEG file (`src`). With one of `width`/`height` the other keeps the image's proportions. |
 | `<Input>` | nothing | A field the user types into: one line, several, or a number. |
 | `<Switch>` | nothing | A pill that is on or off. Clicking flips it and slides its knob across. `background` is the track when off, `accent` when on, `foreground` the knob; it is 44 by 24 unless it has a size. |
+| `<Modal>` | elements | A dialog layer: a scrim (its `background`, dim black by default) over the whole canvas with its content centered on top. Hidden until opened with `open(#id)` (or `open="true"`); a click on the scrim or Escape closes it unless `dismiss="false"`. Put a dialog, a bottom sheet (`alignItems:y="bottom"`) or a side sheet (`alignItems:x="right"`) inside. |
 | `<Select>` | `<Option>`s | Shows the picked option, and opens to show all of them when clicked; clicking an option picks it, and a press anywhere else closes it. Give it a `width` so it keeps one size as the pick changes. |
 | `<Option>` | text | One choice in a Select: Text with room around it, lighter under the cursor. Style it like any Text (`fontWeight`, `foreground`...). |
 
@@ -384,6 +385,7 @@ In the browser: `ui.setVar("score", 120)`, `ui.setVars({...})`, `ui.setVariant("
 | `value` | text | — | Input | What the input starts out containing. Text it wouldn't accept for its `kind` is dropped. |
 | `on` | `true` or `false` | `false` | Switch | Whether the switch starts out on. Clicking it flips it, and the program reads it with `Element::SwitchOn()`. |
 | `selected` | whole number | `0` | Select | Which option (counting from 0) is picked to start with. Clicking the select opens it, and clicking an option picks it. |
+| `open` | `true` or `false` | `false` | Modal | Whether the modal starts out shown. Open and close it from a trigger (`on:click="open(#id)"`, `close(#id)`), or code; it shows its content centered over a scrim, which is its `background`. |
 
 ### Layout
 
@@ -537,6 +539,7 @@ In the browser: `ui.setVar("score", 120)`, `ui.setVars({...})`, `ui.setVariant("
 
 | Attribute | Value | Default | Applies to | What it does |
 |---|---|---|---|---|
+| `autoHide` | time (`0.3s`, `300ms`) | `0` | every element | Hides the element this long after it is shown (a snackbar or toast): `3s`. 0 never hides it. Show it again and the time starts over. While one waits to hide, the canvas counts as animating. |
 | `transition` | `time easing` | `none` | every element | Makes a change to the element's colors, opacity or translation ease in instead of jumping: a time and optionally an easing, like `0.2s ease-out`. `none` turns it off. |
 | `transition:duration` | time (`0.3s`, `300ms`) | `0s` | every element | How long a change takes, like `0.2s` or `200ms`. |
 | `transition:easing` | `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out` | `ease` | every element | How a change speeds up and slows down. |
@@ -560,6 +563,7 @@ In the browser: `ui.setVar("score", 120)`, `ui.setVars({...})`, `ui.setVariant("
 
 | Attribute | Value | Default | Applies to | What it does |
 |---|---|---|---|---|
+| `dismiss` | `true` or `false` | `true` | Modal | Whether clicking the scrim (the dim area around the content) or pressing Escape closes the modal. Turn it off for a dialog that has to be answered. |
 | `cursor` | `default`, `pointer`, `text`, `grab`, `grabbing`, `not-allowed`, `crosshair`, `ew-resize`, `ns-resize`, `nwse-resize`, `nesw-resize`, `move`, `wait`, `none` | `auto` | every element | The mouse cursor over the element and what is inside it, unless something inside sets its own. By default it is an I-beam over an Input, and the arrow elsewhere; `auto` goes back to that. |
 | `pointerEvents` | `auto`, `none` | `auto` | every element | `none` lets the mouse go straight through the element to what is under it (what is inside it can still be clicked), which is how a full-screen HUD leaves the game clickable. |
 <!-- END GENERATED REFERENCE -->
@@ -847,6 +851,7 @@ actions, separated by `;`:
 | `play(name)`, `play(name 0.5s ease-out, #id)` | starts an `<Animation>` from the beginning (on this element, or the one with that `id`) |
 | `set(attr=value)`, `set(#id, attr=value)` | sets any attribute, as `Set("attr", "value")` does, so `transition` eases it |
 | `toggle(#id)`, `show(#id)`, `hide(#id)` | flips, shows or hides an element (this one without an argument) |
+| `open(#id)`, `close(#id)` | the same as `show` and `hide`, in the words you use for a `<Modal>` |
 | `emit(name)` | tells the host: the hook for game or app code |
 
 An action can name any element in the canvas with `#id`, not only a sibling. A `set` that doesn't work (an unknown attribute, a bad
@@ -935,6 +940,12 @@ animates; when it ends, the element goes back to its style unless the fill holds
 that only draws when something changed should keep drawing while it is. An `infinite` animation is always animating, so
 the host never idles; use it only where it earns that. Give the canvas your own clock with `SetTime(seconds)` (time
 that only goes forward) to pause animations with a game.
+
+### Hiding itself: `autoHide`
+
+`autoHide="3s"` hides an element that long after it is shown: a snackbar or a toast that a trigger shows (`on:click="show(#toast)"`) and
+that goes away by itself. Showing it again starts the time over. While one is waiting to hide, `IsAnimating()` is true, so a host that
+draws only when something changed keeps drawing until it is gone.
 
 ## Errors
 

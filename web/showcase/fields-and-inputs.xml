@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated from components/catalog.xml by examples/components_showcase.rs. Edit the catalog, not this file. -->
+<Stack id="g-fields-and-inputs" gap="6" visible="false">
+	<Text classes="h3">Fields and inputs</Text>
+	<Text classes="body muted">Filled and outlined text fields, labels and helper text, checkbox, radio, switch and select.</Text>
+	<Stack classes="divider" margin="8 0 12 0"/>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Filled field</Text>
+		</Stack>
+		<Input classes="field" width="260" placeholder="Filled"/>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Outlined field</Text>
+		</Stack>
+		<Input classes="field-outlined" width="260" placeholder="Outlined"/>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Rounded field</Text>
+		</Stack>
+		<Input classes="field-outlined field-rounded" width="260" placeholder="Search"/>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Field with label and helper</Text>
+		</Stack>
+		<Stack width="260" gap="4">
+			<Text classes="label">Email</Text>
+			<Input classes="field-outlined" width="fill" placeholder="you@example.com"/>
+			<Text classes="helper">We never share it.</Text>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Field with an error</Text>
+		</Stack>
+		<Stack width="260" gap="4">
+			<Text classes="label error-text">Password</Text>
+			<Input classes="field-outlined field-error" width="fill" placeholder="Password"/>
+			<Text classes="helper error-text">At least 8 characters.</Text>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Multiline field</Text>
+		</Stack>
+		<Input classes="field-outlined" kind="multiline" width="260" height="90" placeholder="Message"/>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Number field</Text>
+		</Stack>
+		<Input classes="field-outlined" kind="number" width="120" placeholder="0"/>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Checkbox</Text>
+			<Text classes="small">Click to check; two looks swapped by triggers.</Text>
+		</Stack>
+		<Row gap="10" alignItems="center">
+			<Stack>
+				<Stack id="check-off" classes="check" on:click="hide(#check-off); show(#check-on)"/>
+				<Stack id="check-on" classes="check" visible="false" borderColor="$primary" on:click="hide(#check-on); show(#check-off)">
+					<Stack classes="check-mark"/>
+				</Stack>
+			</Stack>
+			<Text classes="body">Remember me</Text>
+		</Row>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Radio</Text>
+		</Stack>
+		<Row gap="10" alignItems="center">
+			<Stack>
+				<Stack id="radio-off" classes="radio" on:click="hide(#radio-off); show(#radio-on)"/>
+				<Stack id="radio-on" classes="radio" visible="false" borderColor="$primary" on:click="hide(#radio-on); show(#radio-off)">
+					<Stack classes="radio-dot"/>
+				</Stack>
+			</Stack>
+			<Text classes="body">Option</Text>
+		</Row>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Switch</Text>
+			<Text classes="small">The built-in Switch: accent and the track color restyle it.</Text>
+		</Stack>
+		<Row gap="12" alignItems="center">
+			<Switch on="true" accent="$primary" background="$outline"/>
+			<Text classes="body">Notifications</Text>
+		</Row>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Switch (success)</Text>
+		</Stack>
+		<Row gap="12" alignItems="center">
+			<Switch on="true" accent="$success" background="$outline"/>
+			<Text classes="body">Online</Text>
+		</Row>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Select</Text>
+		</Stack>
+		<Select classes="select" width="200" selected="0">
+			<Option>Apple</Option>
+			<Option>Banana</Option>
+			<Option>Cherry</Option>
+		</Select>
+	</Row>
+</Stack>

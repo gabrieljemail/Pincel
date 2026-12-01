@@ -1,0 +1,465 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The Pincel component catalog: every component and variant of the library, as a ready-to-use snippet. This file is the one
+  source for the designer's Components palette, the generated showcase pages (web/showcase/) and docs/components.md.
+
+  Each <Component> holds ONE element, written with the classes from beer.xml. A component that needs ids (a toggle, a menu)
+  has them written in; the designer makes them unique when it inserts one.
+-->
+<Catalog>
+	<Group name="Buttons" description="Filled, tonal, outlined, text and elevated buttons, sizes, shapes, and floating action buttons.">
+		<Component name="Filled" note="The main action.">
+			<Button classes="btn filled"><Text>Filled</Text></Button>
+		</Component>
+		<Component name="Tonal" note="A softer main action.">
+			<Button classes="btn tonal"><Text>Tonal</Text></Button>
+		</Component>
+		<Component name="Outlined" note="A secondary action.">
+			<Button classes="btn outlined"><Text>Outlined</Text></Button>
+		</Component>
+		<Component name="Text" note="The quietest action.">
+			<Button classes="btn text"><Text>Text</Text></Button>
+		</Component>
+		<Component name="Elevated" note="Lifted off the surface by a shadow.">
+			<Button classes="btn elevated"><Text>Elevated</Text></Button>
+		</Component>
+		<Component name="Danger" note="A destructive action.">
+			<Button classes="btn danger"><Text>Delete</Text></Button>
+		</Component>
+		<Component name="Small" note="Compact.">
+			<Button classes="btn filled btn-small"><Text>Small</Text></Button>
+		</Component>
+		<Component name="Large" note="Roomy.">
+			<Button classes="btn filled btn-large"><Text>Large</Text></Button>
+		</Component>
+		<Component name="Square" note="Less round: cornerRadius 8.">
+			<Button classes="btn filled square"><Text>Square</Text></Button>
+		</Component>
+		<Component name="With a mark" note="A shape before the label: any element works as an icon.">
+			<Button classes="btn filled"><Stack width="10" height="10" cornerRadius="5" background="#ffffff"/><Text>With a mark</Text></Button>
+		</Component>
+		<Component name="Disabled" note="Faded, and the mouse goes through it.">
+			<Button classes="btn filled disabled"><Text>Disabled</Text></Button>
+		</Component>
+		<Component name="Floating action button" note="The screen's main action.">
+			<Button classes="fab"><Text>+</Text></Button>
+		</Component>
+		<Component name="Small FAB">
+			<Button classes="fab fab-small"><Text>+</Text></Button>
+		</Component>
+		<Component name="Large FAB">
+			<Button classes="fab fab-large"><Text>+</Text></Button>
+		</Component>
+		<Component name="Extended FAB" note="A FAB with a label.">
+			<Button classes="fab extended"><Text>+</Text><Text fontSize="15" fontWeight="semibold">Compose</Text></Button>
+		</Component>
+		<Component name="Button group" note="Joined buttons: only the outer corners are round.">
+			<Row gap="2">
+				<Button classes="btn tonal" cornerRadius="999 0 0 999"><Text>Day</Text></Button>
+				<Button classes="btn tonal" cornerRadius="0"><Text>Week</Text></Button>
+				<Button classes="btn tonal" cornerRadius="0 999 999 0"><Text>Month</Text></Button>
+			</Row>
+		</Component>
+	</Group>
+
+	<Group name="Chips" description="Assist, filter, input and suggestion chips. Filter and input chips respond to clicks without any code.">
+		<Component name="Assist chip">
+			<Button classes="chip chip-assist"><Text>Add to calendar</Text></Button>
+		</Component>
+		<Component name="Filter chip" note="Click it to select it (two looks, swapped by triggers).">
+			<Stack>
+				<Button id="filter-off" classes="chip" on:click="hide(#filter-off); show(#filter-on)"><Text>Filter</Text></Button>
+				<Button id="filter-on" classes="chip chip-selected" visible="false" on:click="hide(#filter-on); show(#filter-off)"><Text>Filter  (on)</Text></Button>
+			</Stack>
+		</Component>
+		<Component name="Input chip" note="A value you can remove: clicking x hides it and raises a hook.">
+			<Button id="input-chip" classes="chip chip-selected"><Text>Berlin</Text><Text id="input-chip-x" fontWeight="bold" on:click="hide(#input-chip); emit(chip-removed)">x</Text></Button>
+		</Component>
+		<Component name="Suggestion chip">
+			<Button classes="chip" cornerRadius="999"><Text>Try a suggestion</Text></Button>
+		</Component>
+		<Component name="Chip with count">
+			<Button classes="chip"><Text>Inbox</Text><Stack classes="badge badge-primary"><Text>12</Text></Stack></Button>
+		</Component>
+	</Group>
+
+	<Group name="Cards" description="Elevated, filled and outlined cards, a media card, and one that lifts when the mouse is over it.">
+		<Component name="Elevated card">
+			<Stack classes="card card-elevated" width="260">
+				<Text classes="h5">Elevated</Text>
+				<Text classes="body muted">A card lifted by a soft shadow.</Text>
+			</Stack>
+		</Component>
+		<Component name="Filled card">
+			<Stack classes="card card-filled" width="260">
+				<Text classes="h5">Filled</Text>
+				<Text classes="body muted">A card tinted instead of lifted.</Text>
+			</Stack>
+		</Component>
+		<Component name="Outlined card">
+			<Stack classes="card card-outlined" width="260">
+				<Text classes="h5">Outlined</Text>
+				<Text classes="body muted">A card drawn with a line.</Text>
+			</Stack>
+		</Component>
+		<Component name="Media card" note="A picture area on top: put an Image in the media stack.">
+			<Stack classes="card card-elevated" width="260" padding="0" gap="0" overflow="hidden">
+				<Stack classes="media" cornerRadius="12 12 0 0" height="130"/>
+				<Stack padding="16" gap="6">
+					<Text classes="h5">Media</Text>
+					<Text classes="body muted">With a title and some text.</Text>
+					<Row gap="8" alignItems:x="right"><Button classes="btn text"><Text>Share</Text></Button><Button classes="btn filled btn-small"><Text>Open</Text></Button></Row>
+				</Stack>
+			</Stack>
+		</Component>
+		<Component name="Hover card" note="Lifts and gets a bigger shadow under the mouse.">
+			<Stack classes="card card-elevated card-hover" width="260" transition="0.18s ease-out">
+				<Text classes="h5">Hover me</Text>
+				<Text classes="body muted">hover:translateY and hover:shadow.</Text>
+			</Stack>
+		</Component>
+		<Component name="Clickable card" note="Raises a hook when clicked.">
+			<Stack classes="card card-outlined card-hover" width="260" on:click="emit(card-clicked)">
+				<Text classes="h5">Click me</Text>
+				<Text classes="body muted">on:click="emit(card-clicked)"</Text>
+			</Stack>
+		</Component>
+	</Group>
+
+	<Group name="Badges and avatars" description="Counts, dots and initials, in sizes and shapes.">
+		<Component name="Badge">
+			<Stack classes="badge"><Text>3</Text></Stack>
+		</Component>
+		<Component name="Primary badge">
+			<Stack classes="badge badge-primary"><Text>99+</Text></Stack>
+		</Component>
+		<Component name="Dot badge">
+			<Stack classes="badge-dot"/>
+		</Component>
+		<Component name="Avatar">
+			<Stack classes="avatar"><Text>AB</Text></Stack>
+		</Component>
+		<Component name="Small avatar">
+			<Stack classes="avatar avatar-small"><Text>C</Text></Stack>
+		</Component>
+		<Component name="Large avatar">
+			<Stack classes="avatar avatar-large"><Text>DE</Text></Stack>
+		</Component>
+		<Component name="Square avatar">
+			<Stack classes="avatar avatar-square"><Text>F</Text></Stack>
+		</Component>
+		<Component name="Avatar with badge">
+			<Stack width="48" height="48">
+				<Stack classes="avatar"><Text>GH</Text></Stack>
+				<Stack classes="badge-dot" position="absolute" inset:top="0" inset:right="2" borderWidth="2" borderColor="#ffffff"/>
+			</Stack>
+		</Component>
+	</Group>
+
+	<Group name="Lists" description="List items with leading marks and trailing text, selected rows, subheaders and dividers.">
+		<Component name="List">
+			<Stack classes="list surface-container r12 p8" width="320">
+				<Text classes="subheader">Recent</Text>
+				<Row classes="list-item"><Stack classes="avatar"><Text>A</Text></Stack><Stack classes="grow"><Text classes="body">Alice</Text><Text classes="small">Online</Text></Stack><Text classes="small">12:40</Text></Row>
+				<Row classes="list-item list-item-selected"><Stack classes="avatar"><Text>B</Text></Stack><Stack classes="grow"><Text classes="body">Bob</Text><Text classes="small">Away</Text></Stack><Text classes="small">11:02</Text></Row>
+				<Stack classes="divider"/>
+				<Row classes="list-item"><Stack classes="avatar"><Text>C</Text></Stack><Stack classes="grow"><Text classes="body">Carol</Text><Text classes="small">Offline</Text></Stack><Text classes="small">Mon</Text></Row>
+			</Stack>
+		</Component>
+		<Component name="Divider">
+			<Stack classes="divider" width="240"/>
+		</Component>
+		<Component name="Subheader">
+			<Text classes="subheader">Subheader</Text>
+		</Component>
+	</Group>
+
+	<Group name="Fields and inputs" description="Filled and outlined text fields, labels and helper text, checkbox, radio, switch and select.">
+		<Component name="Filled field">
+			<Input classes="field" width="260" placeholder="Filled"/>
+		</Component>
+		<Component name="Outlined field">
+			<Input classes="field-outlined" width="260" placeholder="Outlined"/>
+		</Component>
+		<Component name="Rounded field">
+			<Input classes="field-outlined field-rounded" width="260" placeholder="Search"/>
+		</Component>
+		<Component name="Field with label and helper">
+			<Stack width="260" gap="4">
+				<Text classes="label">Email</Text>
+				<Input classes="field-outlined" width="fill" placeholder="you@example.com"/>
+				<Text classes="helper">We never share it.</Text>
+			</Stack>
+		</Component>
+		<Component name="Field with an error">
+			<Stack width="260" gap="4">
+				<Text classes="label error-text">Password</Text>
+				<Input classes="field-outlined field-error" width="fill" placeholder="Password"/>
+				<Text classes="helper error-text">At least 8 characters.</Text>
+			</Stack>
+		</Component>
+		<Component name="Multiline field">
+			<Input classes="field-outlined" kind="multiline" width="260" height="90" placeholder="Message"/>
+		</Component>
+		<Component name="Number field">
+			<Input classes="field-outlined" kind="number" width="120" placeholder="0"/>
+		</Component>
+		<Component name="Checkbox" note="Click to check; two looks swapped by triggers.">
+			<Row gap="10" alignItems="center">
+				<Stack>
+					<Stack id="check-off" classes="check" on:click="hide(#check-off); show(#check-on)"/>
+					<Stack id="check-on" classes="check" visible="false" borderColor="$primary" on:click="hide(#check-on); show(#check-off)"><Stack classes="check-mark"/></Stack>
+				</Stack>
+				<Text classes="body">Remember me</Text>
+			</Row>
+		</Component>
+		<Component name="Radio">
+			<Row gap="10" alignItems="center">
+				<Stack>
+					<Stack id="radio-off" classes="radio" on:click="hide(#radio-off); show(#radio-on)"/>
+					<Stack id="radio-on" classes="radio" visible="false" borderColor="$primary" on:click="hide(#radio-on); show(#radio-off)"><Stack classes="radio-dot"/></Stack>
+				</Stack>
+				<Text classes="body">Option</Text>
+			</Row>
+		</Component>
+		<Component name="Switch" note="The built-in Switch: accent and the track color restyle it.">
+			<Row gap="12" alignItems="center"><Switch on="true" accent="$primary" background="$outline"/><Text classes="body">Notifications</Text></Row>
+		</Component>
+		<Component name="Switch (success)">
+			<Row gap="12" alignItems="center"><Switch on="true" accent="$success" background="$outline"/><Text classes="body">Online</Text></Row>
+		</Component>
+		<Component name="Select">
+			<Select classes="select" width="200" selected="0"><Option>Apple</Option><Option>Banana</Option><Option>Cherry</Option></Select>
+		</Component>
+	</Group>
+
+	<Group name="Navigation" description="App bars, a bottom navigation bar, a rail, a drawer, tabs, breadcrumbs, steps and pagination.">
+		<Component name="Top app bar">
+			<Row classes="appbar surface-container" width="420">
+				<Text classes="h5 grow">Inbox</Text>
+				<Button classes="btn text"><Text>Edit</Text></Button>
+			</Row>
+		</Component>
+		<Component name="Primary app bar">
+			<Row classes="appbar appbar-primary" width="420">
+				<Text fontSize="20" fontWeight="semibold" classes="grow">Pincel</Text>
+				<Button classes="btn text" foreground="#ffffff"><Text>Menu</Text></Button>
+			</Row>
+		</Component>
+		<Component name="Navigation bar" note="Bottom bar with four destinations.">
+			<Row classes="navbar" width="420">
+				<Stack classes="nav-item grow"><Stack classes="nav-pill nav-pill-active"><Text classes="body">H</Text></Stack><Text fontSize="12" foreground="$onSurface">Home</Text></Stack>
+				<Stack classes="nav-item grow"><Stack classes="nav-pill"><Text classes="body">S</Text></Stack><Text fontSize="12">Search</Text></Stack>
+				<Stack classes="nav-item grow"><Stack classes="nav-pill"><Text classes="body">F</Text></Stack><Text fontSize="12">Files</Text></Stack>
+				<Stack classes="nav-item grow"><Stack classes="nav-pill"><Text classes="body">P</Text></Stack><Text fontSize="12">Profile</Text></Stack>
+			</Row>
+		</Component>
+		<Component name="Navigation rail">
+			<Stack classes="rail surface-container r16" height="260">
+				<Button classes="fab fab-small"><Text>+</Text></Button>
+				<Stack classes="nav-item"><Stack classes="nav-pill nav-pill-active"><Text classes="body">H</Text></Stack><Text fontSize="12">Home</Text></Stack>
+				<Stack classes="nav-item"><Stack classes="nav-pill"><Text classes="body">S</Text></Stack><Text fontSize="12">Search</Text></Stack>
+				<Stack classes="nav-item"><Stack classes="nav-pill"><Text classes="body">F</Text></Stack><Text fontSize="12">Files</Text></Stack>
+			</Stack>
+		</Component>
+		<Component name="Navigation drawer">
+			<Stack classes="drawer" height="280">
+				<Text classes="subheader">Mail</Text>
+				<Row classes="drawer-item drawer-item-active"><Text classes="body grow">Inbox</Text><Text classes="small">24</Text></Row>
+				<Row classes="drawer-item"><Text classes="body grow">Sent</Text></Row>
+				<Row classes="drawer-item"><Text classes="body grow">Drafts</Text><Text classes="small">3</Text></Row>
+				<Stack classes="divider"/>
+				<Row classes="drawer-item"><Text classes="body grow">Trash</Text></Row>
+			</Stack>
+		</Component>
+		<Component name="Tabs" note="Click a tab: it shows its panel, its line, and hides the others.">
+			<Stack width="360">
+				<Row classes="tabs">
+					<Button classes="tab" on:click="show(#tabs-line1); hide(#tabs-line2); hide(#tabs-line3); show(#tabs-p1); hide(#tabs-p2); hide(#tabs-p3)"><Text classes="body">Flights</Text><Stack id="tabs-line1" height="2" width="fill" background="$primary"/></Button>
+					<Button classes="tab" on:click="hide(#tabs-line1); show(#tabs-line2); hide(#tabs-line3); hide(#tabs-p1); show(#tabs-p2); hide(#tabs-p3)"><Text classes="body">Hotels</Text><Stack id="tabs-line2" height="2" width="fill" background="$primary" visible="false"/></Button>
+					<Button classes="tab" on:click="hide(#tabs-line1); hide(#tabs-line2); show(#tabs-line3); hide(#tabs-p1); hide(#tabs-p2); show(#tabs-p3)"><Text classes="body">Cars</Text><Stack id="tabs-line3" height="2" width="fill" background="$primary" visible="false"/></Button>
+				</Row>
+				<Stack padding="16 4">
+					<Text id="tabs-p1" classes="body">Flights panel.</Text>
+					<Text id="tabs-p2" classes="body" visible="false">Hotels panel.</Text>
+					<Text id="tabs-p3" classes="body" visible="false">Cars panel.</Text>
+				</Stack>
+			</Stack>
+		</Component>
+		<Component name="Pill tabs" note="Segmented, with a hover state.">
+			<Row classes="surface-container rfull p4 gap4">
+				<Button classes="tab-pill tab-pill-active"><Text>Day</Text></Button>
+				<Button classes="tab-pill"><Text>Week</Text></Button>
+				<Button classes="tab-pill"><Text>Month</Text></Button>
+			</Row>
+		</Component>
+		<Component name="Breadcrumbs">
+			<Row gap="8" alignItems="center"><Text classes="breadcrumb">Home</Text><Text classes="small">/</Text><Text classes="breadcrumb">Library</Text><Text classes="small">/</Text><Text classes="body" fontWeight="semibold">Data</Text></Row>
+		</Component>
+		<Component name="Stepper">
+			<Row gap="8" alignItems="center">
+				<Stack classes="step step-done"><Text>1</Text></Stack><Stack width="40" height="2" background="$primary"/>
+				<Stack classes="step step-done"><Text>2</Text></Stack><Stack width="40" height="2" background="$outlineVariant"/>
+				<Stack classes="step"><Text>3</Text></Stack>
+			</Row>
+		</Component>
+		<Component name="Pagination">
+			<Row gap="4" alignItems="center">
+				<Stack classes="page"><Text>&lt;</Text></Stack>
+				<Stack classes="page page-active"><Text>1</Text></Stack>
+				<Stack classes="page"><Text>2</Text></Stack>
+				<Stack classes="page"><Text>3</Text></Stack>
+				<Stack classes="page"><Text>&gt;</Text></Stack>
+			</Row>
+		</Component>
+	</Group>
+
+	<Group name="Feedback" description="Alerts, a snackbar that hides itself, a tooltip, progress bars and a loading placeholder.">
+		<Component name="Info alert">
+			<Row classes="alert alert-info" width="360"><Text classes="grow">A new version is ready.</Text></Row>
+		</Component>
+		<Component name="Success alert">
+			<Row classes="alert alert-success" width="360"><Text classes="grow">Saved.</Text></Row>
+		</Component>
+		<Component name="Warning alert">
+			<Row classes="alert alert-warning" width="360"><Text classes="grow">Storage is almost full.</Text></Row>
+		</Component>
+		<Component name="Error alert" note="With a button that dismisses it.">
+			<Row id="alert-e" classes="alert alert-error" width="360"><Text classes="grow">Upload failed.</Text><Button classes="btn text" foreground="$error" on:click="hide(#alert-e)"><Text>Dismiss</Text></Button></Row>
+		</Component>
+		<Component name="Snackbar" note="Click the button: the snackbar rises and hides itself after 3 seconds (autoHide).">
+			<Stack>
+				<Button classes="btn tonal" on:click="show(#snack)"><Text>Show snackbar</Text></Button>
+				<Row id="snack" classes="snackbar" visible="false" autoHide="3s" position="fixed" inset:bottom="24" inset:left="24">
+					<Text>Message sent</Text><Text classes="snackbar-action" on:click="hide(#snack); emit(undo)">Undo</Text>
+				</Row>
+			</Stack>
+		</Component>
+		<Component name="Tooltip" note="Shows on hover, hides on leave.">
+			<Stack>
+				<Button classes="btn outlined" on:hover="show(#tip)" on:leave="hide(#tip)"><Text>Hover me</Text></Button>
+				<Stack id="tip" classes="tooltip" visible="false" position="absolute" inset:top="46" inset:left="8"><Text>Helpful tip</Text></Stack>
+			</Stack>
+		</Component>
+		<Component name="Progress">
+			<Stack classes="progress" width="260"><Stack classes="progress-bar" width="60%"/></Stack>
+		</Component>
+		<Component name="Thick progress">
+			<Stack classes="progress progress-thick" width="260"><Stack classes="progress-bar progress-thick" width="35%"/></Stack>
+		</Component>
+		<Component name="Indeterminate progress" note="An animation, so it runs on its own.">
+			<Stack classes="progress" width="260"><Stack classes="progress-bar progress-indeterminate"/></Stack>
+		</Component>
+		<Component name="Skeleton" note="A placeholder while content loads.">
+			<Stack gap="8" width="260"><Stack classes="skeleton" height="14" width="70%"/><Stack classes="skeleton" height="14" width="fill"/><Stack classes="skeleton" height="14" width="45%"/></Stack>
+		</Component>
+	</Group>
+
+	<Group name="Overlays" description="Dialogs, a confirm dialog that must be answered, bottom and side sheets, and a menu. Dialogs and sheets are Modals: a scrim over the canvas that closes on a click outside or Escape.">
+		<Component name="Dialog" note="A Modal with a dialog inside.">
+			<Stack>
+				<Button classes="btn filled" on:click="open(#dlg)"><Text>Open dialog</Text></Button>
+				<Modal id="dlg" background="#00000066">
+					<Stack classes="dialog">
+						<Text classes="h5">Discard draft?</Text>
+						<Text classes="body muted">Your changes will be lost. Click outside or press Escape to dismiss.</Text>
+						<Row classes="dialog-actions"><Button classes="btn text" on:click="close(#dlg)"><Text>Cancel</Text></Button><Button classes="btn text" on:click="close(#dlg); emit(discarded)"><Text>Discard</Text></Button></Row>
+					</Stack>
+				</Modal>
+			</Stack>
+		</Component>
+		<Component name="Confirm dialog" note="dismiss=false: only its own buttons close it.">
+			<Stack>
+				<Button classes="btn danger" on:click="open(#confirm)"><Text>Delete account</Text></Button>
+				<Modal id="confirm" dismiss="false" background="#000000aa">
+					<Stack classes="dialog">
+						<Text classes="h5 error-text">Delete your account?</Text>
+						<Text classes="body muted">This cannot be undone. Escape and clicking outside do nothing here.</Text>
+						<Row classes="dialog-actions"><Button classes="btn outlined" on:click="close(#confirm)"><Text>Keep it</Text></Button><Button classes="btn danger" on:click="close(#confirm); emit(account-deleted)"><Text>Delete</Text></Button></Row>
+					</Stack>
+				</Modal>
+			</Stack>
+		</Component>
+		<Component name="Form dialog">
+			<Stack>
+				<Button classes="btn tonal" on:click="open(#form)"><Text>Sign in</Text></Button>
+				<Modal id="form">
+					<Stack classes="dialog dialog-wide">
+						<Text classes="h5">Sign in</Text>
+						<Input classes="field-outlined" placeholder="Email"/>
+						<Input classes="field-outlined" placeholder="Password"/>
+						<Row classes="dialog-actions"><Button classes="btn text" on:click="close(#form)"><Text>Cancel</Text></Button><Button classes="btn filled" on:click="close(#form); emit(signed-in)"><Text>Sign in</Text></Button></Row>
+					</Stack>
+				</Modal>
+			</Stack>
+		</Component>
+		<Component name="Bottom sheet">
+			<Stack>
+				<Button classes="btn tonal" on:click="open(#bsheet)"><Text>Bottom sheet</Text></Button>
+				<Modal id="bsheet" alignItems:y="bottom">
+					<Stack classes="sheet-bottom">
+						<Text classes="h5">Share</Text>
+						<Row classes="list-item"><Text classes="body">Copy link</Text></Row>
+						<Row classes="list-item"><Text classes="body">Send by mail</Text></Row>
+						<Button classes="btn outlined" on:click="close(#bsheet)"><Text>Close</Text></Button>
+					</Stack>
+				</Modal>
+			</Stack>
+		</Component>
+		<Component name="Side sheet">
+			<Stack>
+				<Button classes="btn tonal" on:click="open(#ssheet)"><Text>Side sheet</Text></Button>
+				<Modal id="ssheet" alignItems:x="right">
+					<Stack classes="sheet-side">
+						<Text classes="h5">Filters</Text>
+						<Row gap="12" alignItems="center"><Switch on="true" accent="$primary" background="$outline"/><Text classes="body">In stock</Text></Row>
+						<Row gap="12" alignItems="center"><Switch accent="$primary" background="$outline"/><Text classes="body">On sale</Text></Row>
+						<Button classes="btn filled" on:click="close(#ssheet)"><Text>Apply</Text></Button>
+					</Stack>
+				</Modal>
+			</Stack>
+		</Component>
+		<Component name="Menu" note="Opens under its button; Escape does not close it, picking an item (or the button again) does.">
+			<Stack>
+				<Button classes="btn outlined" on:click="toggle(#menu)"><Text>Menu</Text></Button>
+				<Stack id="menu" classes="menu" visible="false" width="180" position="absolute" inset:top="46" inset:left="0">
+					<Row classes="menu-item" on:click="hide(#menu); emit(menu-new)"><Text classes="body">New</Text></Row>
+					<Row classes="menu-item" on:click="hide(#menu); emit(menu-open)"><Text classes="body">Open</Text></Row>
+					<Stack classes="divider"/>
+					<Row classes="menu-item" on:click="hide(#menu); emit(menu-quit)"><Text classes="body error-text">Quit</Text></Row>
+				</Stack>
+			</Stack>
+		</Component>
+	</Group>
+
+	<Group name="Typography, elevation and shape" description="Headings, body and label text, five elevation levels and the corner radii.">
+		<Component name="Heading 1"><Text classes="h1">Heading 1</Text></Component>
+		<Component name="Heading 2"><Text classes="h2">Heading 2</Text></Component>
+		<Component name="Heading 3"><Text classes="h3">Heading 3</Text></Component>
+		<Component name="Heading 4"><Text classes="h4">Heading 4</Text></Component>
+		<Component name="Heading 5"><Text classes="h5">Heading 5</Text></Component>
+		<Component name="Heading 6"><Text classes="h6">Heading 6</Text></Component>
+		<Component name="Body"><Text classes="body">Body text for paragraphs and descriptions.</Text></Component>
+		<Component name="Label"><Text classes="label">LABEL TEXT</Text></Component>
+		<Component name="Elevation" note="elev1 to elev5.">
+			<Row gap="20" padding="12">
+				<Stack classes="card r12 surface elev1" width="64" height="64" alignItems="center"><Text classes="small">1</Text></Stack>
+				<Stack classes="card r12 surface elev2" width="64" height="64" alignItems="center"><Text classes="small">2</Text></Stack>
+				<Stack classes="card r12 surface elev3" width="64" height="64" alignItems="center"><Text classes="small">3</Text></Stack>
+				<Stack classes="card r12 surface elev4" width="64" height="64" alignItems="center"><Text classes="small">4</Text></Stack>
+				<Stack classes="card r12 surface elev5" width="64" height="64" alignItems="center"><Text classes="small">5</Text></Stack>
+			</Row>
+		</Component>
+		<Component name="Shapes" note="r0, r4, r8, r12, r16, r28, rfull.">
+			<Row gap="12">
+				<Stack classes="surface-highest r0" width="48" height="48"/>
+				<Stack classes="surface-highest r4" width="48" height="48"/>
+				<Stack classes="surface-highest r8" width="48" height="48"/>
+				<Stack classes="surface-highest r12" width="48" height="48"/>
+				<Stack classes="surface-highest r16" width="48" height="48"/>
+				<Stack classes="surface-highest r28" width="48" height="48"/>
+				<Stack classes="surface-highest rfull" width="48" height="48"/>
+			</Row>
+		</Component>
+	</Group>
+</Catalog>

@@ -179,15 +179,15 @@ pub fn parse_actions(text: &str) -> Result<Vec<Action>, String> {
                 Action::Set { name: name.to_string(), value: value.to_string(), target }
             }
             "toggle" => Action::Toggle(if args.is_empty() { Target::This } else { target(args)? }),
-            "show" => Action::Show(if args.is_empty() { Target::This } else { target(args)? }),
-            "hide" => Action::Hide(if args.is_empty() { Target::This } else { target(args)? }),
+            "show" | "open" => Action::Show(if args.is_empty() { Target::This } else { target(args)? }),
+            "hide" | "close" => Action::Hide(if args.is_empty() { Target::This } else { target(args)? }),
             "emit" => {
                 if args.is_empty() || args.contains(char::is_whitespace) {
                     return Err("`emit` needs one name without spaces, like `emit(saved)`".to_string());
                 }
                 Action::Emit(args.to_string())
             }
-            other => return Err(format!("unknown action `{other}` (use play, set, toggle, show, hide or emit)")),
+            other => return Err(format!("unknown action `{other}` (use play, set, toggle, show or open, hide or close, or emit)")),
         };
         actions.push(action);
     }

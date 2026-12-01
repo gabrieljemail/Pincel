@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated from components/catalog.xml by examples/components_showcase.rs. Edit the catalog, not this file. -->
+<Stack id="g-lists" gap="6" visible="false">
+	<Text classes="h3">Lists</Text>
+	<Text classes="body muted">List items with leading marks and trailing text, selected rows, subheaders and dividers.</Text>
+	<Stack classes="divider" margin="8 0 12 0"/>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">List</Text>
+		</Stack>
+		<Stack classes="list surface-container r12 p8" width="320">
+			<Text classes="subheader">Recent</Text>
+			<Row classes="list-item">
+				<Stack classes="avatar">
+					<Text>A</Text>
+				</Stack>
+				<Stack classes="grow">
+					<Text classes="body">Alice</Text>
+					<Text classes="small">Online</Text>
+				</Stack>
+				<Text classes="small">12:40</Text>
+			</Row>
+			<Row classes="list-item list-item-selected">
+				<Stack classes="avatar">
+					<Text>B</Text>
+				</Stack>
+				<Stack classes="grow">
+					<Text classes="body">Bob</Text>
+					<Text classes="small">Away</Text>
+				</Stack>
+				<Text classes="small">11:02</Text>
+			</Row>
+			<Stack classes="divider"/>
+			<Row classes="list-item">
+				<Stack classes="avatar">
+					<Text>C</Text>
+				</Stack>
+				<Stack classes="grow">
+					<Text classes="body">Carol</Text>
+					<Text classes="small">Offline</Text>
+				</Stack>
+				<Text classes="small">Mon</Text>
+			</Row>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Divider</Text>
+		</Stack>
+		<Stack classes="divider" width="240"/>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Subheader</Text>
+		</Stack>
+		<Text classes="subheader">Subheader</Text>
+	</Row>
+</Stack>

@@ -1024,7 +1024,7 @@ fn scale_rects(el: &mut Element, cx: f32, cy: f32, k: f32) {
 fn emit_widget(el: &Element, rect: Rect, border: [i32; 4], padding: [i32; 4], text: &TextStyle, clip: Option<Rect>, out: &mut Vec<DrawCmd>) {
     let solid = |rect: Rect, color: Color, radius: i32| DrawCmd::Box { rect, background: color, border: [0; 4], border_color: Color::TRANSPARENT, radii: [radius; 4], gradient: None, clip };
     match el.widget {
-        Widget::None => {}
+        Widget::None | Widget::Modal(_) => {}
         Widget::Switch(_) => {
             // A circle that fills the track less its border and a little room, sliding from one end to the other.
             let inset = border.iter().max().copied().unwrap_or(0) + 3;

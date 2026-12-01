@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated from components/catalog.xml by examples/components_showcase.rs. Edit the catalog, not this file. -->
+<Stack id="g-overlays" gap="6" visible="false">
+	<Text classes="h3">Overlays</Text>
+	<Text classes="body muted">Dialogs, a confirm dialog that must be answered, bottom and side sheets, and a menu. Dialogs and sheets are Modals: a scrim over the canvas that closes on a click outside or Escape.</Text>
+	<Stack classes="divider" margin="8 0 12 0"/>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Dialog</Text>
+			<Text classes="small">A Modal with a dialog inside.</Text>
+		</Stack>
+		<Stack>
+			<Button classes="btn filled" on:click="open(#dlg)">
+				<Text>Open dialog</Text>
+			</Button>
+			<Modal id="dlg" background="#00000066">
+				<Stack classes="dialog">
+					<Text classes="h5">Discard draft?</Text>
+					<Text classes="body muted">Your changes will be lost. Click outside or press Escape to dismiss.</Text>
+					<Row classes="dialog-actions">
+						<Button classes="btn text" on:click="close(#dlg)">
+							<Text>Cancel</Text>
+						</Button>
+						<Button classes="btn text" on:click="close(#dlg); emit(discarded)">
+							<Text>Discard</Text>
+						</Button>
+					</Row>
+				</Stack>
+			</Modal>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Confirm dialog</Text>
+			<Text classes="small">dismiss=false: only its own buttons close it.</Text>
+		</Stack>
+		<Stack>
+			<Button classes="btn danger" on:click="open(#confirm)">
+				<Text>Delete account</Text>
+			</Button>
+			<Modal id="confirm" dismiss="false" background="#000000aa">
+				<Stack classes="dialog">
+					<Text classes="h5 error-text">Delete your account?</Text>
+					<Text classes="body muted">This cannot be undone. Escape and clicking outside do nothing here.</Text>
+					<Row classes="dialog-actions">
+						<Button classes="btn outlined" on:click="close(#confirm)">
+							<Text>Keep it</Text>
+						</Button>
+						<Button classes="btn danger" on:click="close(#confirm); emit(account-deleted)">
+							<Text>Delete</Text>
+						</Button>
+					</Row>
+				</Stack>
+			</Modal>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Form dialog</Text>
+		</Stack>
+		<Stack>
+			<Button classes="btn tonal" on:click="open(#form)">
+				<Text>Sign in</Text>
+			</Button>
+			<Modal id="form">
+				<Stack classes="dialog dialog-wide">
+					<Text classes="h5">Sign in</Text>
+					<Input classes="field-outlined" placeholder="Email"/>
+					<Input classes="field-outlined" placeholder="Password"/>
+					<Row classes="dialog-actions">
+						<Button classes="btn text" on:click="close(#form)">
+							<Text>Cancel</Text>
+						</Button>
+						<Button classes="btn filled" on:click="close(#form); emit(signed-in)">
+							<Text>Sign in</Text>
+						</Button>
+					</Row>
+				</Stack>
+			</Modal>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Bottom sheet</Text>
+		</Stack>
+		<Stack>
+			<Button classes="btn tonal" on:click="open(#bsheet)">
+				<Text>Bottom sheet</Text>
+			</Button>
+			<Modal id="bsheet" alignItems:y="bottom">
+				<Stack classes="sheet-bottom">
+					<Text classes="h5">Share</Text>
+					<Row classes="list-item">
+						<Text classes="body">Copy link</Text>
+					</Row>
+					<Row classes="list-item">
+						<Text classes="body">Send by mail</Text>
+					</Row>
+					<Button classes="btn outlined" on:click="close(#bsheet)">
+						<Text>Close</Text>
+					</Button>
+				</Stack>
+			</Modal>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Side sheet</Text>
+		</Stack>
+		<Stack>
+			<Button classes="btn tonal" on:click="open(#ssheet)">
+				<Text>Side sheet</Text>
+			</Button>
+			<Modal id="ssheet" alignItems:x="right">
+				<Stack classes="sheet-side">
+					<Text classes="h5">Filters</Text>
+					<Row gap="12" alignItems="center">
+						<Switch on="true" accent="$primary" background="$outline"/>
+						<Text classes="body">In stock</Text>
+					</Row>
+					<Row gap="12" alignItems="center">
+						<Switch accent="$primary" background="$outline"/>
+						<Text classes="body">On sale</Text>
+					</Row>
+					<Button classes="btn filled" on:click="close(#ssheet)">
+						<Text>Apply</Text>
+					</Button>
+				</Stack>
+			</Modal>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Menu</Text>
+			<Text classes="small">Opens under its button; Escape does not close it, picking an item (or the button again) does.</Text>
+		</Stack>
+		<Stack>
+			<Button classes="btn outlined" on:click="toggle(#menu)">
+				<Text>Menu</Text>
+			</Button>
+			<Stack id="menu" classes="menu" visible="false" width="180" position="absolute" inset:top="46" inset:left="0">
+				<Row classes="menu-item" on:click="hide(#menu); emit(menu-new)">
+					<Text classes="body">New</Text>
+				</Row>
+				<Row classes="menu-item" on:click="hide(#menu); emit(menu-open)">
+					<Text classes="body">Open</Text>
+				</Row>
+				<Stack classes="divider"/>
+				<Row classes="menu-item" on:click="hide(#menu); emit(menu-quit)">
+					<Text classes="body error-text">Quit</Text>
+				</Row>
+			</Stack>
+		</Stack>
+	</Row>
+</Stack>

@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generated from components/catalog.xml by examples/components_showcase.rs. Edit the catalog, not this file. -->
+<Stack id="g-cards" gap="6" visible="false">
+	<Text classes="h3">Cards</Text>
+	<Text classes="body muted">Elevated, filled and outlined cards, a media card, and one that lifts when the mouse is over it.</Text>
+	<Stack classes="divider" margin="8 0 12 0"/>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Elevated card</Text>
+		</Stack>
+		<Stack classes="card card-elevated" width="260">
+			<Text classes="h5">Elevated</Text>
+			<Text classes="body muted">A card lifted by a soft shadow.</Text>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Filled card</Text>
+		</Stack>
+		<Stack classes="card card-filled" width="260">
+			<Text classes="h5">Filled</Text>
+			<Text classes="body muted">A card tinted instead of lifted.</Text>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Outlined card</Text>
+		</Stack>
+		<Stack classes="card card-outlined" width="260">
+			<Text classes="h5">Outlined</Text>
+			<Text classes="body muted">A card drawn with a line.</Text>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Media card</Text>
+			<Text classes="small">A picture area on top: put an Image in the media stack.</Text>
+		</Stack>
+		<Stack classes="card card-elevated" width="260" padding="0" gap="0" overflow="hidden">
+			<Stack classes="media" cornerRadius="12 12 0 0" height="130"/>
+			<Stack padding="16" gap="6">
+				<Text classes="h5">Media</Text>
+				<Text classes="body muted">With a title and some text.</Text>
+				<Row gap="8" alignItems:x="right">
+					<Button classes="btn text">
+						<Text>Share</Text>
+					</Button>
+					<Button classes="btn filled btn-small">
+						<Text>Open</Text>
+					</Button>
+				</Row>
+			</Stack>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Hover card</Text>
+			<Text classes="small">Lifts and gets a bigger shadow under the mouse.</Text>
+		</Stack>
+		<Stack classes="card card-elevated card-hover" width="260" transition="0.18s ease-out">
+			<Text classes="h5">Hover me</Text>
+			<Text classes="body muted">hover:translateY and hover:shadow.</Text>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems="center" padding="10 0">
+		<Stack width="200" gap="2">
+			<Text classes="label">Clickable card</Text>
+			<Text classes="small">Raises a hook when clicked.</Text>
+		</Stack>
+		<Stack classes="card card-outlined card-hover" width="260" on:click="emit(card-clicked)">
+			<Text classes="h5">Click me</Text>
+			<Text classes="body muted">on:click="emit(card-clicked)"</Text>
+		</Stack>
+	</Row>
+</Stack>

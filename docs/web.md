@@ -53,6 +53,8 @@ Mouse, touch (pointer events), wheel and keyboard are forwarded, the cursor foll
 drawn at the device pixel ratio so text stays sharp on high-DPI screens. Responsive states (`compact:`, `expanded:`...)
 follow the canvas's size, so a layout reflows when the window does.
 
+The `web/` folder's `index.html` is the **component showcase**: every component of the [library](components.md) and its variants, by group, with a light/dark switch, running on this build. Serve the folder and open it.
+
 ## Included files and stylesheets
 
 `<Include src>` and `<Stylesheet src>` work in the browser too: when `ui.load()` loads a layout, `pincel.js` finds every file it includes

@@ -3,20 +3,31 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pincel</title>
+  <title>Pincel Components</title>
   <style>
-    html, body { margin: 0; height: 100%; background: #14161a; }
+    html, body { margin: 0; height: 100%; background: #fef7ff; }
     #ui { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
   </style>
 </head>
 <body>
-  <canvas id="ui" data-layout="layout.xml"></canvas>
+  <!-- The component showcase: every component and variant of Pincel's library, by group. -->
+  <canvas id="ui" data-layout="showcase.xml"></canvas>
   <script type="module">
     import { Pincel } from "./pincel.js";
     const ui = await Pincel.start(document.getElementById("ui"));
-    // Hooks: `emit(name)` in a layout trigger arrives here.
-    ui.on("*", (element, name) => console.log("hook", name, "from", element));
     window.ui = ui;
+
+    // The layout raises hooks with emit(...); this page is the program that listens.
+    let dark = matchMedia("(prefers-color-scheme: dark)").matches;
+    const apply = () => {
+      ui.setVariant(dark ? "dark" : "light");
+      document.body.style.background = dark ? "#141218" : "#fef7ff";
+    };
+    if (dark) apply();
+    ui.on("toggle-theme", () => { dark = !dark; apply(); });
+    ui.on("*", (element, name) => {
+      if (name !== "toggle-theme") ui.set("hook-log", "text", `hook: ${name}${element ? " (" + element + ")" : ""}`);
+    });
   </script>
 </body>
 </html>

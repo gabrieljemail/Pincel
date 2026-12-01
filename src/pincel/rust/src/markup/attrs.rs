@@ -28,6 +28,7 @@ pub const RICH: u16 = 32;
 /// Set only on the `<Canvas>` element itself, which is also a stack.
 pub const CANVAS: u16 = 64;
 pub const SWITCH: u16 = 128;
+pub const MODAL: u16 = 1024;
 pub const SELECT: u16 = 256;
 pub const ALL: u16 = STACK | BUTTON | TEXT | IMAGE | INPUT | RICH | SWITCH | SELECT;
 const CONTAINER: u16 = STACK | BUTTON | SELECT;
@@ -238,7 +239,7 @@ pub fn kind_names(kinds: u16) -> String {
     if kinds & ALL == ALL {
         return "every element".to_string();
     }
-    let names = [(STACK, "Stack"), (BUTTON, "Button"), (TEXT, "Text"), (IMAGE, "Image"), (INPUT, "Input"), (RICH, "RichText"), (SWITCH, "Switch"), (SELECT, "Select")];
+    let names = [(STACK, "Stack"), (BUTTON, "Button"), (TEXT, "Text"), (IMAGE, "Image"), (INPUT, "Input"), (RICH, "RichText"), (SWITCH, "Switch"), (SELECT, "Select"), (MODAL, "Modal")];
     let list: Vec<&str> = names.iter().filter(|(bit, _)| kinds & bit != 0).map(|(_, n)| *n).collect();
     list.join(", ")
 }
@@ -803,6 +804,14 @@ fn build_table() -> Vec<AttrDef> {
         }
         Ok(())
     });
+    def!(t, "dismiss", "bool", "Interaction", MODAL, "true", "Whether clicking the scrim (the dim area around the content) or pressing Escape closes the modal. Turn it off for a dialog that has to be answered.", |b, v| {
+        b.el.set_modal_dismiss(value::boolean(v)?);
+        Ok(())
+    });
+    def!(t, "open", "bool", "Content", MODAL, "false", "Whether the modal starts out shown. Open and close it from a trigger (`on:click=\"open(#id)\"`, `close(#id)`), or code; it shows its content centered over a scrim, which is its `background`.", |b, v| {
+        b.el.style.visible = value::boolean(v)?;
+        Ok(())
+    });
     def!(t, "accent", "color", "Colors", SWITCH, "#3b82f6", "The color of a switch's track while it is on. The `background` is the track while it is off, and the `foreground` is the knob.", |b, v| {
         b.el.style.accent = value::color(v)?;
         Ok(())
@@ -964,6 +973,10 @@ fn build_table() -> Vec<AttrDef> {
         let from = value::int(v, 1, 100_000)? as u32;
         let below = b.el.breakpoints.map_or(600, |p| p.0).min(from);
         b.el.breakpoints = Some((below, from));
+        Ok(())
+    });
+    def!(t, "autoHide", "time", "Animation", ALL, "0", "Hides the element this long after it is shown (a snackbar or toast): `3s`. 0 never hides it. Show it again and the time starts over. While one waits to hide, the canvas counts as animating.", |b, v| {
+        b.el.style.auto_hide = value::seconds(v)?;
         Ok(())
     });
     def!(t, "scale", "number", "Effects", ALL, "1", "Makes the element and everything in it this many times as big when it is drawn (`1.1` or `110%`), about its center, without changing the room it takes. Text scales with it, and the mouse follows it. It moves with `transition`, and can be a state (`hover:scale` set to `1.05`) or a keyframe.", |b, v| {

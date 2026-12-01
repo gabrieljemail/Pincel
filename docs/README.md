@@ -7,6 +7,7 @@ pages document the desktop-application features added on top of the core.
 | --- | --- |
 | [XML layouts](XML.md) | Describe a whole UI in a file: themes, variables, anchors and docking, opacity, animations, shadows, gradients, states, and what a visual editor needs |
 | [Web (WebAssembly)](web.md) | Build Pincel for the browser: `pincel.wasm`, the `pincel.js` loader, an HTML page, and the hooks a page can listen to |
+| [Components](components.md) | A library of ready-made components after BeerCSS (buttons, chips, cards, lists, fields, navigation, feedback, dialogs and sheets...), light and dark themes, and the showcase page that shows them all |
 | [Web server](server.md) | The optional Rust server: static folders, live variable updates over Server-Sent Events, proxying other web apps (the Volcano Companion), your own handlers |
 | [Display scale](scale.md) | DPI and Retina support: logical vs. physical pixels, fractional scales, integer snapping, pixel fonts |
 | [State styles](state-styles.md) | `hover:`, `active:` and `focus:` rules on any property, with transitions |

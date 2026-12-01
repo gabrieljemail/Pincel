@@ -98,7 +98,7 @@ impl Ctx<'_> {
     }
 }
 
-const KNOWN_TAGS: &str = "Stack, Row, Column, Button, Text, RichText, Image, Input, Switch, Select";
+const KNOWN_TAGS: &str = "Stack, Row, Column, Button, Text, RichText, Image, Input, Switch, Select, Modal";
 
 /// What a tag makes: the element, which attributes apply to it, and whether its children are other elements.
 fn element_for(tag: &str) -> Option<(Element, u16)> {
@@ -113,6 +113,7 @@ fn element_for(tag: &str) -> Option<(Element, u16)> {
         "input" => (Element::input(InputKind::Text), INPUT),
         "switch" => (Element::switch(false), SWITCH),
         "select" => (Element::select(&[], 0), SELECT),
+        "modal" => (Element::modal(), STACK | attrs::MODAL),
         // An option is only made inside a Select, which builds it itself.
         "option" => (Element::select_option(""), TEXT),
         _ => return None,
@@ -748,7 +749,7 @@ fn build_element(cx: &mut Ctx, x: &XmlElement) -> Option<Element> {
     };
 
     match tag.as_str() {
-        "stack" | "column" | "row" | "button" => {
+        "stack" | "column" | "row" | "button" | "modal" => {
             let children = build_children(cx, x, false, tag == "button");
             for child in finish_children(cx, children) {
                 el.add_child(child);
