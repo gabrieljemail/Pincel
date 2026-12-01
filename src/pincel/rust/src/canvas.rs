@@ -59,6 +59,10 @@ pub struct Canvas {
     events: std::collections::VecDeque<HostEvent>,
     /// The layout file this canvas loads when asked for its default. See [`Canvas::set_default_layout`].
     default_layout: Option<std::path::PathBuf>,
+    /// What the canvas last loaded, so a change to a variable or the stylesheet variant can load it again.
+    source: Option<LayoutSource>,
+    /// What the host says about loads: values for variables, and the stylesheet variant.
+    options: markup::LoadOptions,
 
     /// How far the content is scrolled up, in logical pixels. Always between 0 and the content's overflow after a draw.
     pub scroll_y: f32,
@@ -170,6 +174,8 @@ impl Canvas {
             breakpoints: (600, 900),
             events: std::collections::VecDeque::new(),
             default_layout: None,
+            source: None,
+            options: markup::LoadOptions::default(),
             scroll_y: 0.0,
             scroll_step: DEFAULT_SCROLL_STEP,
             smooth_scroll: false,
@@ -234,8 +240,9 @@ impl Canvas {
     /// its line and column; otherwise the canvas has exactly what the file describes, and the animations it defines
     /// are available by name. Elements from before are gone, so ids and handles to them stop working.
     pub fn load_xml(&mut self, xml: &str, base_dir: &Path) -> Result<(), LoadError> {
-        let page = markup::load(xml, base_dir, None)?;
+        let page = markup::include::load_page(xml, base_dir, None, &self.options)?;
         self.install(page);
+        self.source = Some(LayoutSource { text: xml.to_string(), base_dir: base_dir.to_path_buf(), file: None });
         Ok(())
     }
 
@@ -246,9 +253,65 @@ impl Canvas {
             file: Some(name.clone()),
             diagnostics: vec![Diagnostic { line: 0, column: 0, message: format!("can't read the file: {e}") }],
         })?;
-        let page = markup::load(&source, path.parent().unwrap_or(Path::new(".")), Some(&name))?;
+        let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let page = markup::include::load_page(&source, &base, Some(&name), &self.options)?;
         self.install(page);
+        self.source = Some(LayoutSource { text: source, base_dir: base, file: Some(path.to_path_buf()) });
         Ok(())
+    }
+
+    /// Loads what was loaded last again, reading files again (so a changed `<Include>`d file shows up). A layout that came from a
+    /// file is read from it again. Changes nothing, and says why, if the layout now has a mistake; with nothing loaded yet it
+    /// does nothing.
+    pub fn reload(&mut self) -> Result<(), LoadError> {
+        let Some(source) = self.source.clone() else { return Ok(()) };
+        match source.file {
+            Some(path) => self.load_xml_file(&path),
+            None => self.load_xml(&source.text, &source.base_dir),
+        }
+    }
+
+    /// Gives the variable `name` the value `value` from now on, which wins over a `<Var>` of that name in any layout (and exists even
+    /// if no layout declares it), and loads the layout again so everything that uses `$name` follows. A way for a host, or a
+    /// server pushing live updates, to drive a layout. If the layout can't load with it, nothing changes and the mistakes come back.
+    pub fn set_variable(&mut self, name: &str, value: &str) -> Result<(), LoadError> {
+        let before = self.options.vars.insert(name.to_string(), value.to_string());
+        let result = self.reload();
+        if result.is_err() {
+            match before {
+                Some(old) => self.options.vars.insert(name.to_string(), old),
+                None => self.options.vars.remove(name),
+            };
+        }
+        result
+    }
+
+    /// Takes the host's value for a variable away, so the layout's own `<Var>` applies again.
+    pub fn clear_variable(&mut self, name: &str) -> Result<(), LoadError> {
+        if self.options.vars.remove(name).is_none() {
+            return Ok(());
+        }
+        self.reload()
+    }
+
+    /// The values the host gave for variables.
+    pub fn variables(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.options.vars
+    }
+
+    /// Picks which `<Variant>` of every stylesheet is used (`None` for each stylesheet's own `default`), and loads again. Changes
+    /// nothing if the layout can't load with it.
+    pub fn set_variant(&mut self, variant: Option<&str>) -> Result<(), LoadError> {
+        let before = std::mem::replace(&mut self.options.variant, variant.map(str::to_string));
+        let result = self.reload();
+        if result.is_err() {
+            self.options.variant = before;
+        }
+        result
+    }
+
+    pub fn variant(&self) -> Option<&str> {
+        self.options.variant.as_deref()
     }
 
     /// Puts a loaded page in place of what the canvas holds.
@@ -982,6 +1045,15 @@ fn clear_interaction(el: &mut Element) {
 /// Whether the element with this id is in the tree and shown, which means it can have focus and be pressed.
 fn is_shown(el: &Element, uid: u32) -> bool {
     el.style.visible && (el.uid == uid || el.children.iter().any(|child| is_shown(child, uid)))
+}
+
+/// A layout the canvas loaded: its text and where it was read from.
+#[derive(Clone)]
+struct LayoutSource {
+    text: String,
+    base_dir: std::path::PathBuf,
+    /// The file it came from, when it did.
+    file: Option<std::path::PathBuf>,
 }
 
 /// When the canvas was made, for the clock it keeps when the host doesn't give one. A browser build has no clock to ask

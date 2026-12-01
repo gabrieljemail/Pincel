@@ -22,10 +22,12 @@
 //! [`schema_json`], so a tool that reads the schema always matches what the loader accepts.
 
 pub mod attrs;
+pub mod include;
 mod load;
 pub mod value;
 pub mod xml;
 
+pub use include::LoadOptions;
 pub use load::{Diagnostic, LoadError, Page};
 
 use std::fmt::Write;

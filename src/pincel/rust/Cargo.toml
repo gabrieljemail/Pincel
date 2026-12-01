@@ -16,6 +16,8 @@ default = ["ffi"]
 ffi = []
 # The browser entry points (`pincel_web_*`), for the WebAssembly build. See `web.rs`.
 web = []
+# An optional web server (live updates, static hosting, proxying) built on the standard library only. See `server.rs`.
+server = []
 
 [profile.release]
 lto = true
@@ -31,3 +33,7 @@ opt-level = 3
 fontdue = "0.9.5"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 ttf-parser = "0.25"
+
+[[example]]
+name = "pincel_serve"
+required-features = ["server"]

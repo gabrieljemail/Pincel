@@ -69,6 +69,8 @@ pub mod tree;
 pub mod trigger;
 #[cfg(feature = "web")]
 pub mod web;
+#[cfg(feature = "server")]
+pub mod server;
 pub mod state_style;
 pub mod style;
 pub mod testing;

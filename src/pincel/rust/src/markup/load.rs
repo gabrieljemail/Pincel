@@ -10,6 +10,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use super::include::{self, LoadOptions};
 use super::attrs::{self, Build, CANVAS, IMAGE, INPUT, RICH, SELECT, STACK, SWITCH, TEXT};
 use super::value::{self, Parsed};
 use super::xml::{self, Attr, Node, Pos, XmlElement};
@@ -76,6 +77,8 @@ struct ClassRule {
 #[derive(Default)]
 struct Defs {
     vars: HashMap<String, String>,
+    /// Values the host gave for variables; they win over the layout's own.
+    overrides: std::collections::BTreeMap<String, String>,
     animations: HashMap<String, Arc<Keyframes>>,
     tag_rules: HashMap<String, Vec<Setting>>,
     class_rules: HashMap<String, Vec<ClassRule>>,
@@ -178,11 +181,20 @@ fn substitute(text: &str, pos: Pos, vars: &HashMap<String, String>, diags: &mut 
 }
 
 pub fn load(source: &str, base_dir: &Path, file: Option<&str>) -> Result<Page, LoadError> {
+    load_with(source, base_dir, file, &LoadOptions::default())
+}
+
+/// [`load`], with values for variables and a choice of stylesheet variant from the host.
+pub fn load_with(source: &str, base_dir: &Path, file: Option<&str>, options: &LoadOptions) -> Result<Page, LoadError> {
     let fail = |diagnostics: Vec<Diagnostic>| LoadError { file: file.map(str::to_string), diagnostics };
-    let root = xml::parse(source).map_err(|e| fail(vec![Diagnostic { line: e.pos.line, column: e.pos.column, message: e.message }]))?;
+    let mut root = xml::parse(source).map_err(|e| fail(vec![Diagnostic { line: e.pos.line, column: e.pos.column, message: e.message }]))?;
 
     let mut diags = Vec::new();
-    let mut defs = Defs::default();
+    if matches!(value::word(&root.name).as_str(), "include" | "stylesheet") {
+        return Err(fail(vec![Diagnostic { line: root.pos.line, column: root.pos.column, message: format!("a layout can't start with <{}>: put it inside a <Canvas>", root.name) }]));
+    }
+    let expansion = include::expand(&mut root, base_dir, options, &mut diags);
+    let mut defs = Defs { overrides: options.vars.clone(), ..Defs::default() };
     let is_canvas = value::word(&root.name) == "canvas";
     if is_canvas {
         collect_definitions(&root, &mut defs, &mut diags);
@@ -214,6 +226,7 @@ pub fn load(source: &str, base_dir: &Path, file: Option<&str>) -> Result<Page, L
     }
 
     if !diags.is_empty() {
+        include::attribute(&mut diags, &expansion);
         diags.sort_by_key(|d| (d.line, d.column));
         diags.dedup();
         return Err(fail(diags));
@@ -243,13 +256,23 @@ fn collect_definitions(canvas: &XmlElement, defs: &mut Defs, diags: &mut Vec<Dia
             diags.push(Diagnostic { line: x.pos.line, column: x.pos.column, message: "<Var> needs a `name` and a `value`".to_string() });
             continue;
         };
-        let value = substitute(&raw.value, raw.pos, &defs.vars, diags);
         let name = name.value.trim().to_string();
+        // The host's value wins; otherwise the value as written (which can use the variables before it).
+        let value = match defs.overrides.get(&name) {
+            Some(given) => given.clone(),
+            None => substitute(&raw.value, raw.pos, &defs.vars, diags),
+        };
         if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             diags.push(Diagnostic { line: x.pos.line, column: x.pos.column, message: format!("`{name}` isn't a usable variable name (letters, digits and `_`)") });
-        } else if defs.vars.insert(name.clone(), value).is_some() {
+        } else if defs.vars.insert(name.clone(), value).is_some() && !include::is_included(x.pos) {
+            // A variable from an included file (a stylesheet) replaces an earlier one without complaint.
             diags.push(Diagnostic { line: x.pos.line, column: x.pos.column, message: format!("variable `{name}` is defined twice") });
         }
+    }
+
+    // Variables the host passed that the layout doesn't declare exist too.
+    for (name, value) in defs.overrides.clone() {
+        defs.vars.entry(name).or_insert(value);
     }
 
     // Animations, which themes can then use by name.
@@ -263,7 +286,7 @@ fn collect_definitions(canvas: &XmlElement, defs: &mut Defs, diags: &mut Vec<Dia
     for x in animation_sources {
         if let Some(keyframes) = parse_animation(x, &defs.vars, diags) {
             let name = keyframes.name.clone();
-            if defs.animations.insert(name.clone(), Arc::new(keyframes)).is_some() {
+            if defs.animations.insert(name.clone(), Arc::new(keyframes)).is_some() && !include::is_included(x.pos) {
                 diags.push(Diagnostic { line: x.pos.line, column: x.pos.column, message: format!("animation `{name}` is defined twice") });
             }
         }
