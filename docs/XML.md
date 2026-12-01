@@ -265,7 +265,7 @@ unless a child sets its own (or `inherit`s explicitly to undo a theme's).
 |---|---|---|---|---|
 | `text` | text | — | Text | The text, as an alternative to writing it between the tags. |
 | `whitespace` | `collapse`, `preserve` | `collapse` | Text, RichText | `collapse` turns every run of spaces and line breaks in the text into one space, as HTML does. `preserve` keeps the text exactly as written. |
-| `src` | text | — | Image | The path of a PNG or JPEG file, relative to the layout file. |
+| `src` | text | — | Image | The path of a PNG or JPEG file, relative to the layout file. In a browser it is the URL the page fetches (any format the browser shows), relative to the layout. |
 | `imageFilter` | `smooth`, `nearest` | `smooth` | Image | How the image is sampled when it isn't drawn at its own size: `smooth` for photos, `nearest` to keep pixel art crisp. |
 | `kind` | `text`, `multiline`, `number` | `text` | Input | What the input takes: one line, several lines, or a number. |
 | `placeholder` | text | — | Input | Dimmed text shown while the input is empty. |
