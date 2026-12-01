@@ -241,10 +241,6 @@ pub struct Element {
     pub shown_nums: Option<ShownNums>,
     /// The element's own style, while [`Element::enter_layout_style`] has put the state-resolved one in its place.
     authored: Option<Style>,
-
-    /// For a Rich element: where each piece of its text was drawn as of the last layout, in the same canvas pixels as
-    /// `rect`, and the span it is from. See [`Element::span_at`].
-    pub rich_hits: Vec<(Rect, usize)>,
 }
 
 impl Element {
@@ -558,7 +554,6 @@ impl Element {
             state_styles: Vec::new(),
             shown_nums: None,
             authored: None,
-            rich_hits: Vec::new(),
         }
     }
 
@@ -783,12 +778,6 @@ impl Element {
             }
             _ => false,
         }
-    }
-
-    /// The span of a Rich element's text at canvas pixel `(x, y)` as of the last layout, or `None` if there is no text
-    /// there (a gap past the end of a line, or an element that isn't Rich).
-    pub fn span_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.rich_hits.iter().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|&(_, span)| span)
     }
 
     /// Replaces the spans of a Rich element. Returns false, changing nothing, for any other kind. The same spans as

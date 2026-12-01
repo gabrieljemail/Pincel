@@ -546,9 +546,6 @@ void pincel_element_set_highlights(PincelElement el, const PincelHighlight* item
 // Where character `index` of an Input was drawn, as of the last draw: the top-left of the caret's place there in canvas
 // pixels, and a row's height. Returns false, leaving the outputs alone, for other elements or before the first draw.
 bool pincel_element_get_input_position(PincelElement el, uint32_t index, int32_t* x, int32_t* y, int32_t* height);
-// Which span of a rich text element is at canvas pixel (x, y) as of the last draw, counting from 0 in the order they were
-// given, or -1 for no text there or an element that isn't rich text.
-int32_t pincel_element_get_span_at(PincelElement el, int32_t x, int32_t y);
 // Makes an Input carry a long line on in a row below instead of scrolling sideways, growing taller to hold the rows.
 // Those rows are indented by the width of `marker` (NUL-terminated UTF-8, or NULL for none), drawn dimmed in the indent.
 void pincel_element_set_wrap(PincelElement el, bool wrap, const char* marker);

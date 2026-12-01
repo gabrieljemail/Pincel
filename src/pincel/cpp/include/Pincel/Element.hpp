@@ -306,9 +306,6 @@ public:
 	/// For an Input: where character `index` was drawn as of the last Draw(), as the top-left of the caret's place there
 	/// in canvas pixels (`w` is 0) and the height of a row. Nothing for other elements or before the first Draw().
 	std::optional<Rect> GetInputPosition(std::size_t index) const;
-	/// For rich text: which span (counting from 0, in the order given to AddRichText() or SetSpans()) is under canvas
-	/// pixel (`x`, `y`) as of the last Draw(). Nothing for a gap, other elements, or before the first Draw().
-	std::optional<std::size_t> GetSpanAt(int x, int y) const;
 
 	/// Whether the element has keyboard focus. Clicking an Input gives it, and clicking elsewhere takes it away.
 	bool IsFocused() const;

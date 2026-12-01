@@ -1644,11 +1644,12 @@ mod tests {
         let mut el = mono_rich(vec![span("ab", None), span("cd", None)]);
         assert_eq!(el.span_at(0, 0), None, "nothing before the first layout");
         run(&mut el, WIDE, &mut fonts);
-        let r = el.rect;
-        assert_eq!(el.span_at(r.x, r.y), Some(0));
-        assert_eq!(el.span_at(r.x + r.w - 1, r.y + r.h - 1), Some(1));
-        assert_eq!(el.span_at(r.x - 1, r.y), None);
-        assert_eq!(el.span_at(r.x, r.y + r.h), None);
+        let first = el.span_hits[0].0;
+        let last = el.span_hits.last().unwrap().0;
+        assert_eq!(el.span_at(first.x, first.y), Some(0));
+        assert_eq!(el.span_at(last.x + last.w - 1, last.y + last.h - 1), Some(1));
+        assert_eq!(el.span_at(first.x - 1, first.y), None);
+        assert_eq!(el.span_at(last.x + last.w + 5, last.y), None, "past the end of the text");
         assert_eq!(Element::text("t").span_at(0, 0), None);
     }
 
