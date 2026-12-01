@@ -40,6 +40,7 @@ with gzip or brotli, which any static host does).
 |---|---|
 | `Pincel.start(canvas, { wasm, layout, fit })` | loads the engine and the layout, starts drawing. `layout` is a URL, or XML text starting with `<`; `fit` is `"parent"` (default), `"window"` or `"none"` |
 | `ui.load(urlOrXml)` | replaces the UI; throws with every mistake (line:column: message) and keeps the old picture |
+| `ui.addImage(name, urlOrBlob)` | gives the engine an image under `name`, for `<Image src="name">` (see below) |
 | `ui.set(id, name, value)` | `Set("opacity", "0.5")` on the element with that id |
 | `ui.on(name, (element) => ...)` | a layout's `emit(name)` arrives here; `"*"` gets every one as `(element, name)` |
 | `ui.stop()` | stops the loop and removes the listeners |
@@ -48,11 +49,26 @@ Mouse, touch (pointer events), wheel and keyboard are forwarded, the cursor foll
 drawn at the device pixel ratio so text stays sharp on high-DPI screens. Responsive states (`compact:`, `expanded:`...)
 follow the canvas's size, so a layout reflows when the window does.
 
+## Images
+
+`<Image src="pics/logo.png"/>` works in the browser, with the image kept as a separate file next to the page. The engine has no
+file system, so the page does the reading: when `ui.load()` loads a layout, `pincel.js` finds every `src` in it, fetches each one
+(relative to the layout's URL), lets the **browser decode it**, and registers the pixels with the engine under the name the layout
+uses. Then the layout loads. So anything the browser can show works: PNG, JPEG, WebP, GIF (first frame), AVIF and SVG.
+
+- Keep the files where the layout expects them: `src` is a URL relative to the layout, so `pics/logo.png` is
+  `pics/logo.png` beside `layout.xml`. The designer's web export copies every image the layout uses and keeps these paths.
+- A `src` that can't be fetched or decoded makes `ui.load()` throw, listing the images that failed, and the old picture stays.
+- A `src` written with a variable (`$logo`) can't be found by the page; register it yourself with
+  `await ui.addImage("pics/logo.png", "pics/logo.png")` before loading.
+- In Rust, `pincel_core::element::register_image(name, image)` is the same hook: a registered name wins over a file of that name.
+
 ## Limits
 
 - Copy and paste inside a text field use Pincel's own clipboard, not the browser's.
 - No system fonts: the built-in two, and any family you register (not exposed to the page yet).
-- Images in a layout (`<Image src>`) can't be loaded from files in the browser yet; use a layout without them.
+- Images from another site need that site to allow cross-origin reads (CORS), because the browser won't give the page their pixels otherwise. Images served from the page's own folder are fine.
+- An animated GIF shows its first frame.
 - The engine draws on the CPU in one thread; a very large canvas redraws only what changed, as on the desktop.
 
 ## Exporting from the designer

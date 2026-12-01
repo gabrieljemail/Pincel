@@ -40,6 +40,27 @@ impl PartialEq for Image {
     }
 }
 
+thread_local! {
+    static REGISTERED: std::cell::RefCell<std::collections::HashMap<String, std::sync::Arc<Image>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Makes an image available by name, to any `<Image src="name">` loaded afterwards on this thread (and `Set("src", name)`),
+/// which looks here before it looks for a file. This is how a host that has no files (a browser) supplies images it
+/// fetched itself. Registering a name again replaces it for layouts loaded from then on.
+pub fn register_image(name: &str, image: Image) {
+    REGISTERED.with(|r| r.borrow_mut().insert(name.to_string(), std::sync::Arc::new(image)));
+}
+
+/// The image registered under this name, if any.
+pub fn registered_image(name: &str) -> Option<std::sync::Arc<Image>> {
+    REGISTERED.with(|r| r.borrow().get(name).cloned())
+}
+
+/// Forgets every registered image.
+pub fn clear_registered_images() {
+    REGISTERED.with(|r| r.borrow_mut().clear());
+}
+
 impl Image {
     /// Returns `None` if `data` isn't exactly `width * height * 4` bytes or the image is empty.
     pub fn from_rgba(width: u32, height: u32, data: Vec<u8>) -> Option<Image> {

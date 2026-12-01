@@ -19,6 +19,26 @@ const CURSORS = ["default", "pointer", "text", "grab", "grabbing", "not-allowed"
 
 const FLAG_CHANGED = 1, FLAG_ANIMATING = 2, FLAG_KEYBOARD = 4;
 
+/** Decodes an image file with the browser (SVG needs an <img>, which also gives it its natural size). */
+async function decodeBlob(blob) {
+  if (blob.type !== "image/svg+xml" && "createImageBitmap" in window) {
+    try {
+      return await createImageBitmap(blob);
+    } catch {
+      // Fall through to <img>, which accepts more.
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export class Pincel {
   /**
    * Starts Pincel in `canvas`. Options:
@@ -60,13 +80,52 @@ export class Pincel {
 
   /** Replaces the UI with a layout: a URL, or the XML itself when it starts with `<`. Throws with every mistake. */
   async load(layoutOrUrl) {
-    const xml = layoutOrUrl.trimStart().startsWith("<") ? layoutOrUrl : await (await fetch(layoutOrUrl)).text();
+    const isXml = layoutOrUrl.trimStart().startsWith("<");
+    const xml = isXml ? layoutOrUrl : await (await fetch(layoutOrUrl)).text();
+    // Images are fetched and decoded by the browser, then handed to the engine under the name the layout uses.
+    // Relative names are found next to the layout file (or the page, for XML given as text).
+    const base = new URL(isXml ? "." : layoutOrUrl, document.baseURI);
+    const names = [...new Set([...xml.matchAll(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/g)].map((m) => m[1] ?? m[2]))].filter((n) => !n.includes("$"));
+    const failed = [];
+    await Promise.all(names.map((name) => this.addImage(name, new URL(name, base)).catch((e) => failed.push(`${name}: ${e.message}`))));
     const [ptr, len] = this.put(xml);
     const ok = this.w.pincel_web_load(ptr, len);
     this.w.pincel_web_free(ptr, len);
-    if (!ok) throw new Error(this.text(this.w.pincel_web_error(), this.w.pincel_web_error_len()));
+    if (!ok) {
+      const why = this.text(this.w.pincel_web_error(), this.w.pincel_web_error_len());
+      throw new Error(failed.length ? why + '\nImages that could not be fetched:\n' + failed.join('\n') : why);
+    }
     this.image = null;
     this.flags |= FLAG_CHANGED;
+  }
+
+  /**
+   * Gives the engine an image under `name`, which an `<Image src="name">` in a layout then shows. `source` is a URL, a Blob,
+   * or anything the browser can draw (an ImageBitmap, a canvas). The browser decodes it, so PNG, JPEG, WebP, GIF (first
+   * frame), AVIF and SVG all work. A URL on another site has to allow cross-origin reads (CORS).
+   */
+  async addImage(name, source) {
+    let bitmap = source;
+    if (typeof source === "string" || source instanceof URL) {
+      const response = await fetch(source);
+      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+      source = await response.blob();
+    }
+    if (source instanceof Blob) bitmap = await decodeBlob(source);
+    const width = bitmap.naturalWidth ?? bitmap.width, height = bitmap.naturalHeight ?? bitmap.height;
+    const scratch = document.createElement("canvas");
+    scratch.width = width;
+    scratch.height = height;
+    const ctx = scratch.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(bitmap, 0, 0);
+    const pixels = ctx.getImageData(0, 0, width, height).data;
+    const [n, nl] = this.put(name);
+    const p = this.w.pincel_web_alloc(pixels.length);
+    new Uint8Array(this.w.memory.buffer, p, pixels.length).set(pixels);
+    const ok = this.w.pincel_web_image(n, nl, width, height, p, pixels.length);
+    this.w.pincel_web_free(p, pixels.length);
+    this.w.pincel_web_free(n, nl);
+    if (!ok) throw new Error("the image is empty");
   }
 
   /** Sets an attribute on the element with this id, as `Set("opacity", "0.5")` does in C++. */

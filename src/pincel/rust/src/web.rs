@@ -293,6 +293,24 @@ pub extern "C" fn pincel_web_event_element_len() -> usize {
     with(|w| w.event_element.len(), 0)
 }
 
+/// Registers an image the page fetched and decoded, under the name a layout's `<Image src>` uses: `width * height * 4`
+/// bytes of straight RGBA, row 0 at the top. Do it before loading the layout that uses it. The pixels are copied.
+/// Returns false for an empty size or a wrong byte count.
+///
+/// # Safety
+/// `name` and `pixels` must describe bytes JavaScript wrote into memory from [`pincel_web_alloc`].
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_image(name: *const u8, name_len: usize, width: u32, height: u32, pixels: *const u8, pixels_len: usize) -> bool {
+    let name = String::from_utf8_lossy(std::slice::from_raw_parts(name, name_len)).into_owned();
+    match crate::element::Image::from_rgba(width, height, std::slice::from_raw_parts(pixels, pixels_len).to_vec()) {
+        Some(image) => {
+            crate::element::register_image(&name, image);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Sets an attribute on the element with this `id`, as `Set` does from code (`name`, `value` and `id` are UTF-8 in memory).
 /// Returns false, with the reason in [`pincel_web_error`], if there is no such element or the attribute is wrong.
 ///

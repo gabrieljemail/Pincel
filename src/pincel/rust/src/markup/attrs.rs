@@ -718,7 +718,12 @@ fn build_table() -> Vec<AttrDef> {
         b.preserve_whitespace = choice(v, &[("collapse", false), ("preserve", true)])?;
         Ok(())
     });
-    def!(t, "src", "string", "Content", IMAGE, "", "The path of a PNG or JPEG file, relative to the layout file.", |b, v| {
+    def!(t, "src", "string", "Content", IMAGE, "", "The path of a PNG or JPEG file, relative to the layout file. In a browser it is the URL the page fetches (any format the browser shows), relative to the layout.", |b, v| {
+        // An image the host registered by this name (a browser's fetched files) wins over a file.
+        if let Some(image) = crate::element::registered_image(v.trim()) {
+            b.el.kind = ElementKind::Image(image);
+            return Ok(());
+        }
         let path = b.base_dir.join(v.trim());
         let image = Image::from_file(&path.to_string_lossy())?;
         b.el.kind = ElementKind::Image(Arc::new(image));
@@ -1364,5 +1369,26 @@ mod tests {
             _ => unreachable!(),
         }
         assert!(table().get("value").unwrap().late);
+    }
+}
+
+#[cfg(test)]
+mod registered_image_tests {
+    use super::*;
+
+    #[test]
+    fn a_registered_image_is_used_before_any_file() {
+        crate::element::register_image("hero.png", Image::from_rgba(2, 3, vec![255; 24]).unwrap());
+        let animations = HashMap::new();
+        let mut el = Element::image(Image::from_rgba(1, 1, vec![0; 4]).unwrap());
+        let mut build = Build::new(&mut el, IMAGE, Path::new("/nowhere"), &animations);
+        apply(&mut build, "src", "hero.png", true).unwrap();
+        match &el.kind {
+            ElementKind::Image(image) => assert_eq!((image.width, image.height), (2, 3)),
+            _ => unreachable!(),
+        }
+        let mut build = Build::new(&mut el, IMAGE, Path::new("/nowhere"), &animations);
+        assert!(apply(&mut build, "src", "missing.png", true).is_err(), "an unregistered name still means a file");
+        crate::element::clear_registered_images();
     }
 }
