@@ -73,7 +73,18 @@ If using the XML approach, here is an example:
 
 XML can do more than set a color and a size. Elements can be **faded** (`opacity`), **moved** (`translateX`, `translateY`), given **shadows**, **gradients** and a different radius on each corner, **animated** (transitions, and keyframe animations with `<Animation>`), and **attached** to each other or to the borders of the window the way Android's `RelativeLayout` and `ConstraintLayout` do (`anchor:left="@sidebar.right"`, `below="@title"`, `dock="bottom horizontal"`). Sizes can be pixels, percentages, `fill`, or a share of the room left (`weight`), with `minWidth` and `maxWidth` limits, and `margin` and `padding` can be given per side.
 
+Beyond that, a layout can **respond** to the canvas and to the user, without any code:
+
+- **Responsive:** every element can depend on the canvas size and shape (`compact:`, `medium:`, `expanded:`, `portrait:`, `landscape:`), so one file reflows from a phone to a desktop: `<Row compact:orientation="vertical" compact:gap="8"><Stack compact:visible="false"/></Row>`.
+- **Triggers and hooks:** `on:click="toggle(#drawer); play(pop); emit(opened)"` runs actions when something happens to an element (hover, press, click, focus, show, hide, change). `emit` is a hook the program reads with `canvas->PollEvent()`.
+- **Richer animation:** keyframes can animate `width`, `height`, `cornerRadius` and `scale`, each with its own easing (`spring`, `bounce`, `cubic-bezier(...)`, `steps(n)`...), and `<Defaults>` declares a house style for every element once.
+- **Switch and Select** elements, and a default layout a host declares once (`canvas->SetDefaultLayout("ui/home.xml")`).
+
 Everything is described in [docs/XML.md](docs/XML.md): every element and attribute (generated from the table the loader uses, so it stays right), how layout, anchors, opacity and animation behave, and what a visual editor needs. A complete example is [src/pincel/rust/examples/layouts/showcase.xml](src/pincel/rust/examples/layouts/showcase.xml).
+
+### In the browser
+
+The same engine builds to WebAssembly (`powershell scripts\build_web.ps1`), so a layout runs in a web page: `web/pincel.js` loads `pincel.wasm`, draws into a `<canvas>`, forwards the mouse, touch and keyboard, and delivers hooks to JavaScript (`ui.on("opened", ...)`). See [docs/web.md](docs/web.md). The Pincel Layout Designer exports a ready-to-serve page (HTML, layout, loader and wasm) with one click.
 
 ### Textures
 Pincel is not an engine that does the whole stack for you. Because Pincel is designed to be embedded, your application handles the graphics backend, while Pincel gives you the pixels or the draw data to render. (There is also an optional managed OpenGL window, `Pincel::CreateWindow()`, that does the graphics for you; the example application uses it.)

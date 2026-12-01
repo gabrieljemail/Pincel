@@ -936,6 +936,14 @@ document, generated from the same table as the loader, so it can't drift from wh
 - `attributes` lists every attribute for the elements that aren't definitions, with where it applies.
 - Build the property inspector from it: one section per `group`, a row per attribute, filtered by the selected
   element's tag (`appliesTo`).
+- `states` lists what a rule can depend on (`hover`, `active`, `focus`, and the responsive `compact`, `medium`, `expanded`,
+  `portrait`, `landscape`), and `stateProperties` the properties such a rule can set: together they make a "rules" editor
+  (`hover:compact:background`). `triggers` lists the `events` and `actions` an `on:<event>` attribute takes, for a trigger
+  editor; the designer reads and writes the action text with the grammar in [Triggers](#triggers).
+- Hooks: every `emit(name)` in a layout is a name the program listens for, so a tool can list them (the designer puts them
+  in the C++ header and the web page). To preview triggers, drive the canvas with real pointer input
+  (`pincel_canvas_set_input`) and read `pincel_canvas_take_event` after each frame; a trigger needs a press and a
+  release in *separate* frames to count as a click.
 
 ### Which control for which `type`
 
