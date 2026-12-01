@@ -1503,13 +1503,13 @@ pub unsafe extern "C" fn pincel_element_set_spans(
     element(el).is_some_and(|el| el.set_spans(new_spans))
 }
 
-/// Which span of a rich text element is at canvas pixel (`x`, `y`) as of the last draw, counting from 0 in the order they
-/// were given, or -1 if there is no text there or the element isn't rich text.
+/// The index of the span of a rich text element under the point `(x, y)` (canvas pixels, like `pincel_element_get_rect`),
+/// as of the last draw. Returns -1 if the point isn't on any text, or the element isn't rich text.
 #[no_mangle]
-pub unsafe extern "C" fn pincel_element_get_span_at(el: u64, x: i32, y: i32) -> i32 {
+pub unsafe extern "C" fn pincel_element_span_at(el: u64, x: i32, y: i32) -> i64 {
     element(el)
         .and_then(|el| el.span_at(x, y))
-        .map_or(-1, |span| span as i32)
+        .map_or(-1, |span| span as i64)
 }
 
 // ---- Selection and the clipboard -------------------------------------------------------------

@@ -522,6 +522,9 @@ typedef struct PincelTextSpan {
 PincelElement pincel_element_add_rich_text(PincelElement parent, const PincelTextSpan* spans, size_t count);
 // Returns false, changing nothing, if the element isn't rich text. The same spans as before cost nothing.
 bool pincel_element_set_spans(PincelElement el, const PincelTextSpan* spans, size_t count);
+// The index of the span under the point (x, y), in canvas pixels like pincel_element_get_rect, as of the last draw.
+// Returns -1 if the point isn't on any text, or the element isn't rich text.
+int64_t pincel_element_span_at(PincelElement el, int32_t x, int32_t y);
 
 // ---- Selection and the clipboard ----
 // Character positions (not bytes) in an Input, with the caret at `end`. Clamped to the text.

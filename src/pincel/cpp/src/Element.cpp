@@ -411,6 +411,12 @@ bool Element::SetSpans(const std::vector<TextSpan>& spans) {
 	return pincel_element_set_spans(id, c.data(), c.size());
 }
 
+std::optional<std::size_t> Element::GetSpanAt(int x, int y) const {
+	std::int64_t span = pincel_element_span_at(id, x, y);
+	if (span < 0) return std::nullopt;
+	return static_cast<std::size_t>(span);
+}
+
 // ---- Selection
 
 void Element::Select(std::size_t start, std::size_t end) {

@@ -461,21 +461,6 @@ fn emit_rich(rich: &RichLayout, x: i32, y: i32, text_style: &TextStyle, clip: Op
     }
 }
 
-/// Where each piece of laid-out rich text sits when its top-left is at `(x, y)`, with the span it is from, for finding
-/// the span under the mouse. Rounded the way [`emit_rich`] places the pieces.
-fn rich_hit_rects(rich: &RichLayout, x: i32, y: i32) -> Vec<(Rect, usize)> {
-    let mut hits = Vec::new();
-    for (row, line) in rich.lines.iter().enumerate() {
-        let top = y + row as i32 * rich.line_height;
-        for piece in &line.pieces {
-            let left = x + piece.x.round() as i32;
-            let width = (piece.x + piece.width).round() as i32 - piece.x.round() as i32;
-            hits.push((Rect { x: left, y: top, w: width, h: rich.line_height }, piece.span));
-        }
-    }
-    hits
-}
-
 /// The siblings of a placed element that its anchors can point at, as they were last laid out.
 struct Siblings {
     items: Vec<(String, Rect)>,
@@ -970,7 +955,15 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
         ElementKind::Rich(ref spans) => {
             let rich = layout_rich(spans, &text_style, content_w as f32, fonts);
             emit_rich(&rich, cx, cy, &text_style, view.clip, out);
-            el.rich_hits = rich_hit_rects(&rich, cx, cy);
+            el.span_hits.clear();
+            for (row, line) in rich.lines.iter().enumerate() {
+                let top = cy + row as i32 * rich.line_height;
+                for piece in &line.pieces {
+                    let left = cx + piece.x.round() as i32;
+                    let width = (piece.x + piece.width).round() as i32 - piece.x.round() as i32;
+                    el.span_hits.push((Rect { x: left, y: top, w: width, h: rich.line_height }, piece.span));
+                }
+            }
         }
         ElementKind::Input(ref mut state) => {
             let content = Rect { x: cx, y: cy, w: content_w, h: content_h };
@@ -1588,19 +1581,6 @@ mod tests {
     }
 
     #[test]
-    fn the_span_under_a_point_is_found_after_layout() {
-        let mut fonts = Fonts::new();
-        let mut el = mono_rich(vec![span("ab ", None), span("cd", None)]);
-        run(&mut el, WIDE, &mut fonts);
-        let first = el.rich_hits[0].0;
-        assert_eq!(el.span_at(first.x + 1, first.y + 1), Some(0));
-        let last = el.rich_hits.last().unwrap().0;
-        assert_eq!(el.span_at(last.x + 1, last.y + 1), Some(1));
-        assert_eq!(el.span_at(last.x + last.w + 5, last.y + 1), None, "past the end of the text");
-        assert_eq!(Element::text("t").span_at(0, 0), None, "only a rich element has spans");
-    }
-
-    #[test]
     fn rich_text_wraps_as_one_sentence_and_takes_the_height_of_its_lines() {
         let mut fonts = Fonts::new();
         let metrics = fonts.line_metrics(MONO, 16);
@@ -1656,6 +1636,20 @@ mod tests {
         assert_eq!(el.text_value().as_deref(), Some("plain now"));
         assert!(el.set_spans(vec![span("a", None)]));
         assert!(!Element::text("t").set_spans(vec![]), "only a rich element has spans");
+    }
+
+    #[test]
+    fn the_span_under_a_point_is_found_after_layout() {
+        let mut fonts = Fonts::new();
+        let mut el = mono_rich(vec![span("ab", None), span("cd", None)]);
+        assert_eq!(el.span_at(0, 0), None, "nothing before the first layout");
+        run(&mut el, WIDE, &mut fonts);
+        let r = el.rect;
+        assert_eq!(el.span_at(r.x, r.y), Some(0));
+        assert_eq!(el.span_at(r.x + r.w - 1, r.y + r.h - 1), Some(1));
+        assert_eq!(el.span_at(r.x - 1, r.y), None);
+        assert_eq!(el.span_at(r.x, r.y + r.h), None);
+        assert_eq!(Element::text("t").span_at(0, 0), None);
     }
 
     #[test]

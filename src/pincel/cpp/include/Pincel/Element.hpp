@@ -99,6 +99,11 @@ public:
 	/// same spans as before cost nothing, so it is fine to call every frame.
 	bool SetSpans(const std::vector<TextSpan>& spans);
 
+	/// The index (into the spans last given) of the span of a rich text element under the point (x, y), as of the last
+	/// Canvas::Draw(), in the same logical pixels as GetRect() and the mouse. std::nullopt if the point isn't on any
+	/// text (the gap at the end of a short line, say), or this isn't a rich text element.
+	std::optional<std::size_t> GetSpanAt(int x, int y) const;
+
 	/// Adds an Image as a child from `width * height * 4` bytes of RGBA8 pixels (straight alpha, tightly packed
 	/// rows, row 0 at the top). The pixels are copied. Returns nothing if the size is 0; see Pincel::LastError().
 	///
