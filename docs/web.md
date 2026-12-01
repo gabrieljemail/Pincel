@@ -71,6 +71,9 @@ cargo run --release --example pincel_serve --no-default-features --features serv
 curl -X POST localhost:6767/_pincel/vars -d "score=120"
 ```
 
+Opening any page with `?live` in its address (`http://localhost:6767/?live`) turns live updates on too. The Layout Designer's
+`tools/serve_web.ps1 -Live` starts this server for a layout and opens that address.
+
 ## Resizing
 
 The canvas follows its box. Setting a canvas's size clears it, so `pincel.js` draws the new size in the same step, before the browser

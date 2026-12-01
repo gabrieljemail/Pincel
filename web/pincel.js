@@ -76,7 +76,7 @@ export class Pincel {
     const layout = options.layout ?? canvas.dataset.layout;
     if (layout) await ui.load(layout);
     ui.run();
-    const live = options.live ?? canvas.dataset.live;
+    const live = options.live ?? canvas.dataset.live ?? (new URLSearchParams(location.search).has("live") ? true : undefined);
     if (live !== undefined && live !== false && live !== "false") ui.connect(live === true || live === "" || live === "true" ? "" : live);
     return ui;
   }
