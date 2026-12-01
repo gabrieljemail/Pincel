@@ -17,7 +17,11 @@ fails if the two disagree, so it can be trusted.
 - [Attaching elements: anchors, insets and docking](#attaching-elements-anchors-insets-and-docking)
 - [Opacity, movement and effects](#opacity-movement-and-effects)
 - [States](#states)
+  - [Responsive layouts](#responsive-layouts)
+  - [Triggers](#triggers)
 - [Animation](#animation)
+  - [Transitions](#transitions) and [easings](#transitions)
+  - [Keyframe animations](#keyframe-animations)
 - [Errors](#errors)
 - [Performance](#performance)
 - [Setting things from code](#setting-things-from-code)
@@ -42,11 +46,12 @@ fails if the two disagree, so it can be trusted.
 		<Class name="card" background="#1f2329" cornerRadius="12" padding="16" shadow="0 8 20 0 #00000099"/>
 	</Theme>
 
-	<Stack padding="20" gap="12">
+	<Stack padding="20" gap="12" compact:padding="10">
 		<Stack classes="card" width="260" animation="rise">
 			<Text fontSize="20" fontWeight="bold">Hello, World!</Text>
 			<Text foreground="#8b93a1">This page was made with XML and Pincel.</Text>
-			<Button id="go"><Text>Go</Text></Button>
+			<!-- hover grows it, and a click tells the program (canvas->PollEvent() gets "go") -->
+			<Button id="go" on:hover="set(scale=1.05)" on:leave="set(scale=1)" on:click="emit(go)"><Text>Go</Text></Button>
 			<!-- A badge attached to the card's top-right corner. -->
 			<Stack width="22" height="22" cornerRadius="11" background="#ef4444"
 			       anchor:right="parent.right" anchor:top="parent.top" margin="6"/>
@@ -907,6 +912,20 @@ only make sense together, can't be set in separate calls: set the anchors direct
 
 Animations can be defined from Rust with `anim::define(Arc<Keyframes>)`; the ones in a layout file are defined for you.
 
+Triggers are attributes too, so `card->Set("on:click", "toggle(#drawer); emit(opened)")` adds one at run time (it is checked like
+the file would be). Reading what layouts raise, and the responsive and default-layout calls:
+
+```cpp
+while (auto event = canvas->PollEvent())          // each emit(name): event->name, event->element
+    Handle(event->name, event->element);
+canvas->SetBreakpoints(480, 1024);                  // where compact ends and expanded starts
+canvas->SetDefaultLayout("ui/home.xml");            // then canvas->LoadDefault()
+```
+
+Rust: `canvas.take_events()` / `take_event()`, `canvas.breakpoints = (480, 1024)`, `canvas.set_default_layout(path)` and
+`canvas.load_default_layout()`. C: `pincel_canvas_take_event`, `pincel_canvas_set_breakpoints`,
+`pincel_canvas_set_default_layout`, `pincel_canvas_load_default_layout`.
+
 ## Building a visual editor
 
 The layout format is meant to be edited by a tool. This section collects what a tool needs.
@@ -1054,6 +1073,9 @@ rules into one, and renumbers nothing: what the editor writes is what loads.
 | `translationX` / `translationY` | `translateX` / `translateY` |
 | `elevation` | `shadow` |
 | `ObjectAnimator` | `<Animation>` with `<Keyframe>`s |
+| `values-sw600dp` / `layout-land` resource folders | `compact:` / `medium:` / `expanded:` and `portrait:` / `landscape:` on any property |
+| `OnClickListener` / `android:onClick` | `on:click="emit(name)"`, read with `PollEvent()` |
+| `Switch` / `Spinner` | `<Switch>` / `<Select>` |
 | `minWidth`, `maxWidth` ... | the same |
 
 | CSS | Pincel |
@@ -1072,7 +1094,11 @@ rules into one, and renumbers nothing: what the editor writes is what loads.
 | `animation: pop 0.3s` and `@keyframes` | `animation="pop 0.3s"` and `<Animation>` |
 | `var(--accent)` | `$accent` |
 | `.card { }` | `<Class name="card">` and `classes="card"` |
-| `:hover` | `background:hover` (backgrounds only) |
+| `:hover`, `:active`, `:focus` | `hover:background`, `active:opacity`, `focus:borderColor` (any property in the list under [States](#states)) |
+| `@media (max-width: 600px)` | `compact:` (`compactBelow` moves it); `@media (orientation: portrait)` is `portrait:` |
+| `@media (min-width: 900px)` | `expanded:` (`expandedFrom` moves it) |
+| `onclick`, `addEventListener` | `on:click="emit(name)"`, and `ui.on("name", ...)` in the browser |
+| `transition-timing-function: cubic-bezier(..)`, `steps(n)` | the same, in `transition` and `animation` |
 | `pointer-events: none` | `pointerEvents="none"` |
 
 ## Limits and what is not here yet

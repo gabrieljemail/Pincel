@@ -4,7 +4,7 @@ Pincel (Spanish for 'paintbrush') is a performant retained-mode UI rendering eng
 This project was created to replace Dear ImGui in Volcano Client, my Minecraft client also written in C++.
 
 ## Documentation
-Guides for display scale (DPI/Retina), state styles (`hover:` and friends), fonts and TrueType Collections, cursors and shortcuts, smooth scrolling, and headless testing are in [`docs/`](docs/README.md).
+Guides are in [`docs/`](docs/README.md): [XML layouts](docs/XML.md) (elements, themes, animation, responsive states, triggers and hooks, and a reference of every attribute), [Pincel in the browser](docs/web.md) (WebAssembly), display scale (DPI/Retina), state styles (`hover:` and friends), fonts and TrueType Collections, cursors and shortcuts, smooth scrolling, and headless testing. The [Pincel Layout Designer](../Pincel-LayoutApp) is a visual editor for the XML.
 
 ## How does it work?
 First, there are three concepts you'll need to understand:
@@ -23,7 +23,6 @@ Pincel provides the following built-in Elements:
 - `Stack`: A container that organizes its children in order, either vertically or horizontally (`Row` and `Column` in XML).
 - `Button`: A clickable container, such as a button that sends you to another page. It looks like a button already (rounded, lighter under the cursor, darker while pressed), and you read clicks with `WasClicked()`.
 - `Input`: An interactable element that allows users to type text or numbers in one or more lines.
-
 - `Switch`: A pill that toggles between ON and OFF when clicked, sliding its knob across.
 - `Select`: Shows the picked option, and opens to show all of them when clicked. Its choices are `Option` elements.
 
