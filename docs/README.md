@@ -7,6 +7,7 @@ pages document the desktop-application features added on top of the core.
 | --- | --- |
 | [XML layouts](XML.md) | Describe a whole UI in a file: themes, variables, anchors and docking, opacity, animations, shadows, gradients, states, and what a visual editor needs |
 | [Web (WebAssembly)](web.md) | Build Pincel for the browser: `pincel.wasm`, the `pincel.js` loader, an HTML page, and the hooks a page can listen to |
+| [CodeHS (via jsDelivr)](codehs.md) | Load Pincel from a GitHub release through jsDelivr and drive it from a CodeHS program (not yet verified in CodeHS) |
 | [Components](components.md) | A library of ready-made components after JiniesLuna (buttons, chips, cards, lists, fields, navigation, feedback, dialogs and sheets...), light and dark themes, and the showcase page that shows them all |
 | [Web server](server.md) | The optional Rust server: static folders, live variable updates over Server-Sent Events, proxying other web apps (the Volcano Companion), your own handlers |
 | [Display scale](scale.md) | DPI and Retina support: logical vs. physical pixels, fractional scales, integer snapping, pixel fonts |
