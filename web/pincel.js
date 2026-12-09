@@ -783,16 +783,20 @@ export class Pincel {
       const step = fling.v * dt; // CSS pixels this frame, with the sign the finger had
       fling.v *= Math.exp(-dt / FLING_TIME);
       w.pincel_web_wheel(0, step / SCROLL_STEP);
-      if (Math.abs(fling.v) < FLING_MIN) return stopFling();
+      if (Math.abs(fling.v) < FLING_MIN) { stopFling(); w.pincel_web_mouse(NaN, NaN, 0); return; } // Nothing stays hovered.
       fling.id = requestAnimationFrame(coast);
     };
     const offs = [
       on(c, "pointermove", (e) => {
         if (touch && e.pointerType === "touch" && e.buttons) {
           if (!touch.dragging && Math.hypot(e.clientX - touch.x0, e.clientY - touch.y0) < DRAG_SLOP) return;
+          // A drag cancels the press, so it can't click what it started on: the content moves under the finger, and a
+          // release there would land on the same button. The pointer stays on the canvas (the engine only scrolls for a
+          // wheel over it), with no button held.
           touch.dragging = true;
+          touch.pressed = false;
           const [x, y] = at(e);
-          w.pincel_web_mouse(x, y, 1);
+          w.pincel_web_mouse(x, y, 0);
           // A finger moving up (negative) scrolls the content down, which is what a negative wheel does.
           const dy = e.clientY - (touch.cy ?? touch.y0);
           w.pincel_web_wheel(0, dy / SCROLL_STEP);
@@ -813,12 +817,14 @@ export class Pincel {
           w.pincel_web_mouse(x, y, buttons(e) || 1);
           return;
         }
-        const mine = { id: e.pointerId, x, y, x0: e.clientX, y0: e.clientY, dragging: false, pressed: false, lifted: false, samples: [] };
+        const mine = { id: e.pointerId, x, y, x0: e.clientX, y0: e.clientY, dragging: false, pressed: false, lifted: false, cancelled: false, samples: [] };
         touch = mine;
         stopFling(); // A new touch stops a fling, as on Android.
         w.pincel_web_mouse(x, y, 0); // Where the finger is, first.
+        // The press comes one frame later, even if the finger has already lifted: a quick tap still clicks. Only a drag
+        // or a cancelled touch doesn't press.
         requestAnimationFrame(() => {
-          if (touch !== mine || mine.lifted) return;
+          if (mine.dragging || mine.cancelled) return;
           w.pincel_web_mouse(mine.x, mine.y, 1);
           mine.pressed = true;
         });
@@ -840,6 +846,10 @@ export class Pincel {
             const v = (last.y - first.y) / Math.max(0.001, (last.t - first.t) / 1000);
             if (Math.abs(v) >= FLING_MIN) { fling = { v, last: performance.now(), id: 0 }; fling.id = requestAnimationFrame(coast); }
           }
+          // The press was cancelled when the drag began, so lifting it clicks nothing. A fling keeps the pointer on the
+          // canvas (it scrolls with the wheel) and clears it when it stops; otherwise clear it now.
+          if (!fling) w.pincel_web_mouse(NaN, NaN, 0);
+          return;
         }
         if (mine.pressed) {
           w.pincel_web_mouse(x, y, 0);
@@ -849,7 +859,7 @@ export class Pincel {
           requestAnimationFrame(() => requestAnimationFrame(() => w.pincel_web_mouse(x, y, 0)));
         }
       }),
-      on(c, "pointercancel", (e) => { if (e.pointerType === "touch") { touch = null; w.pincel_web_mouse(NaN, NaN, 0); } }),
+      on(c, "pointercancel", (e) => { if (e.pointerType === "touch") { if (touch) touch.cancelled = true; touch = null; w.pincel_web_mouse(NaN, NaN, 0); } }),
       on(c, "pointerleave", (e) => { if (!e.buttons && e.pointerType !== "touch") w.pincel_web_mouse(NaN, NaN, 0); }),
       on(c, "contextmenu", (e) => e.preventDefault()),
       on(c, "click", () => { if (this.flags & FLAG_KEYBOARD) kbd.focus({ preventScroll: true }); }),
