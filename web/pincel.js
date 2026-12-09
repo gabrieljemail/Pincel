@@ -330,7 +330,8 @@ export class Pincel {
     this.initialVars = null;
     this.w.pincel_web_init(canvas.width || 300, canvas.height || 150, 1);
     // A presenter that can draw tiles gets them: the engine then draws only what is on screen, and scrolls move tiles.
-    this.tiled = !!this.gl?.drawTiles;
+    // `?notiles` in the page's address turns tiling off, to compare the two paths.
+    this.tiled = !!this.gl?.drawTiles && !new URLSearchParams(location.search).has("notiles");
     if (this.tiled) this.w.pincel_web_set_tiled(true);
     this.resize();
     this.bind();
