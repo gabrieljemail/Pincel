@@ -38,9 +38,6 @@ struct TileKey {
     height: u32,
     background: Color,
     fonts: u64,
-    /// The drawing commands the tiles were drawn from. Compared outright, so a colour that animates or a hover that
-    /// changes a fill, with no new layout, still drops the tiles that show it.
-    cmds: Vec<DrawCmd>,
 }
 
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
@@ -139,6 +136,8 @@ pub struct Canvas {
     laid_out_revision: Option<u64>,
     /// The rendered tiles of the page's content (see [`Canvas::visible_tiles`]), and what they were rendered for.
     tile_key: Option<TileKey>,
+    /// The drawing commands the tiles were drawn from. A change to them drops only the tiles the changed commands reach.
+    tile_cmds: Vec<DrawCmd>,
     tiles: Vec<Option<Texture>>,
     /// How many tiles have been rendered in all, so a host can tell a tile was reused.
     pub tile_renders: u64,
@@ -232,6 +231,7 @@ impl Canvas {
             paints: 0,
             laid_out_revision: None,
             tile_key: None,
+            tile_cmds: Vec::new(),
             tiles: Vec::new(),
             tile_renders: 0,
             tile_gen: Vec::new(),
@@ -619,23 +619,37 @@ impl Canvas {
         if !fixed.is_empty() {
             return 0..0;
         }
-        let same = self.tile_key.as_ref().is_some_and(|k| {
-            k.width == self.width
-                && k.height == self.height
-                && k.background == self.background
-                && k.fonts == crate::font::library_revision()
-                && k.cmds == *cmds
+        let basics_same = self.tile_key.as_ref().is_some_and(|k| {
+            k.width == self.width && k.height == self.height && k.background == self.background && k.fonts == crate::font::library_revision()
         });
-        if !same {
+        if !basics_same {
             self.tiles.clear();
             self.tile_gen.clear();
-            self.tile_key = Some(TileKey {
-                width: self.width,
-                height: self.height,
-                background: self.background,
-                fonts: crate::font::library_revision(),
-                cmds: cmds.clone(),
-            });
+            self.tile_key = Some(TileKey { width: self.width, height: self.height, background: self.background, fonts: crate::font::library_revision() });
+            self.tile_cmds.clone_from(cmds);
+        } else if self.tile_cmds != *cmds {
+            // A colour that fades, or a hover that changes a fill, changes a few commands, not the page. Only the tiles
+            // those commands reach are drawn again; the rest are kept. A command that moved or was inserted changes
+            // everything after it, which is what its old and new bounds cover too.
+            let mut changed = Vec::new();
+            for i in 0..cmds.len().max(self.tile_cmds.len()) {
+                let (now, before) = (cmds.get(i), self.tile_cmds.get(i));
+                if now == before {
+                    continue;
+                }
+                for cmd in now.into_iter().chain(before) {
+                    changed.push(cmd_bounds(cmd, 0, &mut self.fonts));
+                }
+            }
+            for (index, tile) in self.tiles.iter_mut().enumerate() {
+                let top = index as i64 * i64::from(TILE_HEIGHT);
+                let bottom = top + i64::from(TILE_HEIGHT);
+                let reached = changed.iter().any(|r| r.w > 0 && r.h > 0 && i64::from(r.y) < bottom && i64::from(r.y + r.h) > top);
+                if reached {
+                    *tile = None;
+                }
+            }
+            self.tile_cmds.clone_from(cmds);
         }
         let content = if self.uses_scaled { (self.content_height as f32 * self.effective_scale()).ceil() as u32 } else { self.content_height.max(0) as u32 };
         let top = self.painted_scroll.max(0) as u32;
@@ -3010,6 +3024,45 @@ mod tests {
             out.extend(rects_of(child));
         }
         out
+    }
+
+    #[test]
+    fn a_colour_change_redraws_only_the_tiles_it_reaches_and_each_tile_stays_exact() {
+        let mut c = Canvas::new();
+        c.width = 995;
+        c.height = 1625;
+        c.scale = 2.625;
+        c.tiled = true;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.draw();
+        let visible = c.visible_tiles();
+        assert!(visible.len() >= 4, "the phone shows several tiles");
+        let before: Vec<u64> = visible.clone().map(|i| c.tile_generation(i)).collect();
+        // Recolour one box that sits in the second visible tile, and nothing else.
+        let tile_h = i64::from(TILE_HEIGHT);
+        let target = visible.start + 1;
+        let (lo, hi) = (i64::from(target) * tile_h, (i64::from(target) + 1) * tile_h);
+        // At this scale the canvas draws from the physical list, so that is the one to change.
+        let drawn = if c.uses_scaled { &mut c.scaled_cmds } else { &mut c.cmds };
+        let idx = drawn.iter().position(|cmd| matches!(cmd, DrawCmd::Box { rect, background, .. }
+            if background.a > 0.0 && i64::from(rect.y) >= lo && i64::from(rect.y + rect.h) <= hi && rect.h < TILE_HEIGHT as i32))
+            .expect("a box inside that tile");
+        if let DrawCmd::Box { background, .. } = &mut drawn[idx] {
+            *background = Color { r: 9, g: 200, b: 40, a: 1.0 };
+        }
+        c.draw();
+        c.visible_tiles();
+        for (k, i) in visible.clone().enumerate() {
+            let changed = c.tile_generation(i) != before[k];
+            let (tlo, thi) = (i64::from(i) * tile_h, (i64::from(i) + 1) * tile_h);
+            let reached = matches!(&c.scaled_cmds[idx], DrawCmd::Box { rect, .. } if i64::from(rect.y) < thi && i64::from(rect.y + rect.h) > tlo);
+            assert_eq!(changed, reached, "tile {i}: redrawn only when the recoloured box reaches it");
+            // Whatever was kept or drawn again is the same as a fresh render of that tile.
+            let fresh = c.render_content_tile(i, TILE_HEIGHT);
+            assert!(c.tile(i).unwrap().data == fresh.data, "tile {i} matches a fresh render");
+        }
+        assert!(visible.clone().any(|i| c.tile_generation(i) != 0), "something was drawn");
     }
 
     #[test]
