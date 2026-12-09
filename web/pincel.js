@@ -55,6 +55,59 @@ const dirOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/"
 const joinPath = (dir, path) => normalize(dir ? dir + "/" + path : path);
 const isPlain = (src) => src && !src.includes("$") && !/^([a-z][a-z0-9+.-]+:|\/)/i.test(src);
 
+/** Presents RGBA pixels with WebGL2 through a texture and one full-screen triangle. Null when there is no WebGL2. */
+function createPresenter(canvas) {
+  const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: false, antialias: false });
+  if (!gl) return null;
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  };
+  const program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, `#version 300 es
+    out vec2 uv;
+    void main() {
+      vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
+      uv = p * 0.5 + 0.5;
+      gl_Position = vec4(p, 0.0, 1.0);
+    }`));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, `#version 300 es
+    precision mediump float;
+    uniform sampler2D tex;
+    in vec2 uv;
+    out vec4 color;
+    void main() { color = texture(tex, vec2(uv.x, 1.0 - uv.y)); }`));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  let allocated = "";
+  return {
+    draw(width, height, pixels) {
+      if (canvas.width !== width || canvas.height !== height) return;
+      gl.viewport(0, 0, width, height);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      // Reallocate only when the size changes; the rest of the time the pixels are overwritten in place.
+      if (allocated !== `${width}x${height}`) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        allocated = `${width}x${height}`;
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      }
+      gl.useProgram(program);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+  };
+}
+
 export class Pincel {
   /**
    * Starts Pincel in `canvas`. Options:
@@ -85,7 +138,9 @@ export class Pincel {
     this.canvas = canvas;
     this.w = wasm;
     this.fit = fit;
-    this.ctx = canvas.getContext("2d");
+    // WebGL2 presents the engine's pixels as a texture, straight from the wasm memory; the 2D canvas is the fallback.
+    this.gl = createPresenter(canvas);
+    this.ctx = this.gl ? null : canvas.getContext("2d");
     this.listeners = new Map();
     this.buttons = 0;
     this.modifiers = 0;
@@ -323,6 +378,12 @@ export class Pincel {
   paint() {
     const w = this.w;
     const width = w.pincel_web_width(), height = w.pincel_web_height();
+    if (this.gl) {
+      const pixels = new Uint8Array(w.memory.buffer, w.pincel_web_pixels(), width * height * 4);
+      this.gl.draw(width, height, pixels);
+      this.image = { width, height };
+      return;
+    }
     const pixels = new Uint8ClampedArray(w.memory.buffer, w.pincel_web_pixels(), width * height * 4);
     if (!this.image || this.image.width !== width || this.image.height !== height) {
       this.image = new ImageData(width, height);
