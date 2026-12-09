@@ -28,6 +28,21 @@ fn is_notches(wheel: f32) -> bool {
     wheel != 0.0 && (wheel - wheel.round()).abs() < 0.01
 }
 
+/// The height of a tile of the page's content, in pixels.
+pub const TILE_HEIGHT: u32 = 256;
+
+/// What the tiles were rendered for. Any change to it drops them all.
+#[derive(Clone, Debug, PartialEq)]
+struct TileKey {
+    width: u32,
+    height: u32,
+    background: Color,
+    fonts: u64,
+    /// The drawing commands the tiles were drawn from. Compared outright, so a colour that animates or a hover that
+    /// changes a fill, with no new layout, still drops the tiles that show it.
+    cmds: Vec<DrawCmd>,
+}
+
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
 ///
 /// Each frame, the host gives the canvas its input (the fields of [`Canvas::input`]) and calls either
@@ -122,6 +137,18 @@ pub struct Canvas {
     // so it is redone only when the tree changed (see `dirty`) or the width did, and moving the content for
     // scrolling is just a shift of the cached rects and commands. The texture is redrawn only when it would differ.
     laid_out_revision: Option<u64>,
+    /// The rendered tiles of the page's content (see [`Canvas::visible_tiles`]), and what they were rendered for.
+    tile_key: Option<TileKey>,
+    tiles: Vec<Option<Texture>>,
+    /// How many tiles have been rendered in all, so a host can tell a tile was reused.
+    pub tile_renders: u64,
+    /// The generation each tile was rendered in (`tile_renders` then), so a host can tell it changed.
+    tile_gen: Vec<u64>,
+    /// When set, the host composites the tiles itself: `draw` then renders only the tiles on screen, and not the whole
+    /// page. The texture is then not the picture; see [`Canvas::visible`].
+    pub tiled: bool,
+    /// The tiles the viewport shows at the last draw (empty when tiling doesn't apply).
+    visible: std::ops::Range<u32>,
     laid_out_width: u32,
     laid_out_height: u32,
     laid_out_scale: f32,
@@ -204,6 +231,12 @@ impl Canvas {
             layouts: 0,
             paints: 0,
             laid_out_revision: None,
+            tile_key: None,
+            tiles: Vec::new(),
+            tile_renders: 0,
+            tile_gen: Vec::new(),
+            tiled: false,
+            visible: 0..0,
             laid_out_width: 0,
             laid_out_height: 0,
             laid_out_scale: 1.0,
@@ -575,6 +608,68 @@ impl Canvas {
     /// only when needed: layout when the tree or the width changed, and rasterizing when the result would look
     /// different (it was laid out again, scrolled, or resized). A call where nothing changed costs almost nothing,
     /// and `version` stays the same, so the host can skip uploading.
+    /// The tiles of the page's content that the viewport shows at the page's current scroll, plus one more on each side,
+    /// rendering the ones not already rendered. Tiles stay until the layout, size, background or fonts change, so a
+    /// scroll only renders the tiles it newly reveals. Empty when tiling doesn't apply (a page with fixed parts, or a
+    /// canvas at a scale other than 1), in which case the whole page is drawn as before.
+    pub fn visible_tiles(&mut self) -> std::ops::Range<u32> {
+        if self.effective_scale() != 1.0 || self.uses_scaled || !self.fixed_cmds.is_empty() {
+            return 0..0;
+        }
+        let same = self.tile_key.as_ref().is_some_and(|k| {
+            k.width == self.width
+                && k.height == self.height
+                && k.background == self.background
+                && k.fonts == crate::font::library_revision()
+                && k.cmds == self.cmds
+        });
+        if !same {
+            self.tiles.clear();
+            self.tile_gen.clear();
+            self.tile_key = Some(TileKey {
+                width: self.width,
+                height: self.height,
+                background: self.background,
+                fonts: crate::font::library_revision(),
+                cmds: self.cmds.clone(),
+            });
+        }
+        let content = self.content_height.max(0) as u32;
+        let top = self.painted_scroll.max(0) as u32;
+        let first = (top / TILE_HEIGHT).saturating_sub(1);
+        let last = (((top + self.height) / TILE_HEIGHT) + 2).min(content.div_ceil(TILE_HEIGHT));
+        for index in first..last {
+            if self.tiles.len() <= index as usize {
+                self.tiles.resize_with(index as usize + 1, || None);
+            }
+            if self.tiles[index as usize].is_none() {
+                let tile = self.render_content_tile(index, TILE_HEIGHT);
+                self.tiles[index as usize] = Some(tile);
+                self.tile_renders += 1;
+                if self.tile_gen.len() <= index as usize {
+                    self.tile_gen.resize(index as usize + 1, 0);
+                }
+                self.tile_gen[index as usize] = self.tile_renders;
+            }
+        }
+        first..last
+    }
+
+    /// The generation of a tile: it changes every time the tile is rendered again.
+    pub fn tile_generation(&self, index: u32) -> u64 {
+        self.tile_gen.get(index as usize).copied().unwrap_or(0)
+    }
+
+    /// The tiles the viewport shows at the last draw, when the canvas is tiled.
+    pub fn visible(&self) -> std::ops::Range<u32> {
+        self.visible.clone()
+    }
+
+    /// A tile rendered by [`Canvas::visible_tiles`], if it is still there.
+    pub fn tile(&self, index: u32) -> Option<&Texture> {
+        self.tiles.get(index as usize).and_then(Option::as_ref)
+    }
+
     /// Draws one tile of the page's content: the rows `index * tile_h ..` of everything that scrolls, as they are when
     /// the page is not scrolled at all, into a texture `tile_h` rows tall. The fixed parts are not in it. This is the
     /// building block of a tiled layer: a scroll then moves tiles instead of drawing the whole page again.
@@ -599,6 +694,16 @@ impl Canvas {
     pub fn draw(&mut self) -> &Texture {
         let laid_out = self.prepare_draw();
         let scroll = self.paint_scroll();
+        if self.tiled {
+            self.painted_scroll = scroll;
+            self.visible = self.visible_tiles();
+            if !self.visible.is_empty() {
+                // The texture is not the picture now, so the next full draw starts from nothing.
+                self.paints = 0;
+                return &self.texture;
+            }
+        }
+        self.visible = 0..0;
         let scale = self.effective_scale();
         let size = (self.width, self.height);
         let fonts_revision = crate::font::library_revision();
@@ -2880,6 +2985,63 @@ mod tests {
             out.extend(rects_of(child));
         }
         out
+    }
+
+    #[test]
+    fn scrolling_reuses_tiles_and_each_cached_tile_is_a_fresh_render() {
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.draw();
+        let first = c.visible_tiles();
+        assert!(!first.is_empty());
+        let renders = c.tile_renders;
+        assert_eq!(renders, u64::from(first.end - first.start), "every visible tile is rendered once");
+        // Scroll a little: the tiles that were already there are reused, and only the newly revealed ones are rendered.
+        for i in 0..6 {
+            c.input.mouse.x = 200.0;
+            c.input.mouse.y = 500.0;
+            c.input.mouse.scroll_y = -1.0;
+            c.set_time(0.1 * f64::from(i + 1));
+            c.draw();
+            c.visible_tiles();
+        }
+        let scrolled = c.painted_scroll;
+        assert!(scrolled > 0, "the page scrolled");
+        let range = c.visible_tiles();
+        let fresh = c.tile_renders - renders;
+        assert!(fresh < u64::from(range.end - range.start) + 10, "scrolling rendered {fresh} tiles");
+        // Every tile in the cache is what a fresh render of that tile gives.
+        for index in range.clone() {
+            let cached = c.tile(index).expect("in range").data.clone();
+            let fresh_tile = c.render_content_tile(index, TILE_HEIGHT).data;
+            assert!(cached == fresh_tile, "tile {index} differs from a fresh render");
+        }
+        // A new size drops them all.
+        c.width = 300;
+        c.draw();
+        c.visible_tiles();
+        assert!(c.tile(first.start).map_or(true, |t| t.width == 300));
+    }
+
+    #[test]
+    fn a_tiled_draw_renders_only_the_viewport_and_turning_it_off_gives_the_whole_page_back() {
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.draw();
+        let whole = c.draw().data.clone();
+        c.tiled = true;
+        c.draw();
+        let visible = c.visible();
+        assert!(!visible.is_empty());
+        assert!(u64::from(visible.end - visible.start) < u64::from(c.content_height as u32 / TILE_HEIGHT) + 1);
+        c.tiled = false;
+        assert!(c.draw().data == whole, "the whole page is the same as before tiling");
     }
 
     #[test]

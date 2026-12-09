@@ -421,3 +421,38 @@ pub unsafe extern "C" fn pincel_web_set_variant(name: *const u8, name_len: usize
         false,
     )
 }
+
+/// Whether the host composites the page's content itself, from tiles (see `pincel_web_tile_ptr`). Set it before the
+/// first frame, and only when the host can draw the tiles; a page the tiles don't apply to is drawn whole as before.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_tiled(tiled: bool) {
+    with(|w| w.canvas.tiled = tiled, ());
+}
+
+/// The first tile the viewport shows at the last frame, and the tile after the last one.
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_first() -> u32 {
+    with(|w| w.canvas.visible().start, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_end() -> u32 {
+    with(|w| w.canvas.visible().end, 0)
+}
+
+/// The pixels of a tile: `TILE_HEIGHT` rows of the canvas's width, straight RGBA, row 0 at the top of the tile.
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_ptr(index: u32) -> *const u8 {
+    with(|w| w.canvas.tile(index).map_or(std::ptr::null(), |t| t.data.as_ptr()), std::ptr::null())
+}
+
+/// Changes every time a tile is rendered again, so a host re-uploads only the tiles whose number changed.
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_generation(index: u32) -> u64 {
+    with(|w| w.canvas.tile_generation(index), 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_height() -> u32 {
+    crate::canvas::TILE_HEIGHT
+}
