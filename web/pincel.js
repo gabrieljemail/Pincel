@@ -99,10 +99,97 @@ async function createWebGPUPresenter(canvas) {
     fragment: { module, entryPoint: "fs", targets: [{ format }] },
     primitive: { topology: "triangle-list" },
   });
+  // Tiles: each is a textured rectangle placed by a uniform, drawn as a strip of four corners.
+  const tileModule = device.createShaderModule({
+    code: `
+      struct U { rect: vec4f, top: vec4f };
+      @group(0) @binding(0) var tex: texture_2d<f32>;
+      @group(0) @binding(1) var<uniform> u: U;
+      struct VOut { @builtin(position) pos: vec4f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+        let cx = f32(i & 1u);
+        let cy = f32((i >> 1u) & 1u);
+        var o: VOut;
+        o.pos = vec4f(mix(u.rect.x, u.rect.z, cx), mix(u.rect.y, u.rect.w, cy), 0.0, 1.0);
+        return o;
+      }
+      @fragment fn fs(v: VOut) -> @location(0) vec4f {
+        let c = textureLoad(tex, vec2i(i32(v.pos.x), i32(v.pos.y - u.top.x)), 0);
+        return vec4f(c.rgb * c.a, c.a);
+      }`,
+  });
+  const tilePipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: tileModule, entryPoint: "vs" },
+    fragment: { module: tileModule, entryPoint: "fs", targets: [{ format }] },
+    primitive: { topology: "triangle-strip" },
+  });
+  // The tiles on the GPU, by number: their texture, the generation uploaded, the size, and their placement.
+  const tiles = new Map();
+
   let texture = null, bind = null, size = "";
   return {
     backend: "webgpu",
     timing,
+    /**
+     * Draws the tiles the engine shows, at the engine's scroll. Returns false when there are none to draw (the engine then
+     * drew the whole page, which `draw` shows).
+     */
+    drawTiles(wasm, width, height) {
+      const first = wasm.pincel_web_tile_first(), end = wasm.pincel_web_tile_end();
+      if (end <= first || canvas.width !== width || canvas.height !== height) return false;
+      const tileH = wasm.pincel_web_tile_height();
+      const scroll = wasm.pincel_web_tile_scroll();
+      for (const [index, tile] of tiles) {
+        if (index < first || index >= end || tile.width !== width) {
+          tile.texture.destroy();
+          tile.placement.destroy();
+          tiles.delete(index);
+        }
+      }
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        timestampWrites: stamps ? { querySet: stamps, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined,
+      });
+      pass.setPipeline(tilePipeline);
+      for (let index = first; index < end; index++) {
+        let tile = tiles.get(index);
+        if (!tile) {
+          const texture = device.createTexture({ size: [width, tileH], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+          // One placement per tile: the writes below are queued in order, so a shared buffer would give every tile the last one's place.
+          const placement = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          tile = { texture, width, gen: -1, placement, bind: null };
+          tile.bind = device.createBindGroup({
+            layout: tilePipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: placement } }],
+          });
+          tiles.set(index, tile);
+        }
+        const gen = wasm.pincel_web_tile_generation(index);
+        if (tile.gen !== gen) {
+          const ptr = wasm.pincel_web_tile_ptr(index);
+          if (ptr) {
+            const pixels = new Uint8Array(wasm.memory.buffer, ptr, width * tileH * 4);
+            device.queue.writeTexture({ texture: tile.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: tileH }, [width, tileH]);
+          }
+          tile.gen = gen;
+        }
+        // Where the tile sits on screen: its top row, and its edges in clip space (y runs up, rows run down).
+        const top = index * tileH - scroll;
+        const y0 = 1 - (2 * top) / height, y1 = 1 - (2 * (top + tileH)) / height;
+        device.queue.writeBuffer(tile.placement, 0, new Float32Array([-1, y0, 1, y1, top, 0, 0, 0]));
+        pass.setBindGroup(0, tile.bind);
+        pass.draw(4);
+      }
+      pass.end();
+      if (stamps && readback.mapState === "unmapped") {
+        encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);
+        encoder.copyBufferToBuffer(resolve, 0, readback, 0, 16);
+      }
+      device.queue.submit([encoder.finish()]);
+      return true;
+    },
     draw(width, height, pixels) {
       if (canvas.width !== width || canvas.height !== height) return;
       const t0 = performance.now();
@@ -230,6 +317,7 @@ export class Pincel {
     this.gl = presenter ?? createPresenter(canvas);
     this.ctx = this.gl ? null : canvas.getContext("2d");
     canvas.dataset.backend = this.gl ? (this.gl.backend ?? "webgl2") : "2d";
+    // A presenter that can draw tiles gets them: the engine then draws only what is on screen, and scrolls move tiles.
     this.listeners = new Map();
     this.buttons = 0;
     this.modifiers = 0;
@@ -241,6 +329,9 @@ export class Pincel {
     this.layout = null;
     this.initialVars = null;
     this.w.pincel_web_init(canvas.width || 300, canvas.height || 150, 1);
+    // A presenter that can draw tiles gets them: the engine then draws only what is on screen, and scrolls move tiles.
+    this.tiled = !!this.gl?.drawTiles;
+    if (this.tiled) this.w.pincel_web_set_tiled(true);
     this.resize();
     this.bind();
   }
@@ -437,7 +528,8 @@ export class Pincel {
     this.flags = this.w.pincel_web_frame(seconds);
     const t1 = performance.now();
     const w = this.w;
-    if (this.flags & FLAG_CHANGED || !this.image) this.paint();
+    // Tiles are placed at the scroll every frame, so a tiled page is presented every frame.
+    if (this.tiled || this.flags & FLAG_CHANGED || !this.image) this.paint();
     this.countFrame(t1 - t0, performance.now() - t1);
     this.canvas.style.cursor = CURSORS[w.pincel_web_cursor()] ?? "default";
     if (!(this.flags & FLAG_KEYBOARD) && document.activeElement === this.kbd) this.kbd.blur();
@@ -485,6 +577,10 @@ export class Pincel {
   paint() {
     const w = this.w;
     const width = w.pincel_web_width(), height = w.pincel_web_height();
+    if (this.tiled && this.gl.drawTiles(w, width, height)) {
+      this.image = { width, height };
+      return;
+    }
     if (this.gl) {
       const pixels = new Uint8Array(w.memory.buffer, w.pincel_web_pixels(), width * height * 4);
       this.gl.draw(width, height, pixels);
