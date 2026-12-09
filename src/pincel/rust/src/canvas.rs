@@ -589,6 +589,13 @@ impl Canvas {
         tile
     }
 
+    /// Draws as [`Canvas::draw`] does, and says whether the picture changed.
+    pub fn draw_changed(&mut self) -> bool {
+        let before = self.version;
+        self.draw();
+        self.version != before
+    }
+
     pub fn draw(&mut self) -> &Texture {
         let laid_out = self.prepare_draw();
         let scroll = self.paint_scroll();

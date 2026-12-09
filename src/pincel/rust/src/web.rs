@@ -202,11 +202,12 @@ pub extern "C" fn pincel_web_frame(seconds: f64) -> u32 {
             c.input.set_mouse(w.mouse.0, w.mouse.1, w.buttons, std::mem::take(&mut w.scroll.0), std::mem::take(&mut w.scroll.1));
             c.input.set_keyboard(std::mem::take(&mut w.keys), std::mem::take(&mut w.text), w.modifiers);
             let (version, dirty) = {
-                let texture = c.draw();
                 // The picture is converted only when it changed (or its size did): converting every frame, even an idle
                 // one, costs more than the drawing a static page needs.
+                let drawn = c.draw_changed();
+                let texture = c.draw();
                 let changed_all = w.pixels.len() != texture.data.len();
-                if changed_all || c.version != w.version {
+                if changed_all || drawn {
                     w.pixels = if changed_all { straight_rgba(texture) } else { straight_rgba_into(texture, std::mem::take(&mut w.pixels)) };
                 }
                 (c.version, c.dirty)
