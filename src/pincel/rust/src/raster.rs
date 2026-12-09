@@ -311,7 +311,7 @@ impl Texture {
     /// Draws one subpixel glyph whose top-left pixel is at (`left`, `top`), only inside `area`.
     fn blit_lcd_glyph(&mut self, fonts: &Fonts, glyph: &LcdGlyph, left: i32, top: i32, color: Color, area: Rect) {
         let (min_x, min_y, max_x, max_y) = (area.x, area.y, area.x + area.w, area.y + area.h);
-        let atlas_width = fonts.lcd_atlas.width as usize;
+        let atlas_width = fonts.atlas.width as usize;
 
         for row in 0..glyph.height as i32 {
             let py = top + row;
@@ -324,7 +324,7 @@ impl Texture {
                     continue;
                 }
                 let i = (glyph.y as usize + row as usize) * atlas_width + glyph.x as usize + col as usize * 3;
-                let bytes = &fonts.lcd_atlas.data[i..i + 3];
+                let bytes = &fonts.atlas.data[i..i + 3];
                 if bytes != [0, 0, 0] {
                     let coverage = [bytes[0], bytes[1], bytes[2]].map(|c| f32::from(c) / 255.0);
                     blend_lcd(self.pixel_mut(px, py), color, coverage);

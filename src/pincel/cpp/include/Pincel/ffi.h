@@ -21,7 +21,7 @@ extern "C" {
 // headers. It goes up whenever any of that changes in a way that code built against the old headers can't use. The
 // library (pincel.dll) has the version it was built with, and Pincel::Init() (or pincel_init_checked) refuses to start if
 // that isn't the version of the headers the program was built with, which catches a DLL that wasn't rebuilt to match.
-#define PINCEL_ABI_VERSION 13u
+#define PINCEL_ABI_VERSION 14u
 
 uint32_t pincel_abi_version(void);
 // Like pincel_init, but first checks `header_version` (pass PINCEL_ABI_VERSION) against the library's. Returns false,
@@ -144,9 +144,13 @@ typedef struct PincelDrawCmd {
 
 // One positioned glyph from the font atlas. The destination rect is in canvas pixels; the atlas rect is in
 // coverage-map pixels. Color comes from the text command that owns the glyph range.
+// `flags` has PINCEL_GLYPH_SUBPIXEL for per-channel coverage: then the atlas holds three bytes per pixel (red, green,
+// blue), so the atlas rect is 3 * atlas_width bytes wide. Ordinary glyphs have 0.
+#define PINCEL_GLYPH_SUBPIXEL 1u
 typedef struct PincelGlyphQuad {
 	int32_t x, y, w, h;
 	uint32_t atlas_x, atlas_y, atlas_width, atlas_height;
+	uint32_t flags;
 } PincelGlyphQuad;
 
 // A view of the canvas's glyph atlas. `data` is owned by the canvas and valid until the next draw call.
@@ -201,6 +205,8 @@ void pincel_canvas_set_scale(PincelCanvas* canvas, float scale);
 // The scale actually drawn at: the set one, rounded down to a whole number if snapping is on.
 float pincel_canvas_get_scale(const PincelCanvas* canvas);
 void pincel_canvas_set_snap_scale(PincelCanvas* canvas, bool snap);
+// Draws text with per-channel (subpixel) coverage where the background is opaque. Off by default.
+void pincel_canvas_set_subpixel_text(PincelCanvas* canvas, bool subpixel);
 void pincel_canvas_get_logical_size(const PincelCanvas* canvas, int32_t* width, int32_t* height);
 // The text color that elements inherit when nothing between them and the canvas sets one.
 void pincel_canvas_set_foreground(PincelCanvas* canvas, PincelColor color);

@@ -3,9 +3,9 @@ use std::path::Path;
 
 use crate::clipboard::Clipboard;
 use crate::dirty;
-use crate::draw_cmd::{text_px, DrawCmd, DrawCmdFfi, DrawCmdFontAtlas, DrawCmdGlyphQuad, Rect};
+use crate::draw_cmd::{text_px, DrawCmd, DrawCmdFfi, DrawCmdFontAtlas, DrawCmdGlyphQuad, Rect, DRAW_GLYPH_SUBPIXEL};
 use crate::element::{Element, ElementKind, Orientation};
-use crate::font::{glyph_origin, FontKey, Fonts};
+use crate::font::{glyph_box_origin, glyph_origin, FontKey, Fonts};
 use crate::input::{Input, ShortcutStyle, UpdateCtx, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 use crate::layout::{layout, outer_size, View};
 use crate::markup::{self, Diagnostic, LoadError, Page};
@@ -531,6 +531,7 @@ impl Canvas {
             let mut ffi = DrawCmdFfi::from_command(command, dy);
             if let DrawCmd::Text { x, y, text, font, font_size, scale, shadow, .. } = command {
                 let (shadow_start, shadow_count, glyph_start, glyph_count) = text_glyph_ranges(
+                    self.subpixel_text,
                     &mut self.fonts,
                     &mut self.ffi_glyphs,
                     *x,
@@ -817,6 +818,7 @@ fn logical_len(physical: u32, scale: f32) -> i32 {
 /// Off-screen lines get empty ranges, matching what the rasterizer would draw.
 #[allow(clippy::too_many_arguments)]
 fn text_glyph_ranges(
+    subpixel: bool,
     fonts: &mut Fonts,
     glyphs: &mut Vec<DrawCmdGlyphQuad>,
     x: i32,
@@ -842,12 +844,12 @@ fn text_glyph_ranges(
     let mut shadow_count = 0;
     if let Some(shadow) = shadow.filter(TextShadow::is_visible) {
         shadow_start = glyphs.len();
-        push_glyph_quads(fonts, glyphs, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, px);
+        push_glyph_quads(fonts, glyphs, &placed, x + shadow.offset_x, baseline + shadow.offset_y, font, px, subpixel);
         shadow_count = glyphs.len() - shadow_start;
     }
 
     let glyph_start = glyphs.len();
-    push_glyph_quads(fonts, glyphs, &placed, x, baseline, font, px);
+    push_glyph_quads(fonts, glyphs, &placed, x, baseline, font, px, subpixel);
     let glyph_count = glyphs.len() - glyph_start;
     (shadow_start, shadow_count, glyph_start, glyph_count)
 }
@@ -861,8 +863,29 @@ fn push_glyph_quads(
     baseline: i32,
     font: FontKey,
     px: f32,
+    subpixel: bool,
 ) {
     for &(c, pen) in placed {
+        if subpixel {
+            if let Some(lcd) = fonts.lcd_glyph_px(font, c, px) {
+                if lcd.width == 0 || lcd.height == 0 {
+                    continue;
+                }
+                let (left, top) = glyph_box_origin(x, pen, baseline, lcd.left, lcd.bottom, lcd.height);
+                glyphs.push(DrawCmdGlyphQuad {
+                    x: left,
+                    y: top,
+                    w: lcd.width as i32,
+                    h: lcd.height as i32,
+                    atlas_x: lcd.x,
+                    atlas_y: lcd.y,
+                    atlas_width: lcd.width,
+                    atlas_height: lcd.height,
+                    flags: DRAW_GLYPH_SUBPIXEL,
+                });
+                continue;
+            }
+        }
         let glyph = fonts.glyph_px(font, c, px);
         if glyph.width == 0 || glyph.height == 0 {
             continue;
@@ -877,6 +900,7 @@ fn push_glyph_quads(
             atlas_y: glyph.y,
             atlas_width: glyph.width,
             atlas_height: glyph.height,
+            flags: 0,
         });
     }
 }

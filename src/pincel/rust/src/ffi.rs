@@ -32,7 +32,7 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// The version of the C interface and the C++ headers on top of it. It has to be the same as `PINCEL_ABI_VERSION` in
 /// `ffi.h` (a test checks), and goes up whenever either changes in a way that code built against the old one can't use.
-pub const ABI_VERSION: u32 = 13;
+pub const ABI_VERSION: u32 = 14;
 
 #[no_mangle]
 pub extern "C" fn pincel_abi_version() -> u32 {
@@ -172,6 +172,15 @@ pub unsafe extern "C" fn pincel_canvas_get_scale(canvas: *const Canvas) -> f32 {
 #[no_mangle]
 pub unsafe extern "C" fn pincel_canvas_set_snap_scale(canvas: *mut Canvas, snap: bool) {
     (*canvas).snap_scale = snap;
+}
+
+/// Draws text with per-channel (subpixel, LCD) coverage where the background is opaque. Off by default.
+#[no_mangle]
+pub unsafe extern "C" fn pincel_canvas_set_subpixel_text(canvas: *mut Canvas, subpixel: bool) {
+    if (*canvas).subpixel_text != subpixel {
+        (*canvas).subpixel_text = subpixel;
+        crate::dirty::invalidate(); // The glyphs change, so everything is drawn again.
+    }
 }
 
 /// The size of the canvas in logical pixels, which is what the tree is laid out to fit.

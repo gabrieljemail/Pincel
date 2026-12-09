@@ -408,8 +408,9 @@ const SUBPIXELS: i32 = 3;
 /// colors fringe too hard. Weights add up to 9.
 const LCD_FILTER: [i32; 5] = [1, 2, 3, 2, 1];
 
-/// A glyph drawn with subpixel coverage. Its bitmap is in [`Fonts::lcd_atlas`], three bytes per pixel (red, green,
-/// blue coverage), and it is placed exactly like a [`Glyph`].
+/// A glyph drawn with subpixel coverage. Its bitmap is in the main atlas ([`Fonts::atlas`]) as three bytes per
+/// pixel (red, green and blue coverage), so it takes `3 * width` columns, starting at `x`. It is placed exactly like
+/// a [`Glyph`].
 #[derive(Clone, Copy, Debug)]
 pub struct LcdGlyph {
     /// The atlas column of the bitmap's first byte, and its row.
@@ -636,9 +637,6 @@ pub struct Fonts {
     /// Whether text drawn by the software rasterizer uses subpixel (LCD) coverage. Off by default: it only looks
     /// right on a panel whose pixels are red, green and blue stripes, and only over an opaque background.
     pub subpixel: bool,
-    /// Per-channel coverage for subpixel text: three bytes per pixel, rows tightly packed. Its width is in bytes,
-    /// so a glyph `w` pixels wide takes `3 * w` columns.
-    pub lcd_atlas: Atlas,
     lcd_glyphs: HashMap<(FontKey, char, u32), Option<LcdGlyph>>,
 }
 
@@ -651,7 +649,6 @@ impl Fonts {
             glyphs: HashMap::new(),
             lines: HashMap::new(),
             subpixel: false,
-            lcd_atlas: Atlas::new(),
             lcd_glyphs: HashMap::new(),
         }
     }
@@ -831,7 +828,7 @@ impl Fonts {
             let (x, y) = if width * height == 0 {
                 (0, 0)
             } else {
-                self.lcd_atlas.insert((width * 3) as u32, height as u32, &bytes)
+                self.atlas.insert((width * 3) as u32, height as u32, &bytes)
             };
             Some(LcdGlyph { x, y, width: width as u32, height: height as u32, left, bottom })
         };
@@ -1397,7 +1394,7 @@ mod tests {
             let lcd = fonts.lcd_glyph_px(SANS, c, 24.0).expect("a smooth font has subpixel glyphs");
             let lcd_ink: u64 = (0..lcd.height)
                 .flat_map(|row| (0..lcd.width * 3).map(move |col| (col, row)))
-                .map(|(col, row)| u64::from(fonts.lcd_atlas.data[((lcd.y + row) * fonts.lcd_atlas.width + lcd.x + col) as usize]))
+                .map(|(col, row)| u64::from(fonts.atlas.data[((lcd.y + row) * fonts.atlas.width + lcd.x + col) as usize]))
                 .sum::<u64>()
                 / 3;
 
