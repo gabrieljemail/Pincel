@@ -476,6 +476,12 @@ pub extern "C" fn pincel_web_fixed_generation() -> u64 {
     with(|w| w.canvas.fixed_generation(), 0)
 }
 
+/// Full layouts run so far, for one cause (an index into `canvas::LAYOUT_CAUSES`). Returned as a number, not a 64-bit integer.
+#[no_mangle]
+pub extern "C" fn pincel_web_layout_cause(index: u32) -> f64 {
+    with(|w| w.canvas.layout_causes.get(index as usize).copied().unwrap_or(0) as f64, 0.0)
+}
+
 /// Full layouts run so far. A patched change (a colour, an opacity or a scale) doesn't add one.
 #[no_mangle]
 pub extern "C" fn pincel_web_layouts() -> u64 {

@@ -40,6 +40,11 @@ struct FixedKey {
     subpixel: bool,
 }
 
+/// Why a full layout ran: the first one, a new size or scale, an element animating its layout (position, size or a
+/// discrete state), any other edit to the tree (state styles, focus, set attributes), or a colour, opacity or scale
+/// change that couldn't be patched into the commands.
+pub const LAYOUT_CAUSES: [&str; 5] = ["first", "size", "animated", "tree", "unpatched"];
+
 /// What the tiles were rendered for. Any change to it drops them all.
 #[derive(Clone, Debug, PartialEq)]
 struct TileKey {
@@ -165,6 +170,8 @@ pub struct Canvas {
     tiles: Vec<Option<Texture>>,
     /// How many tiles have been rendered in all, so a host can tell a tile was reused.
     pub tile_renders: u64,
+    /// Full layouts by cause, in the order of [`LAYOUT_CAUSES`]. They add up to `layouts`.
+    pub layout_causes: [u64; 5],
     /// The generation each tile was rendered in (`tile_renders` then), so a host can tell it changed.
     tile_gen: Vec<u64>,
     /// When set, the host composites the tiles itself: `draw` then renders only the tiles on screen, and not the whole
@@ -267,6 +274,7 @@ impl Canvas {
             transforms: Vec::new(),
             tiles: Vec::new(),
             tile_renders: 0,
+            layout_causes: [0; 5],
             tile_gen: Vec::new(),
             tiled: false,
             visible: 0..0,
@@ -935,7 +943,7 @@ impl Canvas {
         if changed && !other && current && self.patch(changes) {
             return true;
         }
-        self.layout_if_changed(changed)
+        self.layout_if_changed(changed, other)
     }
 
     /// Applies opacity and box colour changes to the commands from the last layout, without laying out again. An affected
@@ -1080,13 +1088,22 @@ impl Canvas {
     }
 
     /// Lays the tree out again if it changed since the last time. Returns whether it did.
-    fn layout_if_changed(&mut self, force: bool) -> bool {
+    fn layout_if_changed(&mut self, force: bool, other: bool) -> bool {
         let revision = dirty::revision();
         let scale = self.effective_scale();
         let size_matches = self.laid_out_width == self.width && (!self.layout_uses_viewport || self.laid_out_height == self.height) && self.laid_out_scale == scale;
         if !force && self.laid_out_revision == Some(revision) && size_matches {
             return false;
         }
+        let cause = if self.laid_out_revision.is_none() {
+            0
+        } else if !size_matches {
+            1
+        } else if self.laid_out_revision != Some(revision) {
+            if other { 2 } else { 3 }
+        } else {
+            4
+        };
 
         let avail_w = self.logical_width();
         // Layout reads the style that state styles (hover, focus...) resolved to, and the elements get their own back.
@@ -1125,6 +1142,7 @@ impl Canvas {
         self.laid_out_height = self.height;
         self.laid_out_scale = scale;
         self.layouts += 1;
+        self.layout_causes[cause] += 1;
         true
     }
 
@@ -3477,6 +3495,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn each_full_layout_is_counted_under_its_cause() {
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"/></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let cause = |c: &Canvas, name: &str| c.layout_causes[LAYOUT_CAUSES.iter().position(|&n| n == name).unwrap()];
+        assert_eq!(cause(&c, "first"), 1, "the first layout");
+        // A colour change is patched, so it adds no layout at all.
+        c.root.find_mut("card").unwrap().style.background = Color { r: 255, g: 0, b: 0, a: 1.0 };
+        c.set_time(0.5);
+        c.draw();
+        let total = c.layouts;
+        // An edit to the tree is a tree layout.
+        dirty::invalidate();
+        c.set_time(1.0);
+        c.draw();
+        assert_eq!(cause(&c, "tree"), 1);
+        // A new width is a size layout.
+        c.width = 320;
+        c.draw();
+        assert_eq!(cause(&c, "size"), 1);
+        assert_eq!(c.layout_causes.iter().sum::<u64>(), c.layouts, "every layout has a cause");
+        assert!(c.layouts > total);
     }
 
     #[test]

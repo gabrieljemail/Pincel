@@ -671,8 +671,11 @@ export class Pincel {
       // Full layouts so far, and how many ran in this second. A patched change (colour, opacity, scale) adds none.
       layouts: Number(this.w.pincel_web_layouts()),
       layoutsPerSecond: Number(this.w.pincel_web_layouts()) - (this.lastLayouts ?? 0),
+      // Layouts in this second by cause, in the order of the engine's LAYOUT_CAUSES (first, size, animated, tree, unpatched).
+      causes: [0, 1, 2, 3, 4].map((i) => Number(this.w.pincel_web_layout_cause(i)) - (this.lastCauses?.[i] ?? 0)),
     };
     this.lastLayouts = this.timing.layouts;
+    this.lastCauses = [0, 1, 2, 3, 4].map((i) => Number(this.w.pincel_web_layout_cause(i)));
     const f = this.timing;
     const text = `${f.fps} fps · cpu ${(f.engine + f.paint).toFixed(1)} ms (engine ${f.engine.toFixed(1)}, upload ${f.upload.toFixed(1)}) · gpu ${f.gpu.toFixed(2)} ms`;
     try { this.set("stats", "text", text); } catch { /* the layout has no stats element */ }
