@@ -106,6 +106,9 @@ public:
 	/// Rounds the scale down to a whole number, for pixel art and bitmap fonts. See Canvas::SetSnapScale().
 	void SetSnapScale(bool snap) { snapScale = snap; }
 
+	/// Subpixel (LCD) text. See Canvas::SetSubpixelText(). The window draws to an opaque framebuffer, so it is safe.
+	void SetSubpixelText(bool subpixel) { subpixelText = subpixel; }
+
 	const FrameStats& Stats() const { return stats; }
 
 	const MouseInput& GetMouseInput() const { return mouseInput; }
@@ -137,7 +140,9 @@ uniform vec4 borders;
 uniform vec4 borderColor;
 uniform float radius;
 uniform int kind;
-out vec4 outputColor;
+layout(location = 0, index = 0) out vec4 outputColor;
+// For subpixel text: the per-channel coverage, which the blend uses as its second source.
+layout(location = 0, index = 1) out vec4 channelCoverage;
 
 float roundedDistance(vec2 point, vec2 size, float cornerRadius) {
 	vec2 q = abs(point - size * 0.5) - (size * 0.5 - vec2(cornerRadius));
@@ -150,6 +155,7 @@ float coverage(float distance) {
 }
 
 void main() {
+	channelCoverage = vec4(0.0);
 	if (kind == 0) {
 		vec2 local = vec2(gl_FragCoord.x - rect.x, viewport.y - gl_FragCoord.y - rect.y);
 		float outer = coverage(roundedDistance(local, rect.zw, max(radius, 0.0)));
@@ -170,9 +176,20 @@ void main() {
 			: 1.0;
 		float alpha = sampleColor.a * mask;
 		outputColor = vec4(sampleColor.rgb * alpha, alpha);
-	} else {
+	} else if (kind == 2) {
 		float alpha = texture(image, fragmentUv).r * fragmentColor.a;
 		outputColor = vec4(fragmentColor.rgb * alpha, alpha);
+	} else {
+		// Subpixel text. fragmentUv is in atlas bytes: this pixel's red, green and blue are three bytes next to each
+		// other, and the pixel centre sits half a byte past the first of them. Each channel's own coverage is blended
+		// as its source, so the result is color * coverage, and the destination's alpha is kept.
+		int first = int(floor(fragmentUv.x - 1.5));
+		int row = int(floor(fragmentUv.y));
+		vec3 coverage = vec3(texelFetch(image, ivec2(first, row), 0).r,
+			texelFetch(image, ivec2(first + 1, row), 0).r,
+			texelFetch(image, ivec2(first + 2, row), 0).r) * fragmentColor.a;
+		outputColor = vec4(fragmentColor.rgb * coverage, 0.0);
+		channelCoverage = vec4(coverage, 0.0);
 	}
 }
 )";
@@ -213,6 +230,7 @@ void main() {
 	int height;
 	float uiScale = 1.0f;
 	bool snapScale = false;
+	bool subpixelText = false;
 	bool controlAsSuper = false;
 	bool smoothScroll = true;
 	/// GLFW's standard cursors by Cursor value, made when first needed (GLFWcursor*, kept opaque like the window), and which

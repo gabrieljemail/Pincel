@@ -81,6 +81,7 @@ bool CanBatch(const DrawCommand& a, const DrawCommand& b) {
 		case DrawCommandKind::Image:
 			return a.imageId == b.imageId && a.radius == b.radius && a.imageFilter == b.imageFilter;
 		case DrawCommandKind::Glyph:
+		case DrawCommandKind::SubpixelGlyph:
 			return true;
 	}
 	return false;
@@ -299,6 +300,7 @@ void Window::Render() {
 	glfwGetWindowContentScale(window, &contentScaleX, &contentScaleY);
 	canvas->SetScale(std::max(contentScaleX, 0.0f) * uiScale);
 	canvas->SetSnapScale(snapScale);
+	canvas->SetSubpixelText(subpixelText);
 	canvas->SetInput(mouseInput, keyboardInput);
 	DrawData data = canvas->BuildDrawData();
 	// The canvas's cursor applies while the mouse is over something of its, and otherwise the plain arrow.
@@ -400,6 +402,12 @@ void Window::Render() {
 			batchIndexCount += next.indexCount;
 			++nextIndex;
 		}
+		// Subpixel text blends each channel by its own coverage, which takes the second source of a dual-source blend.
+		if (command.kind == DrawCommandKind::SubpixelGlyph) {
+			glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC1_COLOR, GL_ZERO, GL_ONE);
+		} else {
+			glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+		}
 		if (command.hasClip) {
 			const std::int64_t left = std::max<std::int64_t>(0, command.clip.x);
 			const std::int64_t top = std::max<std::int64_t>(0, command.clip.y);
@@ -436,6 +444,10 @@ void Window::Render() {
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
 				command.imageFilter == 1 ? GL_NEAREST : GL_LINEAR_MIPMAP_LINEAR);
+		} else if (command.kind == DrawCommandKind::SubpixelGlyph) {
+			if (!fontAtlasTexture) continue;
+			glUniform1i(kindUniform, 3);
+			glBindTexture(GL_TEXTURE_2D, fontAtlasTexture);
 		} else {
 			if (!fontAtlasTexture) continue;
 			glUniform1i(kindUniform, 2);

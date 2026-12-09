@@ -102,8 +102,13 @@ blue stripes. It is off by default. The software rasterizer does this:
 - Glyph placement is unchanged, so the same text lands on the same pixels with or without it. Pixel fonts keep their
   hard edges and are not affected.
 
-Only the software rasterizer uses it so far. The glyph quads in the draw commands, and so the GPU renderers, still draw
-grayscale text.
+It is also in the managed OpenGL renderer (`Window::SetSubpixelText`), which blends each channel with its own coverage
+through a dual-source blend. The window's framebuffer is opaque, so that is always correct there.
+
+For hosts with their own renderer, the command frame says which quads are subpixel. `PincelGlyphQuad::flags` has
+`PINCEL_GLYPH_SUBPIXEL` on those quads only, and their atlas rect is three bytes per pixel, so `3 * atlas_width` columns
+(red, green, blue). Only quads that have the flag are subpixel, so a host that ignores it keeps grayscale text. A host
+that wants subpixel text implements the blend itself, and it's only correct over a background it knows is opaque.
 
 ## Sizes and scale
 

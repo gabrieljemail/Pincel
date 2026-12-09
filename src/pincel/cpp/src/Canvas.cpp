@@ -82,17 +82,40 @@ void AddGlyphRange(DrawData& data, const PincelDrawCmdList& frame, std::size_t s
 	if (!frame.font_atlas.data || frame.font_atlas.width == 0 || frame.font_atlas.height == 0) {
 		throw std::runtime_error("Pincel returned glyphs without a font atlas.");
 	}
+	// A run of quads with the same kind of coverage is one command, so a line of text is one draw.
+	const auto finish = [&data](DrawCommand& run) {
+		run.indexCount = data.indices.size() - run.firstIndex;
+		if (run.indexCount != 0) data.commands.push_back(run);
+	};
+	const float atlasWidth = static_cast<float>(frame.font_atlas.width);
+	const float atlasHeight = static_cast<float>(frame.font_atlas.height);
 	DrawCommand command = NewCommand(DrawCommandKind::Glyph, hasClip, clip);
 	command.firstIndex = data.indices.size();
 	for (std::size_t i = start; i < start + count; ++i) {
 		const PincelGlyphQuad& glyph = frame.glyphs[i];
 		if (glyph.w <= 0 || glyph.h <= 0) continue;
-		if (static_cast<std::uint64_t>(glyph.atlas_x) + glyph.atlas_width > frame.font_atlas.width
+		// Subpixel glyphs keep three bytes per pixel in the atlas, so their rect is three times as wide in bytes.
+		const bool subpixel = (glyph.flags & PINCEL_GLYPH_SUBPIXEL) != 0;
+		const std::uint64_t atlasSpan = subpixel ? 3ull * glyph.atlas_width : glyph.atlas_width;
+		if (static_cast<std::uint64_t>(glyph.atlas_x) + atlasSpan > frame.font_atlas.width
 			|| static_cast<std::uint64_t>(glyph.atlas_y) + glyph.atlas_height > frame.font_atlas.height) {
 			throw std::runtime_error("Pincel returned a glyph outside its font atlas.");
 		}
-		const float atlasWidth = static_cast<float>(frame.font_atlas.width);
-		const float atlasHeight = static_cast<float>(frame.font_atlas.height);
+		const DrawCommandKind kind = subpixel ? DrawCommandKind::SubpixelGlyph : DrawCommandKind::Glyph;
+		if (kind != command.kind) {
+			finish(command);
+			command = NewCommand(kind, hasClip, clip);
+			command.firstIndex = data.indices.size();
+		}
+		if (subpixel) {
+			// The subpixel shader reads the atlas texel by texel, so its coordinates stay in bytes and pixels.
+			AddQuad(data, command, static_cast<float>(glyph.x), static_cast<float>(glyph.y),
+				static_cast<float>(glyph.w), static_cast<float>(glyph.h),
+				static_cast<float>(glyph.atlas_x), static_cast<float>(glyph.atlas_y),
+				static_cast<float>(glyph.atlas_x + atlasSpan), static_cast<float>(glyph.atlas_y + glyph.atlas_height),
+				color);
+			continue;
+		}
 		AddQuad(data, command, static_cast<float>(glyph.x), static_cast<float>(glyph.y),
 			static_cast<float>(glyph.w), static_cast<float>(glyph.h),
 			static_cast<float>(glyph.atlas_x) / atlasWidth,
@@ -101,8 +124,7 @@ void AddGlyphRange(DrawData& data, const PincelDrawCmdList& frame, std::size_t s
 			static_cast<float>(glyph.atlas_y + glyph.atlas_height) / atlasHeight,
 			color);
 	}
-	command.indexCount = data.indices.size() - command.firstIndex;
-	if (command.indexCount != 0) data.commands.push_back(command);
+	finish(command);
 }
 
 } // namespace
@@ -170,6 +192,7 @@ void Canvas::SetShortcutStyle(ShortcutStyle style) { pincel_canvas_set_shortcut_
 
 void Canvas::SetScale(float scale) { pincel_canvas_set_scale(handle, scale); }
 void Canvas::SetSnapScale(bool snap) { pincel_canvas_set_snap_scale(handle, snap); }
+void Canvas::SetSubpixelText(bool subpixel) { pincel_canvas_set_subpixel_text(handle, subpixel); }
 float Canvas::GetScale() const { return pincel_canvas_get_scale(handle); }
 
 Canvas::LogicalSize Canvas::GetLogicalSize() const {

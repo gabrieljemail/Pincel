@@ -47,7 +47,7 @@ opacity, animations, shadows, gradients, percentage and weighted sizes, min/max 
 
 - [ ] **IME / composition.** Composition events, preedit text underlines, candidate-window positioning (CJK input).
 - [ ] **Text shaping.** Ligatures, complex scripts, bidirectional text, grapheme-aware caret movement, emoji and color-glyph
-      fallback, subpixel (LCD) antialiasing in the GPU renderers (the software rasterizer already has it; see fonts.md).
+      fallback. (Subpixel LCD antialiasing is in the software and managed renderers; hosts implement their own, see fonts.md.)
 - [ ] **Selectable static text** (double / triple click selection on `Text`).
 - [ ] **Accessibility.** An accessibility tree (for example with `accesskit`): roles, labels, focus, so UIA, NSAccessibility
       and AT-SPI work. Plan roles and labels early; retrofitting is painful.

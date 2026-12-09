@@ -106,6 +106,11 @@ public:
 	/// See also SetFontPixelGrid().
 	void SetSnapScale(bool snap);
 
+	/// Draws text with per-channel (subpixel, LCD) coverage, which is sharper on RGB-stripe LCD panels. Off by default.
+	/// Only where the text sits on an opaque background does it look right, so a renderer should only turn it on for an
+	/// opaque framebuffer. The managed renderer does; a host with its own renderer decides for itself.
+	void SetSubpixelText(bool subpixel);
+
 	/// The scale the canvas is drawn at: SetScale()'s, rounded down if snapping is on.
 	float GetScale() const;
 

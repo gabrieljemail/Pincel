@@ -38,6 +38,7 @@ enum class DrawCommandKind : std::uint8_t {
 	Box,
 	Image,
 	Glyph,
+	SubpixelGlyph, // Per-channel coverage: the vertex UVs are atlas bytes and pixels, not normalized.
 };
 
 struct DrawCommand {

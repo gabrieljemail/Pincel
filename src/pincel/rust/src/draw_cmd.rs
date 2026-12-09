@@ -159,7 +159,13 @@ pub struct DrawCmdGlyphQuad {
     pub atlas_y: u32,
     pub atlas_width: u32,
     pub atlas_height: u32,
+    /// `DRAW_GLYPH_SUBPIXEL` for a glyph with per-channel coverage, which takes three atlas bytes per pixel (so
+    /// `3 * atlas_width` columns, starting at `atlas_x`). 0 for ordinary grayscale coverage.
+    pub flags: u32,
 }
+
+/// The quad's atlas is per-channel (subpixel) coverage: three bytes per pixel, red, green, then blue.
+pub const DRAW_GLYPH_SUBPIXEL: u32 = 1;
 
 /// A view of the canvas's glyph atlas. `data` is owned by the canvas and valid until the next draw call.
 #[repr(C)]
