@@ -575,6 +575,20 @@ impl Canvas {
     /// only when needed: layout when the tree or the width changed, and rasterizing when the result would look
     /// different (it was laid out again, scrolled, or resized). A call where nothing changed costs almost nothing,
     /// and `version` stays the same, so the host can skip uploading.
+    /// Draws one tile of the page's content: the rows `index * tile_h ..` of everything that scrolls, as they are when
+    /// the page is not scrolled at all, into a texture `tile_h` rows tall. The fixed parts are not in it. This is the
+    /// building block of a tiled layer: a scroll then moves tiles instead of drawing the whole page again.
+    /// Only for a canvas at its own scale (`scale` 1); the scaled path draws the same way from `scaled_cmds`.
+    pub fn render_content_tile(&mut self, index: u32, tile_h: u32) -> Texture {
+        let (cmds, _) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+        let mut tile = Texture { width: 0, height: 0, data: Vec::new(), scissor: None };
+        tile.reset(self.width, tile_h, self.background);
+        self.fonts.subpixel = self.subpixel_text;
+        let top = (index as i64 * i64::from(tile_h)).min(i64::from(i32::MAX)) as i32;
+        tile.execute(cmds, -top, &mut self.fonts);
+        tile
+    }
+
     pub fn draw(&mut self) -> &Texture {
         let laid_out = self.prepare_draw();
         let scroll = self.paint_scroll();
@@ -2860,5 +2874,27 @@ mod tests {
         }
         out
     }
+
+    #[test]
+    fn a_content_tile_is_the_same_rows_as_the_full_render() {
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 2052;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        let (w, h, full) = {
+            let t = c.draw();
+            (t.width as usize, t.height as usize, t.data.clone())
+        };
+        let tile_h = 256u32;
+        for index in 0..(h as u32).div_ceil(tile_h) {
+            let tile = c.render_content_tile(index, tile_h);
+            let first = index as usize * tile_h as usize;
+            let rows = (h - first).min(tile_h as usize);
+            let (a, b) = (first * w * 4, (first + rows) * w * 4);
+            assert!(tile.data[..rows * w * 4] == full[a..b], "tile {index} differs from the full render");
+        }
+    }
+
 }
 
