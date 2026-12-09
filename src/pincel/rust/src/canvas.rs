@@ -31,6 +31,15 @@ fn is_notches(wheel: f32) -> bool {
 /// The height of a tile of the page's content, in pixels.
 pub const TILE_HEIGHT: u32 = 256;
 
+/// What the pinned picture was drawn for. Any change to it draws it again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FixedKey {
+    width: u32,
+    height: u32,
+    fonts: u64,
+    subpixel: bool,
+}
+
 /// What the tiles were rendered for. Any change to it drops them all.
 #[derive(Clone, Debug, PartialEq)]
 struct TileKey {
@@ -138,6 +147,12 @@ pub struct Canvas {
     tile_key: Option<TileKey>,
     /// The drawing commands the tiles were drawn from. A change to them drops only the tiles the changed commands reach.
     tile_cmds: Vec<DrawCmd>,
+    /// The pinned parts, drawn over the tiles on a transparent picture of their own. They don't scroll, so a scroll
+    /// never draws them again; they are drawn again only when they or the canvas's size, fonts or subpixel setting change.
+    fixed_tex: Texture,
+    fixed_painted: Vec<DrawCmd>,
+    fixed_key: Option<FixedKey>,
+    fixed_gen: u64,
     /// The faded elements of the last layout, and the fraction of each command's alpha that its fades account for, so an
     /// opacity change can be applied without laying out again.
     fades: Vec<crate::layout::Fade>,
@@ -241,6 +256,10 @@ impl Canvas {
             laid_out_revision: None,
             tile_key: None,
             tile_cmds: Vec::new(),
+            fixed_tex: Texture { width: 0, height: 0, data: Vec::new(), scissor: None },
+            fixed_painted: Vec::new(),
+            fixed_key: None,
+            fixed_gen: 0,
             fades: Vec::new(),
             out_factors: Vec::new(),
             fixed_factors: Vec::new(),
@@ -626,15 +645,12 @@ impl Canvas {
     /// and `version` stays the same, so the host can skip uploading.
     /// The tiles of the page's content that the viewport shows at the page's current scroll, plus one more on each side,
     /// rendering the ones not already rendered. Tiles stay until the layout, size, background or fonts change, so a
-    /// scroll only renders the tiles it newly reveals. Empty when tiling doesn't apply (a page with fixed parts, or a
-    /// canvas at a scale other than 1), in which case the whole page is drawn as before.
+    /// scroll only renders the tiles it newly reveals. The pinned parts are not in the tiles: they are drawn over them
+    /// by [`Canvas::fixed_layer`]. Empty when tiling doesn't apply, in which case the whole page is drawn as before.
     pub fn visible_tiles(&mut self) -> std::ops::Range<u32> {
         // Drawn from whichever list the canvas draws from: at a scale other than 1 that is the physical one, and the
         // scroll and content are in physical pixels too.
-        let (cmds, fixed) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
-        if !fixed.is_empty() {
-            return 0..0;
-        }
+        let cmds = if self.uses_scaled { &self.scaled_cmds } else { &self.cmds };
         let basics_same = self.tile_key.as_ref().is_some_and(|k| {
             k.width == self.width && k.height == self.height && k.background == self.background && k.fonts == crate::font::library_revision()
         });
@@ -719,6 +735,35 @@ impl Canvas {
     /// A tile rendered by [`Canvas::visible_tiles`], if it is still there.
     pub fn tile(&self, index: u32) -> Option<&Texture> {
         self.tiles.get(index as usize).and_then(Option::as_ref)
+    }
+
+    /// The pinned parts as a picture with a transparent background, premultiplied, to be drawn over the tiles. `None`
+    /// when the page has no pinned parts (then the tiles are the whole picture). It is drawn again only when the
+    /// pinned commands, the size, the fonts or the subpixel setting change, and not on a scroll.
+    pub fn fixed_layer(&mut self) -> Option<&Texture> {
+        let fixed = if self.uses_scaled { &self.scaled_fixed_cmds } else { &self.fixed_cmds };
+        if fixed.is_empty() {
+            self.fixed_tex.data = Vec::new();
+            self.fixed_key = None;
+            self.fixed_painted.clear();
+            return None;
+        }
+        let key = FixedKey { width: self.width, height: self.height, fonts: crate::font::library_revision(), subpixel: self.subpixel_text };
+        if self.fixed_key != Some(key) || self.fixed_painted != *fixed {
+            self.fixed_tex.reset(self.width, self.height, Color { r: 0, g: 0, b: 0, a: 0.0 });
+            self.fonts.subpixel = self.subpixel_text;
+            self.fixed_tex.execute(fixed, 0, &mut self.fonts);
+            self.fixed_tex.scissor = None;
+            self.fixed_painted.clone_from(fixed);
+            self.fixed_key = Some(key);
+            self.fixed_gen += 1;
+        }
+        Some(&self.fixed_tex)
+    }
+
+    /// Changes every time the pinned picture is drawn again, so a host uploads it only then.
+    pub fn fixed_generation(&self) -> u64 {
+        self.fixed_gen
     }
 
     /// Draws one tile of the page's content: the rows `index * tile_h ..` of everything that scrolls, as they are when
@@ -3644,6 +3689,70 @@ mod tests {
         c.draw();
         c.visible_tiles();
         assert!(c.tile(first.start).map_or(true, |t| t.width == 300));
+    }
+
+    /// A page taller than its viewport, with a pinned panel over its bottom right, scrolled part way.
+    fn scrolling_page_with_pinned_panel(tiled: bool) -> Canvas {
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="900"><Stack id="a" background="#3366ff" width="80" height="40"/><Stack id="b" background="#ff0000" width="300" height="300" margin="0 0 0 0"/></Stack><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff80"><Stack id="inner" background="#00ff00" width="20" height="10"/></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.tiled = tiled;
+        c.set_time(0.0);
+        c.load_xml(xml, std::path::Path::new(".")).unwrap();
+        c.draw();
+        for i in 0..4 {
+            c.input.mouse.x = 150.0;
+            c.input.mouse.y = 100.0;
+            c.input.mouse.scroll_y = -1.0;
+            c.set_time(0.1 * f64::from(i + 1));
+            c.draw();
+        }
+        c
+    }
+
+    #[test]
+    fn the_pinned_layer_over_the_tiles_is_the_whole_page_picture() {
+        // The reference is built first: building a canvas bumps the shared revision, which would redraw the other one.
+        let mut reference = scrolling_page_with_pinned_panel(false);
+        let reference_picture = reference.draw().data.clone();
+        let mut c = scrolling_page_with_pinned_panel(true);
+        c.draw();
+        let scroll = c.tile_scroll();
+        assert!(scroll > 0, "the page scrolled");
+        assert!(!c.visible().is_empty(), "the page is tiled, with pinned parts");
+        let fixed = c.fixed_layer().expect("the pinned panel has a layer").data.clone();
+        let (w, h) = (300usize, 200usize);
+        for y in 0..h {
+            let row = y + scroll as usize;
+            let tile = c.tile((row / TILE_HEIGHT as usize) as u32).expect("the row's tile is rendered");
+            for x in 0..w {
+                let t = &tile.data[((row % TILE_HEIGHT as usize) * w + x) * 4..][..4];
+                let f = &fixed[(y * w + x) * 4..][..4];
+                let a = 255 - f[3] as i32;
+                for ch in 0..4 {
+                    let got = f[ch] as i32 + t[ch] as i32 * a / 255;
+                    let want = reference_picture[(y * w + x) * 4 + ch] as i32;
+                    assert!((got - want).abs() <= 2, "pixel ({x},{y}) channel {ch}: {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pinned_layer_is_not_drawn_again_by_a_scroll_and_goes_when_the_pinned_parts_do() {
+        let mut c = scrolling_page_with_pinned_panel(true);
+        c.draw();
+        let generation = c.fixed_generation();
+        c.input.mouse.x = 150.0;
+        c.input.mouse.y = 100.0;
+        c.input.mouse.scroll_y = -1.0;
+        c.set_time(1.0);
+        c.draw();
+        assert_eq!(c.fixed_generation(), generation, "a scroll leaves the pinned picture alone");
+        c.load_xml(r##"<Canvas><Stack id="body" background="#202020" width="300" height="900"/></Canvas>"##, std::path::Path::new(".")).unwrap();
+        c.draw();
+        assert!(c.fixed_layer().is_none(), "no pinned parts, no pinned picture");
     }
 
     #[test]

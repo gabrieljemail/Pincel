@@ -124,6 +124,37 @@ async function createWebGPUPresenter(canvas) {
     fragment: { module: tileModule, entryPoint: "fs", targets: [{ format }] },
     primitive: { topology: "triangle-strip" },
   });
+  // The pinned picture: premultiplied, transparent where nothing is pinned, so it blends over the tiles with "over".
+  // It has its own shader because the tile one multiplies by alpha, which is right only for opaque tiles.
+  const fixedModule = device.createShaderModule({
+    code: `
+      struct U { rect: vec4f, top: vec4f };
+      @group(0) @binding(0) var tex: texture_2d<f32>;
+      @group(0) @binding(1) var<uniform> u: U;
+      struct VOut { @builtin(position) pos: vec4f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+        let cx = f32(i & 1u);
+        let cy = f32((i >> 1u) & 1u);
+        var o: VOut;
+        o.pos = vec4f(mix(u.rect.x, u.rect.z, cx), mix(u.rect.y, u.rect.w, cy), 0.0, 1.0);
+        return o;
+      }
+      @fragment fn fs(v: VOut) -> @location(0) vec4f {
+        return textureLoad(tex, vec2i(i32(v.pos.x), i32(v.pos.y)), 0);
+      }`,
+  });
+  const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" };
+  const fixedPipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: fixedModule, entryPoint: "vs" },
+    fragment: { module: fixedModule, entryPoint: "fs", targets: [{ format, blend: { color: over, alpha: over } }] },
+    primitive: { topology: "triangle-strip" },
+  });
+  // It covers the whole canvas and doesn't scroll, so its placement never changes.
+  const fixedPlacement = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(fixedPlacement, 0, new Float32Array([-1, 1, 1, -1, 0, 0, 0, 0]));
+  let fixed = null; // The pinned picture on the GPU: its texture, size, generation uploaded and bind group.
+
   // The tiles on the GPU, by number: their texture, the generation uploaded, the size, and their placement.
   const tiles = new Map();
 
@@ -191,6 +222,30 @@ async function createWebGPUPresenter(canvas) {
         device.queue.writeBuffer(tile.placement, 0, new Float32Array([-1, y0, 1, y1, top, 0, 0, 0]));
         pass.setBindGroup(0, tile.bind);
         pass.draw(4);
+      }
+      // The pinned parts go over the tiles. A page without them has none, and the picture is the tiles alone.
+      if (wasm.pincel_web_fixed_ptr()) {
+        const gen = wasm.pincel_web_fixed_generation();
+        if (!fixed || fixed.width !== width || fixed.height !== height) {
+          fixed?.texture.destroy();
+          const texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+          const bind = device.createBindGroup({
+            layout: fixedPipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: fixedPlacement } }],
+          });
+          fixed = { texture, width, height, gen: -1, bind };
+        }
+        if (fixed.gen !== gen) {
+          const pixels = new Uint8Array(wasm.memory.buffer, wasm.pincel_web_fixed_ptr(), width * height * 4);
+          device.queue.writeTexture({ texture: fixed.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]);
+          fixed.gen = gen;
+        }
+        pass.setPipeline(fixedPipeline);
+        pass.setBindGroup(0, fixed.bind);
+        pass.draw(4);
+      } else if (fixed) {
+        fixed.texture.destroy();
+        fixed = null;
       }
       pass.end();
       if (stamps && readback.mapState === "unmapped") {
@@ -613,7 +668,11 @@ export class Pincel {
       gpu: s.gpuN ? s.gpu / s.gpuN : -1,
       done: t ? s.done / s.n : -1,
       backend: this.canvas.dataset.backend,
+      // Full layouts so far, and how many ran in this second. A patched change (colour, opacity, scale) adds none.
+      layouts: Number(this.w.pincel_web_layouts()),
+      layoutsPerSecond: Number(this.w.pincel_web_layouts()) - (this.lastLayouts ?? 0),
     };
+    this.lastLayouts = this.timing.layouts;
     const f = this.timing;
     const text = `${f.fps} fps · cpu ${(f.engine + f.paint).toFixed(1)} ms (engine ${f.engine.toFixed(1)}, upload ${f.upload.toFixed(1)}) · gpu ${f.gpu.toFixed(2)} ms`;
     try { this.set("stats", "text", text); } catch { /* the layout has no stats element */ }

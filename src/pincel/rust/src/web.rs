@@ -463,6 +463,25 @@ pub extern "C" fn pincel_web_tile_scroll() -> i32 {
     with(|w| w.canvas.tile_scroll(), 0)
 }
 
+/// The pinned picture, premultiplied RGBA, drawn over the tiles, or null when the page has no pinned parts. Its size is
+/// the canvas's; it is at the top left and doesn't scroll.
+#[no_mangle]
+pub extern "C" fn pincel_web_fixed_ptr() -> *const u8 {
+    with(|w| w.canvas.fixed_layer().map_or(std::ptr::null(), |t| t.data.as_ptr()), std::ptr::null())
+}
+
+/// Changes every time the pinned picture is drawn again.
+#[no_mangle]
+pub extern "C" fn pincel_web_fixed_generation() -> u64 {
+    with(|w| w.canvas.fixed_generation(), 0)
+}
+
+/// Full layouts run so far. A patched change (a colour, an opacity or a scale) doesn't add one.
+#[no_mangle]
+pub extern "C" fn pincel_web_layouts() -> u64 {
+    with(|w| w.canvas.layouts, 0)
+}
+
 /// Memory in bytes, by `part`: 0 the module's linear memory (it only grows), 1 the canvas's whole-page picture, 2 the
 /// tiles it keeps, 3 how many tiles, 4 the converted picture handed to the host.
 #[no_mangle]
