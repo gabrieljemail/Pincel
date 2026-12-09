@@ -63,8 +63,15 @@ const isPlain = (src) => src && !src.includes("$") && !/^([a-z][a-z0-9+.-]+:|\/)
 async function createWebGPUPresenter(canvas) {
   if (!navigator.gpu) return null;
   const adapter = await navigator.gpu.requestAdapter().catch(() => null);
-  const device = adapter && (await adapter.requestDevice().catch(() => null));
+  // Timestamp queries give the GPU's own time for the pass, when the device offers them.
+  const timed = adapter?.features.has("timestamp-query");
+  const device = adapter && (await adapter.requestDevice({ requiredFeatures: timed ? ["timestamp-query"] : [] }).catch(() => null));
   if (!device) return null;
+  const stamps = timed ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
+  const resolve = stamps ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+  const readback = stamps ? device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }) : null;
+  // The last measurements; the loader averages them.
+  const timing = { cpu: 0, gpu: -1, done: 0 };
   const context = canvas.getContext("webgpu");
   if (!context) return null;
   const format = navigator.gpu.getPreferredCanvasFormat();
@@ -95,8 +102,10 @@ async function createWebGPUPresenter(canvas) {
   let texture = null, bind = null, size = "";
   return {
     backend: "webgpu",
+    timing,
     draw(width, height, pixels) {
       if (canvas.width !== width || canvas.height !== height) return;
+      const t0 = performance.now();
       if (size !== `${width}x${height}`) {
         texture?.destroy();
         texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -107,12 +116,28 @@ async function createWebGPUPresenter(canvas) {
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginRenderPass({
         colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        timestampWrites: stamps ? { querySet: stamps, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined,
       });
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bind);
       pass.draw(3);
       pass.end();
+      if (stamps && readback.mapState === "unmapped") {
+        encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);
+        encoder.copyBufferToBuffer(resolve, 0, readback, 0, 16);
+      }
       device.queue.submit([encoder.finish()]);
+      timing.cpu = performance.now() - t0;
+      // Work is finished when the queue says so: this is the submit-to-done time, which includes waiting in the queue.
+      const submitted = performance.now();
+      device.queue.onSubmittedWorkDone().then(() => { timing.done = performance.now() - submitted; });
+      if (stamps && readback.mapState === "unmapped") {
+        readback.mapAsync(GPUMapMode.READ).then(() => {
+          const [start, end] = new BigUint64Array(readback.getMappedRange());
+          readback.unmap();
+          timing.gpu = Number(end - start) / 1e6;
+        }).catch(() => {});
+      }
     },
   };
 }
@@ -427,16 +452,34 @@ export class Pincel {
   // Frames per second, and the time an engine frame (layout and drawing) and the copy to the canvas take, averaged over
   // half a second. Written to the layout's element `stats`, if it has one.
   countFrame(engineMs, paintMs) {
-    const s = (this.stats ??= { n: 0, engine: 0, paint: 0, since: performance.now() });
+    const s = (this.stats ??= { n: 0, engine: 0, paint: 0, upload: 0, gpu: 0, gpuN: 0, done: 0, since: performance.now() });
     s.n++;
     s.engine += engineMs;
     s.paint += paintMs;
+    const t = this.gl?.timing;
+    if (t) {
+      s.upload += t.cpu;
+      s.done += t.done;
+      if (t.gpu >= 0) { s.gpu += t.gpu; s.gpuN++; }
+    }
     const now = performance.now();
     if (now - s.since < 500) return;
     const seconds = (now - s.since) / 1000;
-    const text = `${Math.round(s.n / seconds)} fps · frame ${(s.engine / s.n).toFixed(1)} ms · paint ${(s.paint / s.n).toFixed(1)} ms`;
+    // CPU: the engine's frame (layout and drawing), the copy into the presenter and the submit. GPU: the render pass's own
+    // time when timestamps are available, else -1. Done: from submit until the GPU reports the work finished.
+    this.timing = {
+      fps: Math.round(s.n / seconds),
+      engine: s.engine / s.n,
+      paint: s.paint / s.n,
+      upload: t ? s.upload / s.n : -1,
+      gpu: s.gpuN ? s.gpu / s.gpuN : -1,
+      done: t ? s.done / s.n : -1,
+      backend: this.canvas.dataset.backend,
+    };
+    const f = this.timing;
+    const text = `${f.fps} fps · cpu ${(f.engine + f.paint).toFixed(1)} ms (engine ${f.engine.toFixed(1)}, upload ${f.upload.toFixed(1)}) · gpu ${f.gpu.toFixed(2)} ms`;
     try { this.set("stats", "text", text); } catch { /* the layout has no stats element */ }
-    this.stats = { n: 0, engine: 0, paint: 0, since: now };
+    this.stats = { n: 0, engine: 0, paint: 0, upload: 0, gpu: 0, gpuN: 0, done: 0, since: now };
   }
 
   paint() {
