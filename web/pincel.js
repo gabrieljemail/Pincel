@@ -330,9 +330,8 @@ export class Pincel {
     this.initialVars = null;
     this.w.pincel_web_init(canvas.width || 300, canvas.height || 150, 1);
     // A presenter that can draw tiles gets them: the engine then draws only what is on screen, and scrolls move tiles.
-    // `?notiles` in the page's address turns tiling off, to compare the two paths.
-    this.tiled = !!this.gl?.drawTiles && !new URLSearchParams(location.search).has("notiles");
-    if (this.tiled) this.w.pincel_web_set_tiled(true);
+    // `?notiles` in the page's address turns tiling off, to compare the two paths. A page can also call setTiling.
+    this.setTiling(!new URLSearchParams(location.search).has("notiles"));
     this.resize();
     this.bind();
   }
@@ -502,6 +501,13 @@ export class Pincel {
     if (!this.listeners.has(name)) this.listeners.set(name, []);
     this.listeners.get(name).push(callback);
     return this;
+  }
+
+  /** Turns tiling on or off, when the presenter can draw tiles. Turning it off draws the whole page again. */
+  setTiling(on) {
+    this.tiled = !!this.gl?.drawTiles && on;
+    this.w.pincel_web_set_tiled(this.tiled);
+    this.image = null;
   }
 
   // ---- The frame loop ----
