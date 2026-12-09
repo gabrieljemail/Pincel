@@ -3497,6 +3497,68 @@ mod tests {
         }
     }
 
+    fn text_of(el: &Element) -> String {
+        let mut out = match &el.kind {
+            ElementKind::Text(t) => t.clone(),
+            _ => String::new(),
+        };
+        for ch in &el.children {
+            out.push_str(&text_of(ch));
+        }
+        out
+    }
+
+    fn find_button<'a>(el: &'a Element, text: &str) -> Option<&'a Element> {
+        if matches!(el.kind, ElementKind::Button(_)) && text_of(el).contains(text) {
+            return Some(el);
+        }
+        el.children.iter().find_map(|ch| find_button(ch, text))
+    }
+
+    #[test]
+    fn the_open_dialog_button_opens_the_dialog_at_each_scroll_and_again() {
+        let mut c = Canvas::new();
+        c.width = 390;
+        c.height = 844;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.root.find_mut("g-overlays").unwrap().style.visible = true;
+        dirty::invalidate();
+        c.draw();
+        // The button is far down the page: scroll it to several places on the screen, and tap it there.
+        let content_y = {
+            c.scroll_y = 0.0;
+            c.scroll_target = 0.0;
+            c.draw();
+            find_button(&c.root, "Open dialog").expect("the button").rect.y as f32
+        };
+        for target in [700.0f32, 500.0, 300.0, 120.0] {
+            let scroll = (content_y - target).max(0.0);
+            c.scroll_y = scroll;
+            c.scroll_target = scroll;
+            c.draw();
+            let (rect, text) = {
+                let b = find_button(&c.root, "Open dialog").expect("the button");
+                (b.rect, text_of(b))
+            };
+            let (x, y) = (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
+            assert!(y >= 0.0 && y < 844.0, "{text:?} is on screen at scroll {scroll}");
+            click(&mut c, x, y);
+            c.draw();
+            assert!(c.root.find("dlg").unwrap().style.visible, "the dialog opens at scroll {scroll}");
+            // Tapping the same button again, with nothing else tapped in between: it should open again, as before.
+            c.root.find_mut("dlg").unwrap().style.visible = false;
+            dirty::invalidate();
+            c.draw();
+            click(&mut c, x, y);
+            c.draw();
+            assert!(c.root.find("dlg").unwrap().style.visible, "a second tap opens it again at scroll {scroll}");
+            c.root.find_mut("dlg").unwrap().style.visible = false;
+            dirty::invalidate();
+            c.draw();
+        }
+    }
+
     #[test]
     fn each_full_layout_is_counted_under_its_cause() {
         let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"/></Stack></Canvas>"##;
