@@ -296,6 +296,7 @@ export class Pincel {
     if (this.flags & FLAG_CHANGED || !this.image) this.paint();
     this.countFrame(t1 - t0, performance.now() - t1);
     this.canvas.style.cursor = CURSORS[w.pincel_web_cursor()] ?? "default";
+    if (!(this.flags & FLAG_KEYBOARD) && document.activeElement === this.kbd) this.kbd.blur();
     while (w.pincel_web_event()) {
       const name = this.text(w.pincel_web_event_name(), w.pincel_web_event_name_len());
       const element = this.text(w.pincel_web_event_element(), w.pincel_web_event_element_len());
@@ -367,6 +368,16 @@ export class Pincel {
 
   bind() {
     const c = this.canvas;
+    c.style.webkitTapHighlightColor = "transparent";
+    // Phones only open the soft keyboard for a focused text field, so a hidden one takes the text typed on it.
+    const kbd = (this.kbd = document.createElement("textarea"));
+    Object.assign(kbd.style, { position: "fixed", left: "0", top: "0", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", margin: "0", resize: "none", fontSize: "16px", outline: "none" });
+    kbd.setAttribute("autocapitalize", "off");
+    kbd.setAttribute("autocorrect", "off");
+    kbd.setAttribute("spellcheck", "false");
+    kbd.setAttribute("aria-hidden", "true");
+    kbd.tabIndex = -1;
+    document.body.appendChild(kbd);
     const at = (e) => {
       const r = c.getBoundingClientRect();
       return [((e.clientX - r.left) * c.width) / r.width, ((e.clientY - r.top) * c.height) / r.height];
@@ -469,6 +480,11 @@ export class Pincel {
       on(c, "pointercancel", (e) => { if (e.pointerType === "touch") { touch = null; w.pincel_web_mouse(NaN, NaN, 0); } }),
       on(c, "pointerleave", (e) => { if (!e.buttons && e.pointerType !== "touch") w.pincel_web_mouse(NaN, NaN, 0); }),
       on(c, "contextmenu", (e) => e.preventDefault()),
+      on(c, "click", () => { if (this.flags & FLAG_KEYBOARD) kbd.focus({ preventScroll: true }); }),
+      on(kbd, "input", () => {
+        for (const ch of kbd.value) w.pincel_web_text(ch.codePointAt(0));
+        kbd.value = "";
+      }),
       on(c, "wheel", (e) => {
         const unit = e.deltaMode === 1 ? 1 : e.deltaMode === 2 ? 10 : 1 / 100;
         w.pincel_web_wheel(-e.deltaX * unit, -e.deltaY * unit);
@@ -485,7 +501,7 @@ export class Pincel {
       this.observer = new ResizeObserver(() => this.resize());
       this.observer.observe(target);
     }
-    this.unbind = () => offs.forEach((off) => off());
+    this.unbind = () => { offs.forEach((off) => off()); kbd.remove(); };
   }
 
   key(e, action, modifiers) {
