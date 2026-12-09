@@ -88,9 +88,22 @@ drift, but each glyph's bitmap is put at the nearest pixel. This happens in one 
 both the software rasterizer and the glyph quads in the draw commands, so a custom renderer's text lands exactly where
 the software one's does.
 
-Because the atlas holds exactly one bitmap per glyph and every glyph sits on whole pixels, this is also the contract that
-subpixel (LCD) antialiasing needs. Per-channel coverage can be added to the atlas later without changing where anything is
-drawn.
+## Subpixel (LCD) antialiasing
+
+Set `Canvas::subpixel_text` to draw smooth text with coloured edges, which is sharper on LCD panels with red, green and
+blue stripes. It is off by default. The software rasterizer does this:
+
+- Each glyph is rasterized at three times its size, and every three subpixels across are one pixel. Each colour channel
+  gets the coverage of its own subpixel, then a 5-tap filter (1 2 3 2 1 / 9) spreads it to reduce colour fringing.
+  The coverage bitmaps are in `Fonts::lcd_atlas`, three bytes per pixel.
+- Where the background behind a pixel is opaque, each channel is blended with its own coverage. Over a transparent
+  pixel the three are averaged, which is the ordinary grayscale result, so text drawn over transparency still composites
+  cleanly.
+- Glyph placement is unchanged, so the same text lands on the same pixels with or without it. Pixel fonts keep their
+  hard edges and are not affected.
+
+Only the software rasterizer uses it so far. The glyph quads in the draw commands, and so the GPU renderers, still draw
+grayscale text.
 
 ## Sizes and scale
 

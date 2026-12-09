@@ -390,9 +390,86 @@ pub struct Glyph {
 /// subpixel (LCD) antialiasing needs: coverage per color channel can be added to the bitmap without changing where
 /// anything lands. The software rasterizer and the command frame's glyph quads both use this, so they agree.
 pub fn glyph_origin(x: i32, pen: f32, baseline: i32, glyph: &Glyph) -> (i32, i32) {
-    let left = (x as f32 + pen).round() as i32 + glyph.left;
-    let top = baseline - glyph.bottom - glyph.height as i32;
+    glyph_box_origin(x, pen, baseline, glyph.left, glyph.bottom, glyph.height)
+}
+
+/// [`glyph_origin`] for any glyph box, given its offset from the pen, its bottom above the baseline and its height.
+pub(crate) fn glyph_box_origin(x: i32, pen: f32, baseline: i32, left: i32, bottom: i32, height: u32) -> (i32, i32) {
+    let left = (x as f32 + pen).round() as i32 + left;
+    let top = baseline - bottom - height as i32;
     (left, top)
+}
+
+/// Horizontal subpixels per pixel, which is also how many rows are averaged into each pixel's row, so a glyph is
+/// rasterized at this many times its size in each direction.
+const SUBPIXELS: i32 = 3;
+
+/// Filter weights across neighboring subpixels, which spreads each subpixel's coverage a little. Without it the
+/// colors fringe too hard. Weights add up to 9.
+const LCD_FILTER: [i32; 5] = [1, 2, 3, 2, 1];
+
+/// A glyph drawn with subpixel coverage. Its bitmap is in [`Fonts::lcd_atlas`], three bytes per pixel (red, green,
+/// blue coverage), and it is placed exactly like a [`Glyph`].
+#[derive(Clone, Copy, Debug)]
+pub struct LcdGlyph {
+    /// The atlas column of the bitmap's first byte, and its row.
+    pub x: u32,
+    pub y: u32,
+    /// The size in pixels, not bytes.
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub bottom: i32,
+}
+
+/// Rasterizes `c` at `px` with three times the resolution, then reduces it to one pixel per 3x1 block of
+/// subpixels: each of the three bytes of a pixel is the coverage of one color channel, as the subpixel at that
+/// position sees it. Returns the box in whole pixels (left and bottom offsets, size) and the bytes.
+fn rasterize_lcd(font: &Font, c: char, px: f32) -> (i32, i32, usize, usize, Vec<u8>) {
+    let (m, hi) = font.rasterize(c, px * SUBPIXELS as f32);
+    let (w3, h3) = (m.width as i32, m.height as i32);
+    // Grow the high-resolution box to whole pixels, so the glyph's pixels line up with the grid. The filter spreads
+    // ink up to two subpixels sideways, so the box also gets a pixel of room on each side, or that ink would be lost.
+    let left3 = (m.xmin - SUBPIXELS).div_euclid(SUBPIXELS) * SUBPIXELS;
+    let right3 = (m.xmin + w3 + 2 * SUBPIXELS - 1).div_euclid(SUBPIXELS) * SUBPIXELS;
+    let bottom3 = m.ymin.div_euclid(SUBPIXELS) * SUBPIXELS;
+    let top3 = (m.ymin + h3 + SUBPIXELS - 1).div_euclid(SUBPIXELS) * SUBPIXELS;
+    let (bw3, bh3) = ((right3 - left3) as usize, (top3 - bottom3) as usize);
+
+    let mut boxed = vec![0u8; bw3 * bh3];
+    let (off_x, off_y) = ((m.xmin - left3) as usize, (top3 - (m.ymin + h3)) as usize);
+    for row in 0..h3 as usize {
+        let start = (row + off_y) * bw3 + off_x;
+        boxed[start..start + w3 as usize].copy_from_slice(&hi[row * w3 as usize..(row + 1) * w3 as usize]);
+    }
+
+    let (w, h) = (bw3 / 3, bh3 / 3);
+    // Average each pixel's three rows, keeping every high-resolution column, so each column is one subpixel.
+    let mut subpixels = vec![0u8; bw3 * h];
+    for y in 0..h {
+        for sx in 0..bw3 {
+            let sum: u32 = (0..3).map(|r| u32::from(boxed[(3 * y + r) * bw3 + sx])).sum();
+            subpixels[y * bw3 + sx] = ((sum + 1) / 3) as u8;
+        }
+    }
+
+    let mut out = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            for ch in 0..3 {
+                let centre = (3 * x + ch) as i64;
+                let mut sum = 0i32;
+                for (k, weight) in LCD_FILTER.iter().enumerate() {
+                    let i = centre + k as i64 - 2;
+                    if i >= 0 && (i as usize) < bw3 {
+                        sum += weight * i32::from(subpixels[y * bw3 + i as usize]);
+                    }
+                }
+                out[(y * w + x) * 3 + ch] = ((sum + 4) / 9).min(255) as u8;
+            }
+        }
+    }
+    (left3 / SUBPIXELS, bottom3 / SUBPIXELS, w, h, out)
 }
 
 /// Sizes are kept in sixteenths of a pixel, which is fine enough that no one can tell, and lets a fractional size
@@ -556,6 +633,13 @@ pub struct Fonts {
     pub atlas: Atlas,
     glyphs: HashMap<(FontKey, char, u32), Glyph>,
     lines: HashMap<(FontKey, u32), LineMetrics>,
+    /// Whether text drawn by the software rasterizer uses subpixel (LCD) coverage. Off by default: it only looks
+    /// right on a panel whose pixels are red, green and blue stripes, and only over an opaque background.
+    pub subpixel: bool,
+    /// Per-channel coverage for subpixel text: three bytes per pixel, rows tightly packed. Its width is in bytes,
+    /// so a glyph `w` pixels wide takes `3 * w` columns.
+    pub lcd_atlas: Atlas,
+    lcd_glyphs: HashMap<(FontKey, char, u32), Option<LcdGlyph>>,
 }
 
 impl Fonts {
@@ -566,6 +650,9 @@ impl Fonts {
             atlas: Atlas::new(),
             glyphs: HashMap::new(),
             lines: HashMap::new(),
+            subpixel: false,
+            lcd_atlas: Atlas::new(),
+            lcd_glyphs: HashMap::new(),
         }
     }
 
@@ -724,6 +811,31 @@ impl Fonts {
             pixelated,
         };
         self.glyphs.insert((key, c, q), glyph);
+        glyph
+    }
+
+    /// The subpixel (LCD) bitmap for a character at `px`, rasterized and cached like [`Fonts::glyph_px`]. Returns
+    /// `None` for a pixel font, whose hard-edged glyphs have no subpixel detail to show, so it is drawn the usual way.
+    pub fn lcd_glyph_px(&mut self, key: FontKey, c: char, px: f32) -> Option<LcdGlyph> {
+        let q = quantize(px);
+        if let Some(&cached) = self.lcd_glyphs.get(&(key, c, q)) {
+            return cached;
+        }
+
+        let face = self.face_for(key, c);
+        let glyph = if pixel_grid(face.family) != 0 {
+            None
+        } else {
+            let slot = self.load(face);
+            let (left, bottom, width, height, bytes) = rasterize_lcd(self.font(slot), c, q as f32 / 16.0);
+            let (x, y) = if width * height == 0 {
+                (0, 0)
+            } else {
+                self.lcd_atlas.insert((width * 3) as u32, height as u32, &bytes)
+            };
+            Some(LcdGlyph { x, y, width: width as u32, height: height as u32, left, bottom })
+        };
+        self.lcd_glyphs.insert((key, c, q), glyph);
         glyph
     }
 
@@ -1270,6 +1382,28 @@ mod tests {
             .flat_map(|row| (0..a.width).map(move |col| (col, row)))
             .any(|(col, row)| fonts.atlas.data[((a.y + row) * fonts.atlas.width + a.x + col) as usize] > 200);
         assert!(covered, "an 'M' should have fully covered pixels");
+    }
+
+    #[test]
+    fn subpixel_glyphs_carry_the_same_ink_as_grayscale() {
+        let mut fonts = Fonts::new();
+        for c in ['l', 'M', 'o', 'g'] {
+            let gray = fonts.glyph(SANS, c, 24);
+            let gray_ink: u64 = (0..gray.height)
+                .flat_map(|row| (0..gray.width).map(move |col| (col, row)))
+                .map(|(col, row)| u64::from(fonts.atlas.data[((gray.y + row) * fonts.atlas.width + gray.x + col) as usize]))
+                .sum();
+
+            let lcd = fonts.lcd_glyph_px(SANS, c, 24.0).expect("a smooth font has subpixel glyphs");
+            let lcd_ink: u64 = (0..lcd.height)
+                .flat_map(|row| (0..lcd.width * 3).map(move |col| (col, row)))
+                .map(|(col, row)| u64::from(fonts.lcd_atlas.data[((lcd.y + row) * fonts.lcd_atlas.width + lcd.x + col) as usize]))
+                .sum::<u64>()
+                / 3;
+
+            let (a, b) = (gray_ink as f64, lcd_ink as f64);
+            assert!((a - b).abs() <= 0.05 * a.max(1.0), "{c}: grayscale {a} vs subpixel {b}");
+        }
     }
 
     #[test]

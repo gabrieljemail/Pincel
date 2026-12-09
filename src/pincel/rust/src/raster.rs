@@ -2,7 +2,7 @@
 
 use crate::draw_cmd::{text_px, DrawCmd, Rect};
 use crate::element::Image;
-use crate::font::{glyph_origin, FontKey, Fonts};
+use crate::font::{glyph_box_origin, glyph_origin, FontKey, Fonts, LcdGlyph};
 use crate::style::{Color, Gradient, ImageFilter, TextShadow};
 
 /// RGBA8 pixels, 4 bytes each, rows tightly packed with row 0 at the top.
@@ -278,6 +278,13 @@ impl Texture {
         let (min_x, min_y, max_x, max_y) = (area.x, area.y, area.x + area.w, area.y + area.h);
 
         for &(c, pen) in placed {
+            if fonts.subpixel {
+                if let Some(lcd) = fonts.lcd_glyph_px(font, c, px) {
+                    let (left, top) = glyph_box_origin(x, pen, baseline, lcd.left, lcd.bottom, lcd.height);
+                    self.blit_lcd_glyph(fonts, &lcd, left, top, color, area);
+                    continue;
+                }
+            }
             // Glyphs are rasterized for a whole-pixel origin, so each is snapped there (see `glyph_origin`).
             let glyph = fonts.glyph_px(font, c, px);
             let (left, top) = glyph_origin(x, pen, baseline, &glyph);
@@ -296,6 +303,31 @@ impl Texture {
                     if coverage != 0 {
                         blend_color(self.pixel_mut(px, py), color, coverage as f32 / 255.0);
                     }
+                }
+            }
+        }
+    }
+
+    /// Draws one subpixel glyph whose top-left pixel is at (`left`, `top`), only inside `area`.
+    fn blit_lcd_glyph(&mut self, fonts: &Fonts, glyph: &LcdGlyph, left: i32, top: i32, color: Color, area: Rect) {
+        let (min_x, min_y, max_x, max_y) = (area.x, area.y, area.x + area.w, area.y + area.h);
+        let atlas_width = fonts.lcd_atlas.width as usize;
+
+        for row in 0..glyph.height as i32 {
+            let py = top + row;
+            if py < min_y || py >= max_y {
+                continue;
+            }
+            for col in 0..glyph.width as i32 {
+                let px = left + col;
+                if px < min_x || px >= max_x {
+                    continue;
+                }
+                let i = (glyph.y as usize + row as usize) * atlas_width + glyph.x as usize + col as usize * 3;
+                let bytes = &fonts.lcd_atlas.data[i..i + 3];
+                if bytes != [0, 0, 0] {
+                    let coverage = [bytes[0], bytes[1], bytes[2]].map(|c| f32::from(c) / 255.0);
+                    blend_lcd(self.pixel_mut(px, py), color, coverage);
                 }
             }
         }
@@ -487,6 +519,21 @@ fn blend_color(dst: &mut [u8], color: Color, coverage: f32) {
     let a = color.a.clamp(0.0, 1.0) * coverage.clamp(0.0, 1.0);
     if a > 0.0 {
         blend(dst, &premultiply(Color { a, ..color }), 1.0 - a);
+    }
+}
+
+/// Blends `color` over a pixel with a coverage for each of red, green and blue. Over an opaque pixel each channel
+/// gets its own coverage, which is what makes subpixel text sharp. Elsewhere the three are averaged, which is the
+/// ordinary grayscale result, since the subpixel filter keeps the total coverage the same.
+fn blend_lcd(dst: &mut [u8], color: Color, coverage: [f32; 3]) {
+    if dst[3] != 255 {
+        blend_color(dst, color, coverage.iter().sum::<f32>() / 3.0);
+        return;
+    }
+    let alpha = color.a.clamp(0.0, 1.0);
+    for (ch, src) in [color.r, color.g, color.b].into_iter().enumerate() {
+        let a = alpha * coverage[ch].clamp(0.0, 1.0);
+        dst[ch] = (f32::from(src) * a + f32::from(dst[ch]) * (1.0 - a)).round().min(255.0) as u8;
     }
 }
 
@@ -759,6 +806,42 @@ mod tests {
         let cmd = DrawCmd::Text { x: 10, y: 8, text: "I".into(), font: FontKey::regular(FontFamily::Mono), font_size: 24, scale: 1.0, color, clip: None, shadow };
         run(&mut t, &[cmd]);
         t
+    }
+
+    /// Black "lIl" on white, drawn with or without subpixel text.
+    fn subpixel_text(subpixel: bool, background: Color) -> Texture {
+        let mut t = Texture::default();
+        t.reset(60, 30, background);
+        let mut fonts = Fonts::new();
+        fonts.subpixel = subpixel;
+        let color = Color { r: 0, g: 0, b: 0, a: 1.0 };
+        let cmd = DrawCmd::Text { x: 4, y: 4, text: "lIl".into(), font: FontKey::regular(FontFamily::Sans), font_size: 20, scale: 1.0, color, clip: None, shadow: None };
+        t.execute(&[cmd], 0, &mut fonts);
+        t
+    }
+
+    #[test]
+    fn subpixel_text_colors_its_edges_only_when_opted_in() {
+        let gray = subpixel_text(false, Color::WHITE);
+        assert!(gray.data.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]), "grayscale text has no color");
+
+        let lcd = subpixel_text(true, Color::WHITE);
+        assert!(lcd.data.chunks_exact(4).any(|p| p[0] != p[1] || p[1] != p[2]), "subpixel text has colored edges");
+        let ink = |t: &Texture| t.data.chunks_exact(4).filter(|p| p[..3] != WHITE[..3]).count();
+        assert!(ink(&lcd) > 0 && ink(&gray) > 0);
+    }
+
+    #[test]
+    fn subpixel_text_over_transparency_falls_back_to_grayscale() {
+        let clear = subpixel_text(true, Color::TRANSPARENT);
+        assert!(clear.data.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]), "no per-channel coverage without an opaque background");
+    }
+
+    #[test]
+    fn lcd_blend_gives_each_channel_its_own_coverage() {
+        let mut dst = [255, 255, 255, 255];
+        blend_lcd(&mut dst, Color { r: 0, g: 0, b: 0, a: 1.0 }, [1.0, 0.5, 0.0]);
+        assert_eq!(dst, [0, 128, 255, 255]);
     }
 
     fn ink_columns(t: &Texture) -> Vec<u32> {
