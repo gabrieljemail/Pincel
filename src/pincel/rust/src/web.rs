@@ -456,3 +456,9 @@ pub extern "C" fn pincel_web_tile_generation(index: u32) -> u64 {
 pub extern "C" fn pincel_web_tile_height() -> u32 {
     crate::canvas::TILE_HEIGHT
 }
+
+/// The page's scroll at the last frame, in pixels (the tiles sit at `tile * pincel_web_tile_height() - this`).
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_scroll() -> i32 {
+    with(|w| w.canvas.tile_scroll(), 0)
+}

@@ -655,6 +655,11 @@ impl Canvas {
         first..last
     }
 
+    /// The page's scroll at the last draw, in pixels: the tiles are placed at `tile * TILE_HEIGHT - this`.
+    pub fn tile_scroll(&self) -> i32 {
+        self.painted_scroll
+    }
+
     /// The generation of a tile: it changes every time the tile is rendered again.
     pub fn tile_generation(&self, index: u32) -> u64 {
         self.tile_gen.get(index as usize).copied().unwrap_or(0)
