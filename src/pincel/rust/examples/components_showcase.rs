@@ -137,6 +137,10 @@ fn main() {
     }
     let _ = writeln!(page, "\t\t</Stack>");
     let _ = writeln!(page, "\t</Row>");
+    // A docked bar at the bottom: the frame rate and timings the loader measures (web/pincel.js).
+    let _ = writeln!(page, "\t<Row classes=\"appbar surface-container\" gap=\"16\">");
+    let _ = writeln!(page, "\t\t<Text id=\"stats\" classes=\"small\">measuring…</Text>");
+    let _ = writeln!(page, "\t</Row>");
     let _ = writeln!(page, "</Canvas>");
     std::fs::write(web.join("showcase.xml"), page).unwrap();
     println!("wrote web/showcase.xml, {} group files and web/components/luna.xml", groups.len());

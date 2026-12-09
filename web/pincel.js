@@ -289,9 +289,12 @@ export class Pincel {
   }
 
   frame(seconds) {
+    const t0 = performance.now();
     this.flags = this.w.pincel_web_frame(seconds);
+    const t1 = performance.now();
     const w = this.w;
     if (this.flags & FLAG_CHANGED || !this.image) this.paint();
+    this.countFrame(t1 - t0, performance.now() - t1);
     this.canvas.style.cursor = CURSORS[w.pincel_web_cursor()] ?? "default";
     while (w.pincel_web_event()) {
       const name = this.text(w.pincel_web_event_name(), w.pincel_web_event_name_len());
@@ -299,6 +302,21 @@ export class Pincel {
       for (const callback of this.listeners.get(name) ?? []) callback(element);
       for (const callback of this.listeners.get("*") ?? []) callback(element, name);
     }
+  }
+
+  // Frames per second, and the time an engine frame (layout and drawing) and the copy to the canvas take, averaged over
+  // half a second. Written to the layout's element `stats`, if it has one.
+  countFrame(engineMs, paintMs) {
+    const s = (this.stats ??= { n: 0, engine: 0, paint: 0, since: performance.now() });
+    s.n++;
+    s.engine += engineMs;
+    s.paint += paintMs;
+    const now = performance.now();
+    if (now - s.since < 500) return;
+    const seconds = (now - s.since) / 1000;
+    const text = `${Math.round(s.n / seconds)} fps · frame ${(s.engine / s.n).toFixed(1)} ms · paint ${(s.paint / s.n).toFixed(1)} ms`;
+    try { this.set("stats", "text", text); } catch { /* the layout has no stats element */ }
+    this.stats = { n: 0, engine: 0, paint: 0, since: now };
   }
 
   paint() {
@@ -365,8 +383,26 @@ export class Pincel {
     // where the finger lifts, so a drag never clicks what it started on. Mouse and pen are unchanged.
     // A touch has no hover before it lands, and the engine decides a press from the hover of the frame before it, so the
     // press comes one animation frame after the finger is first seen; a lift that comes sooner waits for the press.
-    let touch = null; // { id, x, y, x0, y0, dragging, pressed, lifted } while a finger is down
+    let touch = null; // { id, x, y, x0, y0, dragging, pressed, lifted, samples } while a finger is down
     const DRAG_SLOP = 8; // CSS pixels a finger may wander before it counts as a drag
+    // The engine scrolls one wheel notch by this many CSS pixels (DEFAULT_SCROLL_STEP in canvas.rs), so a finger's
+    // pixels are sent as notches of this size, which moves the content exactly as far as the finger does.
+    const SCROLL_STEP = 48;
+    // A fling carries on after the finger lifts, slowing exponentially: the distance it travels is about its speed
+    // times FLING_TIME, and it stops when it is slower than FLING_MIN px/s.
+    const FLING_TIME = 0.35, FLING_MIN = 30;
+    let fling = null; // { v, last, id } while the content coasts after a flick
+    const stopFling = () => { if (fling) cancelAnimationFrame(fling.id); fling = null; };
+    const coast = (now) => {
+      if (!fling) return;
+      const dt = Math.min(0.05, (now - fling.last) / 1000);
+      fling.last = now;
+      const step = fling.v * dt; // CSS pixels this frame, with the sign the finger had
+      fling.v *= Math.exp(-dt / FLING_TIME);
+      w.pincel_web_wheel(0, step / SCROLL_STEP);
+      if (Math.abs(fling.v) < FLING_MIN) return stopFling();
+      fling.id = requestAnimationFrame(coast);
+    };
     const offs = [
       on(c, "pointermove", (e) => {
         if (touch && e.pointerType === "touch" && e.buttons) {
@@ -374,10 +410,13 @@ export class Pincel {
           touch.dragging = true;
           const [x, y] = at(e);
           w.pincel_web_mouse(x, y, 1);
-          // Same units as the wheel handler (pixels times 1/100, with the sign the wheel uses): the finger moving up scrolls down.
-          w.pincel_web_wheel((e.clientX - (touch.cx ?? touch.x0)) * 0.01, (e.clientY - (touch.cy ?? touch.y0)) * 0.01);
+          // A finger moving up (negative) scrolls the content down, which is what a negative wheel does.
+          const dy = e.clientY - (touch.cy ?? touch.y0);
+          w.pincel_web_wheel(0, dy / SCROLL_STEP);
           touch.cx = e.clientX;
           touch.cy = e.clientY;
+          const now = e.timeStamp;
+          touch.samples = [...(touch.samples ?? []).filter((q) => now - q.t < 100), { t: now, y: e.clientY }];
           return;
         }
         const [x, y] = at(e);
@@ -391,8 +430,9 @@ export class Pincel {
           w.pincel_web_mouse(x, y, buttons(e) || 1);
           return;
         }
-        const mine = { id: e.pointerId, x, y, x0: e.clientX, y0: e.clientY, dragging: false, pressed: false, lifted: false };
+        const mine = { id: e.pointerId, x, y, x0: e.clientX, y0: e.clientY, dragging: false, pressed: false, lifted: false, samples: [] };
         touch = mine;
+        stopFling(); // A new touch stops a fling, as on Android.
         w.pincel_web_mouse(x, y, 0); // Where the finger is, first.
         requestAnimationFrame(() => {
           if (touch !== mine || mine.lifted) return;
@@ -409,6 +449,15 @@ export class Pincel {
         const mine = touch;
         touch = null;
         if (!mine) return;
+        if (mine.dragging) {
+          // The speed over the last 100 ms, in CSS pixels per second, which is what the fling starts at.
+          const recent = (mine.samples ?? []).filter((q) => e.timeStamp - q.t < 100);
+          if (recent.length >= 2) {
+            const first = recent[0], last = recent[recent.length - 1];
+            const v = (last.y - first.y) / Math.max(0.001, (last.t - first.t) / 1000);
+            if (Math.abs(v) >= FLING_MIN) { fling = { v, last: performance.now(), id: 0 }; fling.id = requestAnimationFrame(coast); }
+          }
+        }
         if (mine.pressed) {
           w.pincel_web_mouse(x, y, 0);
         } else {

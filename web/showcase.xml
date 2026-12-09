@@ -65,4 +65,7 @@
 			<Include src="showcase/typography-elevation-and-shape.xml"/>
 		</Stack>
 	</Row>
+	<Row classes="appbar surface-container" gap="16">
+		<Text id="stats" classes="small">measuring…</Text>
+	</Row>
 </Canvas>
