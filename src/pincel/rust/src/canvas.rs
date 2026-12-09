@@ -52,6 +52,9 @@ pub struct Canvas {
     /// which blur at a scale like 1.25. At a scale of 1.5 everything is drawn at 1, and the canvas takes up the whole
     /// texture, so there is more logical room rather than empty margin. See also [`crate::font::set_pixel_grid`].
     pub snap_scale: bool,
+    /// Draws text with subpixel (LCD) antialiasing in the software rasterizer, where the background is opaque.
+    /// Off by default. See [`crate::font::Fonts::subpixel`].
+    pub subpixel_text: bool,
     /// Where the responsive states change, in logical pixels: narrower than `.0` is `compact`, at least `.1` is
     /// `expanded`, and between is `medium`. See [`crate::state_style::StateMask`].
     pub breakpoints: (u32, u32),
@@ -171,6 +174,7 @@ impl Canvas {
             height: 0,
             scale: 1.0,
             snap_scale: false,
+            subpixel_text: false,
             breakpoints: (600, 900),
             events: std::collections::VecDeque::new(),
             default_layout: None,
@@ -596,6 +600,7 @@ impl Canvas {
                     self.texture.reset_region(region, self.background);
                 }
                 let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+                self.fonts.subpixel = self.subpixel_text;
                 self.texture.execute(cmds, -scroll, &mut self.fonts);
                 self.texture.execute(fixed_cmds, 0, &mut self.fonts); // Pinned to the canvas, so no scroll.
                 self.texture.scissor = None;
