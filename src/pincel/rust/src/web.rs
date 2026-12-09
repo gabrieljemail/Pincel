@@ -360,6 +360,48 @@ pub unsafe extern "C" fn pincel_web_file(name: *const u8, name_len: usize, conte
     crate::markup::include::register_file(&text(name, name_len), &text(content, content_len));
 }
 
+/// Registers a font family the page's layouts can name in `fontFamily` (and `<Var name="font">`, for the theme). Each
+/// face is a font file's contents, TrueType or OpenType: regular is needed, and italic, bold and bold italic may be
+/// empty (length 0). Returns 0, or -1 with the reason in the error (`pincel_web_error`) if a file isn't a usable font or
+/// the name is taken.
+///
+/// # Safety
+/// Each pointer and length must describe bytes written from [`pincel_web_alloc`] (or be empty).
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_font_register(
+    name: *const u8,
+    name_len: usize,
+    regular: *const u8,
+    regular_len: usize,
+    italic: *const u8,
+    italic_len: usize,
+    bold: *const u8,
+    bold_len: usize,
+    bold_italic: *const u8,
+    bold_italic_len: usize,
+) -> i32 {
+    let face = |p: *const u8, n: usize| (n != 0).then(|| std::slice::from_raw_parts(p, n).to_vec());
+    let faces = [face(regular, regular_len), face(italic, italic_len), face(bold, bold_len), face(bold_italic, bold_italic_len)];
+    match crate::font::register_family(&text(name, name_len), faces) {
+        Ok(_) => 0,
+        Err(e) => {
+            with(|w| w.error = e, ());
+            -1
+        }
+    }
+}
+
+/// Draws text with per-channel (LCD) coverage where the background is opaque, or in grayscale. Off by default.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_subpixel(on: bool) {
+    with(|w| {
+        if w.canvas.subpixel_text != on {
+            w.canvas.subpixel_text = on;
+            crate::dirty::invalidate();
+        }
+    }, ());
+}
+
 /// Forgets every registered file (before registering the ones a reload needs).
 #[no_mangle]
 pub extern "C" fn pincel_web_clear_files() {

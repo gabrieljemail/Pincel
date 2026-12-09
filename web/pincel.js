@@ -902,10 +902,35 @@ export class Pincel {
   // ---- Memory ----
 
   put(string) {
-    const bytes = new TextEncoder().encode(string);
+    return this.putBytes(new TextEncoder().encode(string));
+  }
+
+  putBytes(bytes) {
     const ptr = this.w.pincel_web_alloc(bytes.length);
     new Uint8Array(this.w.memory.buffer, ptr, bytes.length).set(bytes);
     return [ptr, bytes.length];
+  }
+
+  /**
+   * Registers a font family the layouts can name in `fontFamily`, from font files (TrueType or OpenType). `faces` gives
+   * the URLs of the regular face, and optionally `italic`, `bold` and `boldItalic`. Call it before loading a layout that
+   * uses the family, since a layout names families as it loads. Throws if a file can't be fetched or isn't a font.
+   */
+  async registerFont(name, faces) {
+    const load = async (url) => url ? new Uint8Array(await (await fetch(url)).arrayBuffer()) : null;
+    const [regular, italic, bold, boldItalic] = await Promise.all([faces.regular, faces.italic, faces.bold, faces.boldItalic].map(load));
+    if (!regular) throw new Error(`registerFont(${name}): a regular face is needed`);
+    const [n, nl] = this.put(name);
+    const parts = [regular, italic, bold, boldItalic].map((b) => (b ? this.putBytes(b) : [0, 0]));
+    const status = this.w.pincel_web_font_register(n, nl, ...parts.flat());
+    this.w.pincel_web_free(n, nl);
+    for (const [p, l] of parts) if (l) this.w.pincel_web_free(p, l);
+    if (status !== 0) throw new Error(this.text(this.w.pincel_web_error(), this.w.pincel_web_error_len()));
+  }
+
+  /** Draws text with LCD subpixel coverage (true) or in grayscale (false). Off by default. */
+  setSubpixel(on) {
+    this.w.pincel_web_set_subpixel(!!on);
   }
 
   text(ptr, len) {
