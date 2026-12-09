@@ -360,15 +360,64 @@ export class Pincel {
       target.addEventListener(type, handler, options);
       return () => target.removeEventListener(type, handler, options);
     };
+    // A finger that moves a few pixels is a drag, not a tap: it scrolls what is under it, the way the wheel does. The
+    // press is held at the finger's place during the drag, so the engine finds the element under it, and it is released
+    // where the finger lifts, so a drag never clicks what it started on. Mouse and pen are unchanged.
+    // A touch has no hover before it lands, and the engine decides a press from the hover of the frame before it, so the
+    // press comes one animation frame after the finger is first seen; a lift that comes sooner waits for the press.
+    let touch = null; // { id, x, y, x0, y0, dragging, pressed, lifted } while a finger is down
+    const DRAG_SLOP = 8; // CSS pixels a finger may wander before it counts as a drag
     const offs = [
-      on(c, "pointermove", (e) => { const [x, y] = at(e); w.pincel_web_mouse(x, y, buttons(e)); }),
+      on(c, "pointermove", (e) => {
+        if (touch && e.pointerType === "touch" && e.buttons) {
+          if (!touch.dragging && Math.hypot(e.clientX - touch.x0, e.clientY - touch.y0) < DRAG_SLOP) return;
+          touch.dragging = true;
+          const [x, y] = at(e);
+          w.pincel_web_mouse(x, y, 1);
+          // Same units as the wheel handler (pixels times 1/100, with the sign the wheel uses): the finger moving up scrolls down.
+          w.pincel_web_wheel((e.clientX - (touch.cx ?? touch.x0)) * 0.01, (e.clientY - (touch.cy ?? touch.y0)) * 0.01);
+          touch.cx = e.clientX;
+          touch.cy = e.clientY;
+          return;
+        }
+        const [x, y] = at(e);
+        w.pincel_web_mouse(x, y, buttons(e));
+      }),
       on(c, "pointerdown", (e) => {
         c.setPointerCapture(e.pointerId);
         c.focus?.();
         const [x, y] = at(e);
-        w.pincel_web_mouse(x, y, buttons(e) || 1);
+        if (e.pointerType !== "touch") {
+          w.pincel_web_mouse(x, y, buttons(e) || 1);
+          return;
+        }
+        const mine = { id: e.pointerId, x, y, x0: e.clientX, y0: e.clientY, dragging: false, pressed: false, lifted: false };
+        touch = mine;
+        w.pincel_web_mouse(x, y, 0); // Where the finger is, first.
+        requestAnimationFrame(() => {
+          if (touch !== mine || mine.lifted) return;
+          w.pincel_web_mouse(mine.x, mine.y, 1);
+          mine.pressed = true;
+        });
       }),
-      on(c, "pointerup", (e) => { const [x, y] = at(e); w.pincel_web_mouse(x, y, buttons(e)); }),
+      on(c, "pointerup", (e) => {
+        const [x, y] = at(e);
+        if (e.pointerType !== "touch") {
+          w.pincel_web_mouse(x, y, buttons(e));
+          return;
+        }
+        const mine = touch;
+        touch = null;
+        if (!mine) return;
+        if (mine.pressed) {
+          w.pincel_web_mouse(x, y, 0);
+        } else {
+          // The press hasn't been seen yet: let it go by, then release the next frame, so the engine sees both.
+          mine.lifted = true;
+          requestAnimationFrame(() => requestAnimationFrame(() => w.pincel_web_mouse(x, y, 0)));
+        }
+      }),
+      on(c, "pointercancel", (e) => { if (e.pointerType === "touch") { touch = null; w.pincel_web_mouse(NaN, NaN, 0); } }),
       on(c, "pointerleave", (e) => { if (!e.buttons) w.pincel_web_mouse(NaN, NaN, 0); }),
       on(c, "contextmenu", (e) => e.preventDefault()),
       on(c, "wheel", (e) => {

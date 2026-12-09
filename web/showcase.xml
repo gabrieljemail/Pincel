@@ -4,12 +4,12 @@
 	<Stylesheet src="components/luna.xml"/>
 	<Row classes="appbar surface-container" gap="16">
 		<Text classes="h4">Pincel Components</Text>
-		<Text classes="small grow">A component library for Pincel, after JiniesLuna. Pick a group on the left.</Text>
-		<Text id="hook-log" classes="small">hooks: none yet</Text>
+		<Text classes="small grow" compact:visible="false">A component library for Pincel, after JiniesLuna. Pick a group on the left.</Text>
+		<Text id="hook-log" classes="small" compact:visible="false">hooks: none yet</Text>
 		<Button classes="btn tonal" on:click="emit(toggle-theme)"><Text>Light / dark</Text></Button>
 	</Row>
 	<Row weight="1">
-		<Stack classes="drawer" height="fill" overflow="scroll" compact:width="170">
+		<Stack classes="drawer" height="fill" overflow="scroll" compact:width="130">
 			<Text classes="subheader">Components</Text>
 			<Row classes="drawer-item" on:click="show(#g-buttons); hide(#g-chips); hide(#g-cards); hide(#g-badges-and-avatars); hide(#g-lists); hide(#g-fields-and-inputs); hide(#g-navigation); hide(#g-feedback); hide(#g-overlays); hide(#g-typography-elevation-and-shape); show(#m-buttons); hide(#m-chips); hide(#m-cards); hide(#m-badges-and-avatars); hide(#m-lists); hide(#m-fields-and-inputs); hide(#m-navigation); hide(#m-feedback); hide(#m-overlays); hide(#m-typography-elevation-and-shape)">
 				<Stack id="m-buttons" width="4" height="18" cornerRadius="2" background="$primary"/>

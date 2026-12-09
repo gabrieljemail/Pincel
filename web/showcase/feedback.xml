@@ -4,32 +4,32 @@
 	<Text classes="h3">Feedback</Text>
 	<Text classes="body muted">Alerts, a snackbar that hides itself, a tooltip, progress bars and a loading placeholder.</Text>
 	<Stack classes="divider" margin="8 0 12 0"/>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Info alert</Text>
 		</Stack>
 		<Row classes="alert alert-info" width="360">
 			<Text classes="grow">A new version is ready.</Text>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Success alert</Text>
 		</Stack>
 		<Row classes="alert alert-success" width="360">
 			<Text classes="grow">Saved.</Text>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Warning alert</Text>
 		</Stack>
 		<Row classes="alert alert-warning" width="360">
 			<Text classes="grow">Storage is almost full.</Text>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Error alert</Text>
 			<Text classes="small">With a button that dismisses it.</Text>
 		</Stack>
@@ -40,8 +40,8 @@
 			</Button>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Snackbar</Text>
 			<Text classes="small">Click the button: the snackbar rises and hides itself after 3 seconds (autoHide).</Text>
 		</Stack>
@@ -55,8 +55,8 @@
 			</Row>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Tooltip</Text>
 			<Text classes="small">Shows on hover, hides on leave.</Text>
 		</Stack>
@@ -69,24 +69,24 @@
 			</Stack>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Progress</Text>
 		</Stack>
 		<Stack classes="progress" width="260">
 			<Stack classes="progress-bar" width="60%"/>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Thick progress</Text>
 		</Stack>
 		<Stack classes="progress progress-thick" width="260">
 			<Stack classes="progress-bar progress-thick" width="35%"/>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Indeterminate progress</Text>
 			<Text classes="small">An animation, so it runs on its own.</Text>
 		</Stack>
@@ -94,8 +94,8 @@
 			<Stack classes="progress-bar progress-indeterminate"/>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Skeleton</Text>
 			<Text classes="small">A placeholder while content loads.</Text>
 		</Stack>

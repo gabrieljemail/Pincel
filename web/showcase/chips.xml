@@ -4,16 +4,16 @@
 	<Text classes="h3">Chips</Text>
 	<Text classes="body muted">Assist, filter, input and suggestion chips. Filter and input chips respond to clicks without any code.</Text>
 	<Stack classes="divider" margin="8 0 12 0"/>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Assist chip</Text>
 		</Stack>
 		<Button classes="chip chip-assist">
 			<Text>Add to calendar</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Filter chip</Text>
 			<Text classes="small">Click it to select it (two looks, swapped by triggers).</Text>
 		</Stack>
@@ -26,8 +26,8 @@
 			</Button>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Input chip</Text>
 			<Text classes="small">A value you can remove: clicking x hides it and raises a hook.</Text>
 		</Stack>
@@ -36,16 +36,16 @@
 			<Text id="input-chip-x" fontWeight="bold" on:click="hide(#input-chip); emit(chip-removed)">x</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Suggestion chip</Text>
 		</Stack>
 		<Button classes="chip" cornerRadius="999">
 			<Text>Try a suggestion</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Chip with count</Text>
 		</Stack>
 		<Button classes="chip">

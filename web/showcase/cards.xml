@@ -4,8 +4,8 @@
 	<Text classes="h3">Cards</Text>
 	<Text classes="body muted">Elevated, filled and outlined cards, a media card, and one that lifts when the mouse is over it.</Text>
 	<Stack classes="divider" margin="8 0 12 0"/>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Elevated card</Text>
 		</Stack>
 		<Stack classes="card card-elevated" width="260">
@@ -13,8 +13,8 @@
 			<Text classes="body muted">A card lifted by a soft shadow.</Text>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Filled card</Text>
 		</Stack>
 		<Stack classes="card card-filled" width="260">
@@ -22,8 +22,8 @@
 			<Text classes="body muted">A card tinted instead of lifted.</Text>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Outlined card</Text>
 		</Stack>
 		<Stack classes="card card-outlined" width="260">
@@ -31,8 +31,8 @@
 			<Text classes="body muted">A card drawn with a line.</Text>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Media card</Text>
 			<Text classes="small">A picture area on top: put an Image in the media stack.</Text>
 		</Stack>
@@ -52,8 +52,8 @@
 			</Stack>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Hover card</Text>
 			<Text classes="small">Lifts and gets a bigger shadow under the mouse.</Text>
 		</Stack>
@@ -62,8 +62,8 @@
 			<Text classes="body muted">hover:translateY and hover:shadow.</Text>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Clickable card</Text>
 			<Text classes="small">Raises a hook when clicked.</Text>
 		</Stack>
