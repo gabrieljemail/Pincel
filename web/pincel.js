@@ -467,7 +467,7 @@ export class Pincel {
         }
       }),
       on(c, "pointercancel", (e) => { if (e.pointerType === "touch") { touch = null; w.pincel_web_mouse(NaN, NaN, 0); } }),
-      on(c, "pointerleave", (e) => { if (!e.buttons) w.pincel_web_mouse(NaN, NaN, 0); }),
+      on(c, "pointerleave", (e) => { if (!e.buttons && e.pointerType !== "touch") w.pincel_web_mouse(NaN, NaN, 0); }),
       on(c, "contextmenu", (e) => e.preventDefault()),
       on(c, "wheel", (e) => {
         const unit = e.deltaMode === 1 ? 1 : e.deltaMode === 2 ? 10 : 1 / 100;
