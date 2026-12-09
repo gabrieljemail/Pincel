@@ -1389,6 +1389,11 @@ fn shift_rects(el: &mut Element, dy: i32) {
     if el.style.position == Position::Fixed {
         return; // Pinned to the canvas, so scrolling doesn't move it or anything inside it.
     }
+    if !el.style.visible {
+        // Hidden elements aren't laid out again until they show, so their rects must keep the value they were laid out at:
+        // shifting them every frame would pile the scroll up in them.
+        return;
+    }
     el.rect.y += dy;
     for child in &mut el.children {
         shift_rects(child, dy);
@@ -3513,6 +3518,54 @@ mod tests {
             return Some(el);
         }
         el.children.iter().find_map(|ch| find_button(ch, text))
+    }
+
+    #[test]
+    fn a_hidden_section_keeps_its_rects_when_the_page_scrolls() {
+        let mut c = Canvas::new();
+        c.width = 390;
+        c.height = 844;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.root.find_mut("g-overlays").unwrap().style.visible = true;
+        dirty::invalidate();
+        c.draw();
+        // Scroll the Buttons section into view, then hide it, as a tap on another section in the drawer does.
+        c.scroll_y = 100.0;
+        c.scroll_target = 100.0;
+        dirty::invalidate();
+        c.draw();
+        c.root.find_mut("g-buttons").unwrap().style.visible = false;
+        dirty::invalidate();
+        c.draw();
+        let filled = |c: &Canvas| find_button(&c.root, "Filled").map(|b| b.rect.y);
+        let before = filled(&c);
+        for scroll in [8.0f32, 60.0, 120.0] {
+            for _ in 0..3 {
+                c.scroll_y = scroll;
+                c.scroll_target = scroll;
+                dirty::invalidate();
+                c.draw();
+            }
+        }
+        assert_eq!(filled(&c), before, "a hidden button moved while the page scrolled");
+        // Shown again, it is laid out where a fresh layout at the same scroll puts it.
+        c.root.find_mut("g-buttons").unwrap().style.visible = true;
+        c.scroll_y = 120.0;
+        c.scroll_target = 120.0;
+        dirty::invalidate();
+        c.draw();
+        let mut fresh = Canvas::new();
+        fresh.width = 390;
+        fresh.height = 844;
+        fresh.set_time(0.0);
+        fresh.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        fresh.root.find_mut("g-overlays").unwrap().style.visible = true;
+        fresh.scroll_y = 120.0;
+        fresh.scroll_target = 120.0;
+        dirty::invalidate();
+        fresh.draw();
+        assert_eq!(filled(&c), filled(&fresh), "a section shown again is not where a fresh layout puts it");
     }
 
     #[test]
