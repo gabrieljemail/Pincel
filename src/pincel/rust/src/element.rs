@@ -420,7 +420,7 @@ impl Element {
     /// `inherited` is the text style the element inherits, and `shown_above` is whether everything this element is inside
     /// is shown, which is what makes an animation start (and start again after being hidden). Returns whether anything
     /// showing changed, and whether something is still on its way.
-    pub fn advance(&mut self, now: f64, inherited: &TextStyle, shown_above: bool) -> (bool, bool) {
+    pub fn advance(&mut self, now: f64, inherited: &TextStyle, shown_above: bool) -> (bool, bool, bool) {
         let mut structural = self.apply_structural_states();
         let transition = self.style.transition;
         let target = self.resolve_target(inherited);
@@ -528,26 +528,36 @@ impl Element {
         }
 
         let shown = Shown { background, border_color, foreground, opacity, translate_x, translate_y, scale, width, height, corner_radius };
-        let mut changed = structural || self.shown != Some(shown);
+        // Opacity alone can be patched into the commands without a new layout; anything else needs one. `other` is
+        // whether something besides opacity changed.
+        let prev = self.shown;
+        let mut other = structural || prev.map_or(true, |p| Shown { opacity: 0.0, ..p } != Shown { opacity: 0.0, ..shown });
+        let mut changed = other || prev != Some(shown);
         self.shown = Some(shown);
         // Shadow, gradient and text alignment aren't eased: they switch when the states do, which needs a new layout.
         let states = self.state_mask();
         if states != self.discrete_states {
             self.discrete_states = states;
-            changed |= self.state_styles.iter().any(|s| s.delta.has_discrete());
+            let discrete = self.state_styles.iter().any(|s| s.delta.has_discrete());
+            changed |= discrete;
+            other |= discrete;
         }
 
         if self.state_styles.is_empty() {
             self.anims.nums.reset();
-            changed |= self.shown_nums.take().is_some();
+            let had = self.shown_nums.take().is_some();
+            changed |= had;
+            other |= had;
         } else {
             let nums = self.anims.nums.update(target.nums, now, &transition);
             let shown_nums = ShownNums { nums, size: target.size };
-            changed |= self.shown_nums != Some(shown_nums);
+            let moved = self.shown_nums != Some(shown_nums);
+            changed |= moved;
+            other |= moved;
             self.shown_nums = Some(shown_nums);
             moving |= self.anims.nums.is_moving(now, &transition);
         }
-        (changed, moving)
+        (changed, moving, other)
     }
 
     /// Applies the `visible` and `orientation` that the matching state styles say, putting the element's own back when

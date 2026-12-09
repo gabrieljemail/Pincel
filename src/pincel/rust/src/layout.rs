@@ -21,6 +21,8 @@ use crate::text_input::InputKind;
 /// What layout needs to know beyond the element it is laying out: the canvas, for elements placed against it,
 /// and where their draw commands go (they must not scroll, so they are kept apart from the rest).
 pub struct View<'a> {
+    /// Each element that was faded when laid out: what it was faded by, and which commands it covers.
+    pub(crate) fades: Vec<Fade>,
     /// The visible canvas, from (0, 0).
     pub viewport: Rect,
     /// Draw commands for `Fixed` elements, which the canvas draws after (over) everything else.
@@ -34,9 +36,19 @@ pub struct View<'a> {
     pub clip: Option<Rect>,
 }
 
+/// An element whose opacity was applied to the commands it drew: the commands in each list it covers.
+#[derive(Clone, Debug)]
+pub(crate) struct Fade {
+    pub uid: u32,
+    pub opacity: f32,
+    /// The ranges of the scrolling commands it covers, and of the fixed ones.
+    pub out: Vec<std::ops::Range<usize>>,
+    pub fixed: Vec<std::ops::Range<usize>>,
+}
+
 impl<'a> View<'a> {
     pub fn new(viewport: Rect, fixed: &'a mut Vec<DrawCmd>) -> View<'a> {
-        View { viewport, fixed, uses_viewport: false, in_fixed: false, clip: None }
+        View { viewport, fixed, uses_viewport: false, in_fixed: false, clip: None, fades: Vec::new() }
     }
 }
 
@@ -120,7 +132,7 @@ fn fit_radii(radii: [u16; 4], w: i32, h: i32) -> [i32; 4] {
 
 /// Multiplies the alpha of everything in `cmds` by `opacity`, which is how an element's opacity is applied to what it
 /// and the elements inside it have drawn. (A text shadow takes the text's alpha when it is drawn, so it fades too.)
-fn fade(cmds: &mut [DrawCmd], opacity: f32) {
+pub(crate) fn fade(cmds: &mut [DrawCmd], opacity: f32) {
     let scale = |color: &mut Color| color.a *= opacity;
     for cmd in cmds {
         match cmd {
@@ -584,10 +596,19 @@ fn place_out_of_flow(el: &mut Element, container: Rect, neighbours: &Siblings, i
         // Fixed elements don't scroll, so their commands go in their own list (kept in order, drawn last).
         let mut commands = Vec::new();
         let (outer_clip, outer_fixed) = (view.clip.take(), view.in_fixed);
+        let fades_before = view.fades.len();
         view.in_fixed = true;
         layout_fit(el, x - margin_left, y - margin_top, w + margin_left + margin_right, fit, inherited, fonts, &mut commands, view);
         view.in_fixed = outer_fixed;
         view.clip = outer_clip;
+        // The commands made here are about to be appended to the fixed list, so the fades recorded for them move with
+        // them: their scrolling ranges become fixed ones, at the place the commands go.
+        let start = view.fixed.len();
+        for fade in &mut view.fades[fades_before..] {
+            for range in fade.out.drain(..) {
+                fade.fixed.push(start + range.start..start + range.end);
+            }
+        }
         view.fixed.extend(commands);
     } else {
         layout_fit(el, x - margin_left, y - margin_top, w + margin_left + margin_right, fit, inherited, fonts, out, view);
@@ -992,6 +1013,7 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
     if opacity < 1.0 {
         fade(&mut out[out_start..], opacity);
         fade(&mut view.fixed[fixed_start..], opacity);
+        view.fades.push(Fade { uid: el.uid, opacity, out: vec![out_start..out.len()], fixed: vec![fixed_start..view.fixed.len()] });
     }
 
     // And as big as it is scaled to be, about its center, with the boxes the mouse finds following it.

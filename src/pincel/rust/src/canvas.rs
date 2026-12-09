@@ -138,6 +138,11 @@ pub struct Canvas {
     tile_key: Option<TileKey>,
     /// The drawing commands the tiles were drawn from. A change to them drops only the tiles the changed commands reach.
     tile_cmds: Vec<DrawCmd>,
+    /// The faded elements of the last layout, and the fraction of each command's alpha that its fades account for, so an
+    /// opacity change can be applied without laying out again.
+    fades: Vec<crate::layout::Fade>,
+    out_factors: Vec<f32>,
+    fixed_factors: Vec<f32>,
     tiles: Vec<Option<Texture>>,
     /// How many tiles have been rendered in all, so a host can tell a tile was reused.
     pub tile_renders: u64,
@@ -232,6 +237,9 @@ impl Canvas {
             laid_out_revision: None,
             tile_key: None,
             tile_cmds: Vec::new(),
+            fades: Vec::new(),
+            out_factors: Vec::new(),
+            fixed_factors: Vec::new(),
             tiles: Vec::new(),
             tile_renders: 0,
             tile_gen: Vec::new(),
@@ -491,12 +499,13 @@ impl Canvas {
         ));
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
-        let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text, true);
+        let mut opacity = Vec::new();
+        let (colors_changed, moving, other) = advance_colors(&mut self.root, now, &self.text, true, &mut opacity);
         self.animating = moving;
         // The wheel goes to a scrolling element under the mouse first, and only what it leaves goes to the page, which
         // takes it anywhere the cursor is in the canvas (not only over an element) if it has something to scroll.
         let (elements_used_x, elements_used_y) = self.scroll_elements();
-        let mut laid_out = self.layout_if_changed(colors_changed);
+        let mut laid_out = self.refresh_layout(colors_changed, other, &opacity);
         let (logical_w, logical_h) = (self.logical_width() as f32, self.logical_height() as f32);
         let mouse = &self.input.mouse;
         let in_canvas = mouse.x >= 0.0 && mouse.x < logical_w && mouse.y >= 0.0 && mouse.y < logical_h; // False for NaN.
@@ -532,12 +541,13 @@ impl Canvas {
 
         // What the mouse did to each element this draw (hovered, pressed) decides its color, so take the colors again
         // now, or a hover would only show on the draw after the one that saw the mouse.
-        let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text, true);
+        let mut opacity = Vec::new();
+        let (colors_changed, moving, other) = advance_colors(&mut self.root, now, &self.text, true, &mut opacity);
         self.animating = moving;
 
         // An element that changed itself while reacting to input, or whose color just moved, needs the layout redone
         // before it is drawn.
-        if self.layout_if_changed(colors_changed) {
+        if self.refresh_layout(colors_changed, other, &opacity) {
             self.apply_scroll();
             laid_out = true;
         }
@@ -862,6 +872,75 @@ impl Canvas {
         used
     }
 
+    /// Brings the commands up to date with what the elements show. A change to opacity alone is patched into the commands
+    /// that were laid out; anything else, or a layout that is already out of date, takes a new layout. Returns whether
+    /// the tree was laid out.
+    fn refresh_layout(&mut self, changed: bool, other: bool, opacity: &[(u32, f32)]) -> bool {
+        let scale = self.effective_scale();
+        let current = self.laid_out_revision == Some(dirty::revision())
+            && self.laid_out_width == self.width
+            && (!self.layout_uses_viewport || self.laid_out_height == self.height)
+            && self.laid_out_scale == scale;
+        if changed && !other && current && self.patch_fades(opacity) {
+            return false;
+        }
+        self.layout_if_changed(changed)
+    }
+
+    /// Applies opacity changes to the commands from the last layout, without laying out again. Each affected command's
+    /// alpha is scaled by the ratio of its new fade to its old one, which gives what a layout would. Returns false, with
+    /// nothing changed, when that can't be done: an element that wasn't faded at the last layout, or a command whose
+    /// fade was zero, since it has no alpha left to scale.
+    fn patch_fades(&mut self, changed: &[(u32, f32)]) -> bool {
+        if changed.is_empty() {
+            return true;
+        }
+        let mut opacity: Vec<f32> = self.fades.iter().map(|f| f.opacity).collect();
+        for &(uid, value) in changed {
+            let mut found = false;
+            for (fade, o) in self.fades.iter().zip(opacity.iter_mut()) {
+                if fade.uid == uid {
+                    *o = value;
+                    found = true;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        let out = fade_factors(self.cmds.len(), &self.fades, &opacity, false);
+        let fixed = fade_factors(self.fixed_cmds.len(), &self.fades, &opacity, true);
+        let stuck = |old: &[f32], new: &[f32]| old.iter().zip(new).any(|(o, n)| *o < 1e-3 && o != n);
+        if stuck(&self.out_factors, &out) || stuck(&self.fixed_factors, &fixed) {
+            return false;
+        }
+        let uses_scaled = self.uses_scaled;
+        for (i, (&old, &new)) in self.out_factors.iter().zip(&out).enumerate() {
+            if old != new {
+                let ratio = new / old;
+                crate::layout::fade(&mut self.cmds[i..=i], ratio);
+                if uses_scaled {
+                    crate::layout::fade(&mut self.scaled_cmds[i..=i], ratio);
+                }
+            }
+        }
+        for (i, (&old, &new)) in self.fixed_factors.iter().zip(&fixed).enumerate() {
+            if old != new {
+                let ratio = new / old;
+                crate::layout::fade(&mut self.fixed_cmds[i..=i], ratio);
+                if uses_scaled {
+                    crate::layout::fade(&mut self.scaled_fixed_cmds[i..=i], ratio);
+                }
+            }
+        }
+        self.out_factors = out;
+        self.fixed_factors = fixed;
+        for (fade, o) in self.fades.iter_mut().zip(opacity) {
+            fade.opacity = o;
+        }
+        true
+    }
+
     /// Lays the tree out again if it changed since the last time. Returns whether it did.
     fn layout_if_changed(&mut self, force: bool) -> bool {
         let revision = dirty::revision();
@@ -881,7 +960,12 @@ impl Canvas {
         let mut view = View::new(viewport, &mut self.fixed_cmds);
         layout(&mut self.root, 0, 0, avail_w, &self.text, &mut self.fonts, &mut self.cmds, &mut view);
         self.layout_uses_viewport = view.uses_viewport;
+        let fades = std::mem::take(&mut view.fades);
         exit_layout_styles(&mut self.root);
+        let opacity: Vec<f32> = fades.iter().map(|f| f.opacity).collect();
+        self.out_factors = fade_factors(self.cmds.len(), &fades, &opacity, false);
+        self.fixed_factors = fade_factors(self.fixed_cmds.len(), &fades, &opacity, true);
+        self.fades = fades;
 
         // Layout was in logical pixels. Everything drawn from here is in physical ones.
         self.uses_scaled = scale != 1.0;
@@ -1073,16 +1157,36 @@ fn push_glyph_quads(
 /// Updates what every element is showing (colors, numbers, opacity, position, animations). Returns whether any changed,
 /// and whether any is still on its way. `inherited` is the text style the element inherits, and `shown_above` is whether
 /// everything `el` is inside is shown.
-fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool) -> (bool, bool) {
-    let (mut changed, mut moving) = el.advance(now, inherited, shown_above);
+/// Returns whether anything changed, whether anything is still moving, and whether something besides opacity changed.
+/// The elements whose opacity changed are added to `opacity`.
+fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool, opacity: &mut Vec<(u32, f32)>) -> (bool, bool, bool) {
+    let before = el.opacity();
+    let (mut changed, mut moving, mut other) = el.advance(now, inherited, shown_above);
+    if el.opacity() != before {
+        opacity.push((el.uid, el.opacity()));
+    }
     let shown = shown_above && el.style.visible;
     let text = el.text_style(inherited);
     for child in &mut el.children {
-        let (child_changed, child_moving) = advance_colors(child, now, &text, shown);
+        let (child_changed, child_moving, child_other) = advance_colors(child, now, &text, shown, opacity);
         changed |= child_changed;
         moving |= child_moving;
+        other |= child_other;
     }
-    (changed, moving)
+    (changed, moving, other)
+}
+
+/// The fraction of each command's alpha that the fades covering it account for, given each fade's opacity.
+fn fade_factors(len: usize, fades: &[crate::layout::Fade], opacity: &[f32], fixed: bool) -> Vec<f32> {
+    let mut out = vec![1.0; len];
+    for (fade, &o) in fades.iter().zip(opacity) {
+        for range in if fixed { &fade.fixed } else { &fade.out } {
+            for x in &mut out[range.clone()] {
+                *x *= o;
+            }
+        }
+    }
+    out
 }
 
 /// Puts each element's state-resolved style in place of its own for layout, and takes it out again.
@@ -3024,6 +3128,140 @@ mod tests {
             out.extend(rects_of(child));
         }
         out
+    }
+
+    /// Whether two command lists are the same, with each alpha within rounding of the other's.
+    fn same_up_to_alpha(a: &[DrawCmd], b: &[DrawCmd]) -> bool {
+        fn close(x: f32, y: f32) -> bool {
+            (x - y).abs() < 1e-5
+        }
+        fn close_color(x: Color, y: Color) -> bool {
+            close(x.a, y.a) && Color { a: 0.0, ..x } == Color { a: 0.0, ..y }
+        }
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                let mut t = x.clone();
+                // Each alpha is checked against the reference's, then copied over, so the rest is compared exactly.
+                let alphas_ok = match (&mut t, y) {
+                    (DrawCmd::Box { background, border_color, gradient, .. }, DrawCmd::Box { background: bb, border_color: bc, gradient: bg, .. }) => {
+                        let mut ok = close_color(*background, *bb) && close_color(*border_color, *bc);
+                        *background = *bb;
+                        *border_color = *bc;
+                        match (gradient, bg) {
+                            (Some(g), Some(h)) => {
+                                ok &= close_color(g.from, h.from) && close_color(g.to, h.to);
+                                g.from = h.from;
+                                g.to = h.to;
+                            }
+                            (None, None) => {}
+                            _ => ok = false,
+                        }
+                        ok
+                    }
+                    (DrawCmd::Text { color, .. }, DrawCmd::Text { color: bc, .. }) => {
+                        let ok = close_color(*color, *bc);
+                        *color = *bc;
+                        ok
+                    }
+                    (DrawCmd::Image { opacity, .. }, DrawCmd::Image { opacity: bo, .. }) => {
+                        let ok = close(*opacity, *bo);
+                        *opacity = *bo;
+                        ok
+                    }
+                    _ => true,
+                };
+                alphas_ok && t == *y
+            })
+    }
+
+    #[test]
+    fn an_opacity_change_is_patched_into_the_commands_without_a_new_layout() {
+        // At scale 1 and at the phone's 2.625, where the canvas draws from the scaled copies of the commands.
+        for scale in [1.0, 2.625] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml");
+            let fresh = |o: f32| {
+                let mut c = Canvas::new();
+                c.width = 411;
+                c.height = 914;
+                c.scale = scale;
+                c.load_xml_file(&path).unwrap();
+                c.root.children[0].style.opacity = o;
+                c.set_time(0.0);
+                c.draw();
+                c
+            };
+            // The references are laid out first: a layout moves a revision every canvas shares, so one made in the loop
+            // would make the patched canvas look out of date.
+            let steps = [0.25, 0.75, 0.4];
+            let references: Vec<Canvas> = steps.iter().map(|&o| fresh(o)).collect();
+            let mut c = fresh(0.5);
+            let mut now = 0.0;
+            for (&o, reference) in steps.iter().zip(&references) {
+                let layouts = c.layouts;
+                c.root.children[0].style.opacity = o;
+                // The transition starts on the first frame after the change and has run by the next one.
+                c.set_time(now);
+                c.draw();
+                now += 1.0;
+                c.set_time(now);
+                c.draw();
+                assert_eq!(c.layouts, layouts, "scale {scale}: an opacity change is patched, not laid out again (to {o})");
+                // Chained ratios round differently from one layout, so alphas are compared to a tolerance; everything else
+                // has to be exact.
+                assert!(same_up_to_alpha(&c.cmds, &reference.cmds), "scale {scale}: patched commands match a fresh layout (to {o})");
+                assert!(same_up_to_alpha(&c.fixed_cmds, &reference.fixed_cmds), "scale {scale}: and so do the fixed ones (to {o})");
+                let (patched, want) = if c.uses_scaled { (&c.scaled_cmds, &reference.scaled_cmds) } else { (&c.cmds, &reference.cmds) };
+                assert!(same_up_to_alpha(patched, want), "scale {scale}: the drawn copies match too (to {o})");
+            }
+            // Anything else still lays out: a colour change is not an opacity change.
+            let layouts = c.layouts;
+            c.root.children[0].style.background = Color { r: 1, g: 2, b: 3, a: 1.0 };
+            for _ in 0..2 {
+                now += 1.0;
+                c.set_time(now);
+                c.draw();
+            }
+            assert!(c.layouts > layouts, "scale {scale}: a colour change takes a new layout");
+        }
+    }
+
+    #[test]
+    fn a_pinned_element_fades_by_patching_too() {
+        // A pinned element with a pinned child, inside a normal one: the fades of pinned commands have to land in the
+        // right list. No animation runs here, so only the fades change.
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"/></Stack><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff"><Stack id="inner" background="#ff0000" width="20" height="10"/></Stack></Canvas>"##;
+        for scale in [1.0, 2.625] {
+            let fresh = |id: &str, o: f32| {
+                let mut c = Canvas::new();
+                c.width = 411;
+                c.height = 914;
+                c.scale = scale;
+                c.load_xml(xml, Path::new(".")).unwrap();
+                c.root.find_mut(id).expect("the element").style.opacity = o;
+                c.set_time(0.0);
+                c.draw();
+                c
+            };
+            for id in ["pin", "inner", "body", "card"] {
+                let steps = [0.5, 0.2];
+                let references: Vec<Canvas> = steps.iter().map(|&o| fresh(id, o)).collect();
+                // Starts faded, since an element that wasn't faded at the last layout has nothing to patch (and lays out).
+                let mut c = fresh(id, 0.9);
+                let mut now = 0.0;
+                for (&o, reference) in steps.iter().zip(&references) {
+                    let layouts = c.layouts;
+                    c.root.find_mut(id).unwrap().style.opacity = o;
+                    for _ in 0..3 {
+                        now += 0.2;
+                        c.set_time(now);
+                        c.draw();
+                    }
+                    assert_eq!(c.layouts, layouts, "scale {scale}: #{id} fades by patching (to {o})");
+                    assert!(same_up_to_alpha(&c.fixed_cmds, &reference.fixed_cmds), "scale {scale}: #{id} fixed commands match (to {o})");
+                    assert!(same_up_to_alpha(&c.cmds, &reference.cmds), "scale {scale}: #{id} scrolling commands match (to {o})");
+                }
+            }
+        }
     }
 
     #[test]
