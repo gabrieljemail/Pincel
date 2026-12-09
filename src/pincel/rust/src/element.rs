@@ -536,7 +536,8 @@ impl Element {
         let colours_free = matches!(self.widget, Widget::None) && !matches!(self.kind, ElementKind::Input(_));
         let mut other = structural
             || prev.map_or(true, |p| {
-                let opacity_free = |s: Shown| Shown { opacity: 0.0, ..s };
+                // Opacity and scale are patched into the commands, so neither is a layout change by itself.
+                let opacity_free = |s: Shown| Shown { opacity: 0.0, scale: 1.0, ..s };
                 let colour_free = |s: Shown| Shown { background: Color::TRANSPARENT, border_color: Color::TRANSPARENT, ..opacity_free(s) };
                 if colours_free { colour_free(p) != colour_free(shown) } else { opacity_free(p) != opacity_free(shown) }
             });

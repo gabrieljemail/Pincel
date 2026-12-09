@@ -145,6 +145,8 @@ pub struct Canvas {
     fixed_factors: Vec<f32>,
     /// The main box of each element that drew one at the last layout.
     boxes: Vec<crate::layout::BoxRecord>,
+    /// The elements scaled at the last layout, with what they drew before the scale.
+    transforms: Vec<crate::layout::Transform>,
     tiles: Vec<Option<Texture>>,
     /// How many tiles have been rendered in all, so a host can tell a tile was reused.
     pub tile_renders: u64,
@@ -243,6 +245,7 @@ impl Canvas {
             out_factors: Vec::new(),
             fixed_factors: Vec::new(),
             boxes: Vec::new(),
+            transforms: Vec::new(),
             tiles: Vec::new(),
             tile_renders: 0,
             tile_gen: Vec::new(),
@@ -896,9 +899,10 @@ impl Canvas {
     /// wasn't faded or drew no box at the last layout, a fade that was zero (it has no alpha left to scale), or a box that would
     /// stop being drawn.
     fn patch(&mut self, changes: &Changes) -> bool {
-        if changes.opacity.is_empty() && changes.colours.is_empty() {
+        if changes.opacity.is_empty() && changes.colours.is_empty() && changes.scales.is_empty() {
             return true;
         }
+        // Checks first, so a patch that can't be done changes nothing.
         let mut opacity: Vec<f32> = self.fades.iter().map(|f| f.opacity).collect();
         for &(uid, value) in &changes.opacity {
             let mut found = false;
@@ -929,12 +933,26 @@ impl Canvas {
             })
             .collect();
         let Some(boxes) = boxes else { return false };
+        // A scale is patched on an element that was scaled at the last layout, and isn't nested in another scaled one.
+        // Its scale is one of 1.0 (within rounding) or the value itself, as layout reads it.
+        let mut scales = Vec::new();
+        for &(uid, k) in &changes.scales {
+            let mut matches = self.transforms.iter().enumerate().filter(|(_, t)| t.uid == uid);
+            let Some((index, transform)) = matches.next() else { return false };
+            if matches.next().is_some() || transform.nested {
+                return false;
+            }
+            scales.push((index, if (k - 1.0).abs() > 1e-3 { k } else { 1.0 }));
+        }
         let out = fade_factors(self.cmds.len(), &self.fades, &opacity, false);
         let fixed = fade_factors(self.fixed_cmds.len(), &self.fades, &opacity, true);
         let stuck = |old: &[f32], new: &[f32]| old.iter().zip(new).any(|(o, n)| *o < 1e-3 && o != n);
         if stuck(&self.out_factors, &out) || stuck(&self.fixed_factors, &fixed) {
             return false;
         }
+
+        // Apply. Whatever is changed in the commands is changed in the copies a scale starts from too, so a later scale
+        // starts from what is current.
         let uses_scaled = self.uses_scaled;
         let scale = self.effective_scale();
         for (i, (&old, &new)) in self.out_factors.iter().zip(&out).enumerate() {
@@ -944,6 +962,7 @@ impl Canvas {
                 if uses_scaled {
                     crate::layout::fade(&mut self.scaled_cmds[i..=i], ratio);
                 }
+                mirror(&mut self.transforms, false, i, |c| crate::layout::fade(std::slice::from_mut(c), ratio));
             }
         }
         for (i, (&old, &new)) in self.fixed_factors.iter().zip(&fixed).enumerate() {
@@ -953,6 +972,7 @@ impl Canvas {
                 if uses_scaled {
                     crate::layout::fade(&mut self.scaled_fixed_cmds[i..=i], ratio);
                 }
+                mirror(&mut self.transforms, true, i, |c| crate::layout::fade(std::slice::from_mut(c), ratio));
             }
         }
         self.out_factors = out;
@@ -965,12 +985,47 @@ impl Canvas {
                 (&mut self.cmds, &mut self.scaled_cmds, &self.out_factors)
             };
             let factor = factors[record.index];
+            let (new_background, new_border) = (Color { a: background.a * factor, ..background }, Color { a: border.a * factor, ..border });
             if let DrawCmd::Box { background: bg, border_color, .. } = &mut list[record.index] {
-                *bg = Color { a: background.a * factor, ..background };
-                *border_color = Color { a: border.a * factor, ..border };
+                *bg = new_background;
+                *border_color = new_border;
             }
             if uses_scaled {
                 scaled[record.index] = list[record.index].scaled(scale);
+            }
+            mirror(&mut self.transforms, record.fixed, record.index, |c| {
+                if let DrawCmd::Box { background: bg, border_color, .. } = c {
+                    *bg = new_background;
+                    *border_color = new_border;
+                }
+            });
+        }
+        // Scales: each scaled element's commands go back to what they were before the scale, and the scale is applied again
+        // as layout applies it; its rectangles (for hit-testing) follow.
+        for (index, k) in scales {
+            let transform = &mut self.transforms[index];
+            let (cx, cy) = transform.centre;
+            for part in &transform.parts {
+                let (list, scaled) = if part.fixed { (&mut self.fixed_cmds, &mut self.scaled_fixed_cmds) } else { (&mut self.cmds, &mut self.scaled_cmds) };
+                let run = &mut list[part.range.clone()];
+                run.clone_from_slice(&part.pre);
+                if k != 1.0 {
+                    for cmd in run.iter_mut() {
+                        cmd.scaled_about(cx, cy, k, transform.outer_clip);
+                    }
+                }
+                if uses_scaled {
+                    for (dst, src) in scaled[part.range.clone()].iter_mut().zip(list[part.range.clone()].iter()) {
+                        *dst = src.scaled(scale);
+                    }
+                }
+            }
+            transform.k = k;
+            if let Some(el) = self.root.find_uid_mut(transform.uid) {
+                crate::layout::set_rects(el, &mut transform.rects.iter());
+                if k != 1.0 {
+                    crate::layout::scale_rects(el, cx, cy, k);
+                }
             }
         }
         for (fade, o) in self.fades.iter_mut().zip(opacity) {
@@ -1000,6 +1055,8 @@ impl Canvas {
         self.layout_uses_viewport = view.uses_viewport;
         let fades = std::mem::take(&mut view.fades);
         self.boxes = std::mem::take(&mut view.boxes);
+        self.transforms = std::mem::take(&mut view.transforms);
+        crate::layout::mark_nested(&mut self.transforms);
         exit_layout_styles(&mut self.root);
         let opacity: Vec<f32> = fades.iter().map(|f| f.opacity).collect();
         self.out_factors = fade_factors(self.cmds.len(), &fades, &opacity, false);
@@ -1201,15 +1258,19 @@ fn push_glyph_quads(
 pub(crate) struct Changes {
     opacity: Vec<(u32, f32)>,
     colours: Vec<(u32, Color, Color)>,
+    scales: Vec<(u32, f32)>,
 }
 
 /// Returns whether anything changed, whether anything is still moving, and whether something besides opacity and box
 /// colours changed. The changes that can be patched are added to `changes`.
 fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool, changes: &mut Changes) -> (bool, bool, bool) {
-    let (before_opacity, before_background, before_border) = (el.opacity(), el.background(), el.border_color());
+    let (before_opacity, before_background, before_border, before_scale) = (el.opacity(), el.background(), el.border_color(), el.scale());
     let (mut changed, mut moving, mut other) = el.advance(now, inherited, shown_above);
     if el.opacity() != before_opacity {
         changes.opacity.push((el.uid, el.opacity()));
+    }
+    if el.scale() != before_scale {
+        changes.scales.push((el.uid, el.scale()));
     }
     if el.background() != before_background || el.border_color() != before_border {
         changes.colours.push((el.uid, el.background(), el.border_color()));
@@ -1223,6 +1284,17 @@ fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above
         other |= child_other;
     }
     (changed, moving, other)
+}
+
+/// Applies `edit` to the copy of command `index` in each scaled element that has one, so the copies follow the commands.
+fn mirror(transforms: &mut [crate::layout::Transform], fixed: bool, index: usize, edit: impl Fn(&mut DrawCmd)) {
+    for transform in transforms {
+        for part in &mut transform.parts {
+            if part.fixed == fixed && part.range.contains(&index) {
+                edit(&mut part.pre[index - part.range.start]);
+            }
+        }
+    }
 }
 
 /// The fraction of each command's alpha that the fades covering it account for, given each fade's opacity.
@@ -3313,6 +3385,53 @@ mod tests {
         let fresh_pixels = canvas.draw().data.clone();
         assert!(canvas.layouts > layouts, "the reference is a full layout");
         assert!(patched_pixels == fresh_pixels, "the patched pixels match a full layout");
+    }
+
+    #[test]
+    fn a_scale_change_is_applied_from_the_unscaled_commands_without_a_new_layout() {
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"><Stack id="kid" background="#ff0000" width="10" height="10"/></Stack></Stack><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff"><Stack id="inner" background="#00ff00" width="20" height="10"/></Stack></Canvas>"##;
+        for scale in [1.0, 2.625] {
+            for id in ["card", "pin"] {
+                // (scale, opacity) steps for `id`, from a layout where it is already scaled (so there is something to patch).
+                let steps = [(1.0, 0.9), (0.92, 0.9), (0.85, 0.5), (1.0, 1.0), (0.9, 0.8)];
+                let start = (0.85, 0.9);
+                let fresh = |k: f32, o: f32| {
+                    let mut c = Canvas::new();
+                    c.width = 411;
+                    c.height = 914;
+                    c.scale = scale;
+                    c.load_xml(xml, Path::new(".")).unwrap();
+                    let el = c.root.find_mut(id).unwrap();
+                    el.style.scale = k;
+                    el.style.opacity = o;
+                    c.set_time(0.0);
+                    c.draw();
+                    c
+                };
+                // Every reference is laid out first, since a layout moves a revision every canvas shares.
+                let references: Vec<Canvas> = steps.iter().map(|&(k, o)| fresh(k, o)).collect();
+                let mut c = fresh(start.0, start.1);
+                let mut now = 0.0;
+                for (k, (&(scale_to, opacity_to), reference)) in steps.iter().zip(&references).enumerate() {
+                    let layouts = c.layouts;
+                    let el = c.root.find_mut(id).unwrap();
+                    el.style.scale = scale_to;
+                    el.style.opacity = opacity_to;
+                    for _ in 0..3 {
+                        now += 0.2;
+                        c.set_time(now);
+                        c.draw();
+                    }
+                    assert_eq!(c.layouts, layouts, "scale {scale}: step {k} (#{id}) patches its scale without a layout");
+                    assert!(same_up_to_alpha(&c.cmds, &reference.cmds), "scale {scale}: step {k} (#{id}): scrolling commands match");
+                    assert!(same_up_to_alpha(&c.fixed_cmds, &reference.fixed_cmds), "scale {scale}: step {k} (#{id}): fixed commands match");
+                    assert_eq!(rects_of(&c.root), rects_of(&reference.root), "scale {scale}: step {k} (#{id}): hit boxes match");
+                    c.draw();
+                    let differing = c.texture.data.iter().zip(&reference.texture.data).filter(|(a, b)| a != b).count();
+                    assert!(differing == 0, "scale {scale}: step {k} (#{id}): the picture matches ({differing} bytes differ)");
+                }
+            }
+        }
     }
 
     #[test]
