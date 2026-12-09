@@ -531,7 +531,15 @@ impl Element {
         // Opacity alone can be patched into the commands without a new layout; anything else needs one. `other` is
         // whether something besides opacity changed.
         let prev = self.shown;
-        let mut other = structural || prev.map_or(true, |p| Shown { opacity: 0.0, ..p } != Shown { opacity: 0.0, ..shown });
+        // A box's colour is only patched on an element that draws nothing else from its state (a switch's knob, a select's
+        // menu, an input's caret and text are all made at layout), so for those a colour change is a layout too.
+        let colours_free = matches!(self.widget, Widget::None) && !matches!(self.kind, ElementKind::Input(_));
+        let mut other = structural
+            || prev.map_or(true, |p| {
+                let opacity_free = |s: Shown| Shown { opacity: 0.0, ..s };
+                let colour_free = |s: Shown| Shown { background: Color::TRANSPARENT, border_color: Color::TRANSPARENT, ..opacity_free(s) };
+                if colours_free { colour_free(p) != colour_free(shown) } else { opacity_free(p) != opacity_free(shown) }
+            });
         let mut changed = other || prev != Some(shown);
         self.shown = Some(shown);
         // Shadow, gradient and text alignment aren't eased: they switch when the states do, which needs a new layout.

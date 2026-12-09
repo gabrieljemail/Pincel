@@ -143,6 +143,8 @@ pub struct Canvas {
     fades: Vec<crate::layout::Fade>,
     out_factors: Vec<f32>,
     fixed_factors: Vec<f32>,
+    /// The main box of each element that drew one at the last layout.
+    boxes: Vec<crate::layout::BoxRecord>,
     tiles: Vec<Option<Texture>>,
     /// How many tiles have been rendered in all, so a host can tell a tile was reused.
     pub tile_renders: u64,
@@ -240,6 +242,7 @@ impl Canvas {
             fades: Vec::new(),
             out_factors: Vec::new(),
             fixed_factors: Vec::new(),
+            boxes: Vec::new(),
             tiles: Vec::new(),
             tile_renders: 0,
             tile_gen: Vec::new(),
@@ -499,13 +502,13 @@ impl Canvas {
         ));
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
-        let mut opacity = Vec::new();
-        let (colors_changed, moving, other) = advance_colors(&mut self.root, now, &self.text, true, &mut opacity);
+        let mut changes = Changes::default();
+        let (colors_changed, moving, other) = advance_colors(&mut self.root, now, &self.text, true, &mut changes);
         self.animating = moving;
         // The wheel goes to a scrolling element under the mouse first, and only what it leaves goes to the page, which
         // takes it anywhere the cursor is in the canvas (not only over an element) if it has something to scroll.
         let (elements_used_x, elements_used_y) = self.scroll_elements();
-        let mut laid_out = self.refresh_layout(colors_changed, other, &opacity);
+        let mut laid_out = self.refresh_layout(colors_changed, other, &changes);
         let (logical_w, logical_h) = (self.logical_width() as f32, self.logical_height() as f32);
         let mouse = &self.input.mouse;
         let in_canvas = mouse.x >= 0.0 && mouse.x < logical_w && mouse.y >= 0.0 && mouse.y < logical_h; // False for NaN.
@@ -541,13 +544,13 @@ impl Canvas {
 
         // What the mouse did to each element this draw (hovered, pressed) decides its color, so take the colors again
         // now, or a hover would only show on the draw after the one that saw the mouse.
-        let mut opacity = Vec::new();
-        let (colors_changed, moving, other) = advance_colors(&mut self.root, now, &self.text, true, &mut opacity);
+        let mut changes = Changes::default();
+        let (colors_changed, moving, other) = advance_colors(&mut self.root, now, &self.text, true, &mut changes);
         self.animating = moving;
 
         // An element that changed itself while reacting to input, or whose color just moved, needs the layout redone
         // before it is drawn.
-        if self.refresh_layout(colors_changed, other, &opacity) {
+        if self.refresh_layout(colors_changed, other, &changes) {
             self.apply_scroll();
             laid_out = true;
         }
@@ -872,31 +875,32 @@ impl Canvas {
         used
     }
 
-    /// Brings the commands up to date with what the elements show. A change to opacity alone is patched into the commands
-    /// that were laid out; anything else, or a layout that is already out of date, takes a new layout. Returns whether
-    /// the tree was laid out.
-    fn refresh_layout(&mut self, changed: bool, other: bool, opacity: &[(u32, f32)]) -> bool {
+    /// Brings the commands up to date with what the elements show. Opacity and box colours are patched into the commands
+    /// that were laid out; anything else, or a layout that is already out of date, takes a new layout. Returns whether the
+    /// commands changed, which is what a draw looks at (a patch changes them without a layout).
+    fn refresh_layout(&mut self, changed: bool, other: bool, changes: &Changes) -> bool {
         let scale = self.effective_scale();
         let current = self.laid_out_revision == Some(dirty::revision())
             && self.laid_out_width == self.width
             && (!self.layout_uses_viewport || self.laid_out_height == self.height)
             && self.laid_out_scale == scale;
-        if changed && !other && current && self.patch_fades(opacity) {
-            return false;
+        if changed && !other && current && self.patch(changes) {
+            return true;
         }
         self.layout_if_changed(changed)
     }
 
-    /// Applies opacity changes to the commands from the last layout, without laying out again. Each affected command's
-    /// alpha is scaled by the ratio of its new fade to its old one, which gives what a layout would. Returns false, with
-    /// nothing changed, when that can't be done: an element that wasn't faded at the last layout, or a command whose
-    /// fade was zero, since it has no alpha left to scale.
-    fn patch_fades(&mut self, changed: &[(u32, f32)]) -> bool {
-        if changed.is_empty() {
+    /// Applies opacity and box colour changes to the commands from the last layout, without laying out again. An affected
+    /// command's alpha is scaled by the ratio of its new fade to its old one, which gives what a layout would; a box's colour
+    /// takes its new value at its current fade. Returns false, with nothing changed, when that can't be done: an element that
+    /// wasn't faded or drew no box at the last layout, a fade that was zero (it has no alpha left to scale), or a box that would
+    /// stop being drawn.
+    fn patch(&mut self, changes: &Changes) -> bool {
+        if changes.opacity.is_empty() && changes.colours.is_empty() {
             return true;
         }
         let mut opacity: Vec<f32> = self.fades.iter().map(|f| f.opacity).collect();
-        for &(uid, value) in changed {
+        for &(uid, value) in &changes.opacity {
             let mut found = false;
             for (fade, o) in self.fades.iter().zip(opacity.iter_mut()) {
                 if fade.uid == uid {
@@ -908,6 +912,23 @@ impl Canvas {
                 return false;
             }
         }
+        // Every colour change needs a box to put it in, and a box that a layout would still draw: one with a visible background,
+        // or a painted border in a visible colour (what layout draws a box for).
+        let boxes: Option<Vec<crate::layout::BoxRecord>> = changes
+            .colours
+            .iter()
+            .map(|&(uid, background, border)| {
+                let mut matches = self.boxes.iter().filter(|b| b.uid == uid);
+                let record = *matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                let list = if record.fixed { &self.fixed_cmds } else { &self.cmds };
+                let painted = matches!(list.get(record.index), Some(DrawCmd::Box { border: widths, .. }) if widths.iter().any(|&w| w > 0));
+                (background.a > 0.0 || (painted && border.a > 0.0)).then_some(record)
+            })
+            .collect();
+        let Some(boxes) = boxes else { return false };
         let out = fade_factors(self.cmds.len(), &self.fades, &opacity, false);
         let fixed = fade_factors(self.fixed_cmds.len(), &self.fades, &opacity, true);
         let stuck = |old: &[f32], new: &[f32]| old.iter().zip(new).any(|(o, n)| *o < 1e-3 && o != n);
@@ -915,6 +936,7 @@ impl Canvas {
             return false;
         }
         let uses_scaled = self.uses_scaled;
+        let scale = self.effective_scale();
         for (i, (&old, &new)) in self.out_factors.iter().zip(&out).enumerate() {
             if old != new {
                 let ratio = new / old;
@@ -935,6 +957,22 @@ impl Canvas {
         }
         self.out_factors = out;
         self.fixed_factors = fixed;
+        // Boxes take their new colour at the fade they are now at, and their scaled copy follows.
+        for (&(_, background, border), record) in changes.colours.iter().zip(&boxes) {
+            let (list, scaled, factors) = if record.fixed {
+                (&mut self.fixed_cmds, &mut self.scaled_fixed_cmds, &self.fixed_factors)
+            } else {
+                (&mut self.cmds, &mut self.scaled_cmds, &self.out_factors)
+            };
+            let factor = factors[record.index];
+            if let DrawCmd::Box { background: bg, border_color, .. } = &mut list[record.index] {
+                *bg = Color { a: background.a * factor, ..background };
+                *border_color = Color { a: border.a * factor, ..border };
+            }
+            if uses_scaled {
+                scaled[record.index] = list[record.index].scaled(scale);
+            }
+        }
         for (fade, o) in self.fades.iter_mut().zip(opacity) {
             fade.opacity = o;
         }
@@ -961,6 +999,7 @@ impl Canvas {
         layout(&mut self.root, 0, 0, avail_w, &self.text, &mut self.fonts, &mut self.cmds, &mut view);
         self.layout_uses_viewport = view.uses_viewport;
         let fades = std::mem::take(&mut view.fades);
+        self.boxes = std::mem::take(&mut view.boxes);
         exit_layout_styles(&mut self.root);
         let opacity: Vec<f32> = fades.iter().map(|f| f.opacity).collect();
         self.out_factors = fade_factors(self.cmds.len(), &fades, &opacity, false);
@@ -1157,18 +1196,28 @@ fn push_glyph_quads(
 /// Updates what every element is showing (colors, numbers, opacity, position, animations). Returns whether any changed,
 /// and whether any is still on its way. `inherited` is the text style the element inherits, and `shown_above` is whether
 /// everything `el` is inside is shown.
-/// Returns whether anything changed, whether anything is still moving, and whether something besides opacity changed.
-/// The elements whose opacity changed are added to `opacity`.
-fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool, opacity: &mut Vec<(u32, f32)>) -> (bool, bool, bool) {
-    let before = el.opacity();
+/// What a frame changed that a patch can apply without a layout: opacity, and the colours of element boxes.
+#[derive(Default)]
+pub(crate) struct Changes {
+    opacity: Vec<(u32, f32)>,
+    colours: Vec<(u32, Color, Color)>,
+}
+
+/// Returns whether anything changed, whether anything is still moving, and whether something besides opacity and box
+/// colours changed. The changes that can be patched are added to `changes`.
+fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool, changes: &mut Changes) -> (bool, bool, bool) {
+    let (before_opacity, before_background, before_border) = (el.opacity(), el.background(), el.border_color());
     let (mut changed, mut moving, mut other) = el.advance(now, inherited, shown_above);
-    if el.opacity() != before {
-        opacity.push((el.uid, el.opacity()));
+    if el.opacity() != before_opacity {
+        changes.opacity.push((el.uid, el.opacity()));
+    }
+    if el.background() != before_background || el.border_color() != before_border {
+        changes.colours.push((el.uid, el.background(), el.border_color()));
     }
     let shown = shown_above && el.style.visible;
     let text = el.text_style(inherited);
     for child in &mut el.children {
-        let (child_changed, child_moving, child_other) = advance_colors(child, now, &text, shown, opacity);
+        let (child_changed, child_moving, child_other) = advance_colors(child, now, &text, shown, changes);
         changed |= child_changed;
         moving |= child_moving;
         other |= child_other;
@@ -3213,15 +3262,125 @@ mod tests {
                 let (patched, want) = if c.uses_scaled { (&c.scaled_cmds, &reference.scaled_cmds) } else { (&c.cmds, &reference.cmds) };
                 assert!(same_up_to_alpha(patched, want), "scale {scale}: the drawn copies match too (to {o})");
             }
-            // Anything else still lays out: a colour change is not an opacity change.
+            // Anything the patch doesn't cover still lays out: a change to the tree itself.
             let layouts = c.layouts;
-            c.root.children[0].style.background = Color { r: 1, g: 2, b: 3, a: 1.0 };
+            crate::dirty::invalidate();
             for _ in 0..2 {
                 now += 1.0;
                 c.set_time(now);
                 c.draw();
             }
-            assert!(c.layouts > layouts, "scale {scale}: a colour change takes a new layout");
+            assert!(c.layouts > layouts, "scale {scale}: a change to the tree takes a new layout");
+        }
+    }
+
+    #[test]
+    fn a_pressed_button_patched_draws_the_same_pixels_as_a_layout() {
+        let mut canvas = Canvas::new();
+        canvas.width = 400;
+        canvas.height = 300;
+        canvas.scale = 2.0;
+        canvas.set_time(0.0);
+        canvas.root.style.padding.base = 12;
+        canvas.root.style.gap = 8;
+        for label in ["Normal", "Hovered", "Pressed"] {
+            let button = canvas.root.add_child(Element::button(Orientation::Vertical));
+            button.style.transition.duration = 0.0;
+            button.style.padding.base = 10;
+            button.style.background = Color { r: 0, g: 0x60, b: 0xcb, a: 1.0 };
+            button.style.border_size.base = 1;
+            button.style.border_color = Color { r: 0x9a, g: 0xc8, b: 0xff, a: 1.0 };
+            button.style.corner_radius = 8;
+            button.style.hover_background = None;
+            button.style.pressed_background = None;
+            for (key, value) in [("hover:border_width", "3"), ("hover:background", "#2282ed"), ("active:background", "#00498f"), ("hover:corner_radius", "14")] {
+                button.set_style(key, value).unwrap();
+            }
+            button.add_child(Element::text(label));
+        }
+        canvas.draw();
+        let target = canvas.root.children[2].rect;
+        canvas.input.mouse.x = (target.x + 10) as f32 * 2.0;
+        canvas.input.mouse.y = (target.y + 10) as f32 * 2.0;
+        canvas.draw();
+        canvas.input.mouse.buttons |= crate::input::BUTTON_LEFT;
+        canvas.input.mouse.pressed |= crate::input::BUTTON_LEFT;
+        canvas.draw();
+        // The press changes the button's colour, which is patched in; a full layout of the same state must draw the same.
+        let patched_pixels = canvas.draw().data.clone();
+        let layouts = canvas.layouts;
+        crate::dirty::invalidate();
+        let fresh_pixels = canvas.draw().data.clone();
+        assert!(canvas.layouts > layouts, "the reference is a full layout");
+        assert!(patched_pixels == fresh_pixels, "the patched pixels match a full layout");
+    }
+
+    #[test]
+    fn a_box_colour_change_is_patched_into_the_commands_without_a_new_layout() {
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"/></Stack><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff"/></Canvas>"##;
+        let red = Color { r: 255, g: 0, b: 0, a: 1.0 };
+        let green = Color { r: 0, g: 200, b: 60, a: 0.8 };
+        let blue = Color { r: 20, g: 40, b: 255, a: 1.0 };
+        for scale in [1.0, 2.625] {
+            // (element, colour to set, opacity to set) for each step, starting from a layout with each element faded.
+            let steps: [(&str, Color, f32); 4] = [("card", red, 0.9), ("pin", green, 0.9), ("card", green, 0.5), ("pin", blue, 0.6)];
+            // The references are the same state laid out from scratch, built first (a layout moves a shared revision).
+            let fresh = |state: &[(&str, Color, f32)]| {
+                let mut c = Canvas::new();
+                c.width = 411;
+                c.height = 914;
+                c.scale = scale;
+                c.load_xml(xml, Path::new(".")).unwrap();
+                for &(id, colour, o) in state {
+                    let el = c.root.find_mut(id).unwrap();
+                    el.style.background = colour;
+                    el.style.opacity = o;
+                }
+                c.set_time(0.0);
+                c.draw();
+                c
+            };
+            let start: Vec<(&str, Color, f32)> = vec![("card", blue, 0.9), ("pin", Color::WHITE, 0.9)];
+            // Every reference is laid out first, from each state the steps reach.
+            let mut state = start.clone();
+            let mut references = Vec::new();
+            for &(id, colour, o) in &steps {
+                for entry in state.iter_mut().filter(|e| e.0 == id) {
+                    entry.1 = colour;
+                    entry.2 = o;
+                }
+                references.push(fresh(&state));
+            }
+            let mut state = start.clone();
+            let mut c = fresh(&state);
+            let mut now = 0.0;
+            for (k, (&(id, colour, o), reference)) in steps.iter().zip(&references).enumerate() {
+                let layouts = c.layouts;
+                let el = c.root.find_mut(id).unwrap();
+                el.style.background = colour;
+                el.style.opacity = o;
+                for entry in state.iter_mut().filter(|e| e.0 == id) {
+                    entry.1 = colour;
+                    entry.2 = o;
+                }
+                for _ in 0..3 {
+                    now += 0.2;
+                    c.set_time(now);
+                    c.draw();
+                }
+                assert_eq!(c.layouts, layouts, "scale {scale}: step {k} (#{id}) patches its colour without a layout");
+                assert!(same_up_to_alpha(&c.cmds, &reference.cmds), "scale {scale}: step {k}: scrolling commands match");
+                assert!(same_up_to_alpha(&c.fixed_cmds, &reference.fixed_cmds), "scale {scale}: step {k}: fixed commands match");
+            }
+            // A box that would stop being drawn is a layout, not a patch.
+            let layouts = c.layouts;
+            c.root.find_mut("card").unwrap().style.background = Color { a: 0.0, ..blue };
+            for _ in 0..3 {
+                now += 0.2;
+                c.set_time(now);
+                c.draw();
+            }
+            assert!(c.layouts > layouts, "scale {scale}: a box that goes transparent takes a layout");
         }
     }
 

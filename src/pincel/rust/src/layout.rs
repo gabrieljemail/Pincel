@@ -23,6 +23,8 @@ use crate::text_input::InputKind;
 pub struct View<'a> {
     /// Each element that was faded when laid out: what it was faded by, and which commands it covers.
     pub(crate) fades: Vec<Fade>,
+    /// The main box of each element that drew one, where it is, so its colours can be changed without a layout.
+    pub(crate) boxes: Vec<BoxRecord>,
     /// The visible canvas, from (0, 0).
     pub viewport: Rect,
     /// Draw commands for `Fixed` elements, which the canvas draws after (over) everything else.
@@ -34,6 +36,14 @@ pub struct View<'a> {
     /// What the element being laid out has to stay inside, because it is in something that clips or scrolls.
     /// Every draw command made now is given it.
     pub clip: Option<Rect>,
+}
+
+/// An element's main box: its command's index in the list it is in (the fixed list when `fixed`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BoxRecord {
+    pub uid: u32,
+    pub index: usize,
+    pub fixed: bool,
 }
 
 /// An element whose opacity was applied to the commands it drew: the commands in each list it covers.
@@ -48,7 +58,7 @@ pub(crate) struct Fade {
 
 impl<'a> View<'a> {
     pub fn new(viewport: Rect, fixed: &'a mut Vec<DrawCmd>) -> View<'a> {
-        View { viewport, fixed, uses_viewport: false, in_fixed: false, clip: None, fades: Vec::new() }
+        View { viewport, fixed, uses_viewport: false, in_fixed: false, clip: None, fades: Vec::new(), boxes: Vec::new() }
     }
 }
 
@@ -596,7 +606,7 @@ fn place_out_of_flow(el: &mut Element, container: Rect, neighbours: &Siblings, i
         // Fixed elements don't scroll, so their commands go in their own list (kept in order, drawn last).
         let mut commands = Vec::new();
         let (outer_clip, outer_fixed) = (view.clip.take(), view.in_fixed);
-        let fades_before = view.fades.len();
+        let (fades_before, boxes_before) = (view.fades.len(), view.boxes.len());
         view.in_fixed = true;
         layout_fit(el, x - margin_left, y - margin_top, w + margin_left + margin_right, fit, inherited, fonts, &mut commands, view);
         view.in_fixed = outer_fixed;
@@ -607,6 +617,12 @@ fn place_out_of_flow(el: &mut Element, container: Rect, neighbours: &Siblings, i
         for fade in &mut view.fades[fades_before..] {
             for range in fade.out.drain(..) {
                 fade.fixed.push(start + range.start..start + range.end);
+            }
+        }
+        for record in &mut view.boxes[boxes_before..] {
+            if !record.fixed {
+                record.index += start;
+                record.fixed = true;
             }
         }
         view.fixed.extend(commands);
@@ -822,6 +838,10 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
     // The frame that is drawn can differ from the one layout reserved room for (a hover border), and is drawn inside.
     let painted_border = el.painted_border(border);
     if gradient.is_some() || el.background().a > 0.0 || (painted_border.iter().any(|&b| b > 0) && el.border_color().a > 0.0) {
+        // A box with a gradient keeps its colours in the gradient, so only a plain one can be recoloured in place.
+        if gradient.is_none() {
+            view.boxes.push(BoxRecord { uid: el.uid, index: out.len(), fixed: false });
+        }
         out.push(DrawCmd::Box {
             rect,
             background: el.background(),
