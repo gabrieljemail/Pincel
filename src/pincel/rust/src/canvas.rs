@@ -28,6 +28,32 @@ fn is_notches(wheel: f32) -> bool {
     wheel != 0.0 && (wheel - wheel.round()).abs() < 0.01
 }
 
+/// The height of a tile of the page's content, in pixels.
+pub const TILE_HEIGHT: u32 = 256;
+
+/// What the pinned picture was drawn for. Any change to it draws it again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FixedKey {
+    width: u32,
+    height: u32,
+    fonts: u64,
+    subpixel: bool,
+}
+
+/// Why a full layout ran: the first one, a new size or scale, an element animating its layout (position, size or a
+/// discrete state), any other edit to the tree (state styles, focus, set attributes), or a colour, opacity or scale
+/// change that couldn't be patched into the commands.
+pub const LAYOUT_CAUSES: [&str; 5] = ["first", "size", "animated", "tree", "unpatched"];
+
+/// What the tiles were rendered for. Any change to it drops them all.
+#[derive(Clone, Debug, PartialEq)]
+struct TileKey {
+    width: u32,
+    height: u32,
+    background: Color,
+    fonts: u64,
+}
+
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
 ///
 /// Each frame, the host gives the canvas its input (the fields of [`Canvas::input`]) and calls either
@@ -122,6 +148,37 @@ pub struct Canvas {
     // so it is redone only when the tree changed (see `dirty`) or the width did, and moving the content for
     // scrolling is just a shift of the cached rects and commands. The texture is redrawn only when it would differ.
     laid_out_revision: Option<u64>,
+    /// The rendered tiles of the page's content (see [`Canvas::visible_tiles`]), and what they were rendered for.
+    tile_key: Option<TileKey>,
+    /// The drawing commands the tiles were drawn from. A change to them drops only the tiles the changed commands reach.
+    tile_cmds: Vec<DrawCmd>,
+    /// The pinned parts, drawn over the tiles on a transparent picture of their own. They don't scroll, so a scroll
+    /// never draws them again; they are drawn again only when they or the canvas's size, fonts or subpixel setting change.
+    fixed_tex: Texture,
+    fixed_painted: Vec<DrawCmd>,
+    fixed_key: Option<FixedKey>,
+    fixed_gen: u64,
+    /// The faded elements of the last layout, and the fraction of each command's alpha that its fades account for, so an
+    /// opacity change can be applied without laying out again.
+    fades: Vec<crate::layout::Fade>,
+    out_factors: Vec<f32>,
+    fixed_factors: Vec<f32>,
+    /// The main box of each element that drew one at the last layout.
+    boxes: Vec<crate::layout::BoxRecord>,
+    /// The elements scaled at the last layout, with what they drew before the scale.
+    transforms: Vec<crate::layout::Transform>,
+    tiles: Vec<Option<Texture>>,
+    /// How many tiles have been rendered in all, so a host can tell a tile was reused.
+    pub tile_renders: u64,
+    /// Full layouts by cause, in the order of [`LAYOUT_CAUSES`]. They add up to `layouts`.
+    pub layout_causes: [u64; 5],
+    /// The generation each tile was rendered in (`tile_renders` then), so a host can tell it changed.
+    tile_gen: Vec<u64>,
+    /// When set, the host composites the tiles itself: `draw` then renders only the tiles on screen, and not the whole
+    /// page. The texture is then not the picture; see [`Canvas::visible`].
+    pub tiled: bool,
+    /// The tiles the viewport shows at the last draw (empty when tiling doesn't apply).
+    visible: std::ops::Range<u32>,
     laid_out_width: u32,
     laid_out_height: u32,
     laid_out_scale: f32,
@@ -204,6 +261,23 @@ impl Canvas {
             layouts: 0,
             paints: 0,
             laid_out_revision: None,
+            tile_key: None,
+            tile_cmds: Vec::new(),
+            fixed_tex: Texture { width: 0, height: 0, data: Vec::new(), scissor: None },
+            fixed_painted: Vec::new(),
+            fixed_key: None,
+            fixed_gen: 0,
+            fades: Vec::new(),
+            out_factors: Vec::new(),
+            fixed_factors: Vec::new(),
+            boxes: Vec::new(),
+            transforms: Vec::new(),
+            tiles: Vec::new(),
+            tile_renders: 0,
+            layout_causes: [0; 5],
+            tile_gen: Vec::new(),
+            tiled: false,
+            visible: 0..0,
             laid_out_width: 0,
             laid_out_height: 0,
             laid_out_scale: 1.0,
@@ -458,12 +532,13 @@ impl Canvas {
         ));
         // Colors first: a fade that moved a color needs the layout (which bakes colors into draw commands) redone.
         let now = self.now();
-        let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text, true);
+        let mut changes = Changes::default();
+        let (colors_changed, moving, other) = advance_colors(&mut self.root, now, &self.text, true, &mut changes);
         self.animating = moving;
         // The wheel goes to a scrolling element under the mouse first, and only what it leaves goes to the page, which
         // takes it anywhere the cursor is in the canvas (not only over an element) if it has something to scroll.
         let (elements_used_x, elements_used_y) = self.scroll_elements();
-        let mut laid_out = self.layout_if_changed(colors_changed);
+        let mut laid_out = self.refresh_layout(colors_changed, other, &changes);
         let (logical_w, logical_h) = (self.logical_width() as f32, self.logical_height() as f32);
         let mouse = &self.input.mouse;
         let in_canvas = mouse.x >= 0.0 && mouse.x < logical_w && mouse.y >= 0.0 && mouse.y < logical_h; // False for NaN.
@@ -499,12 +574,13 @@ impl Canvas {
 
         // What the mouse did to each element this draw (hovered, pressed) decides its color, so take the colors again
         // now, or a hover would only show on the draw after the one that saw the mouse.
-        let (colors_changed, moving) = advance_colors(&mut self.root, now, &self.text, true);
+        let mut changes = Changes::default();
+        let (colors_changed, moving, other) = advance_colors(&mut self.root, now, &self.text, true, &mut changes);
         self.animating = moving;
 
         // An element that changed itself while reacting to input, or whose color just moved, needs the layout redone
         // before it is drawn.
-        if self.layout_if_changed(colors_changed) {
+        if self.refresh_layout(colors_changed, other, &changes) {
             self.apply_scroll();
             laid_out = true;
         }
@@ -575,9 +651,167 @@ impl Canvas {
     /// only when needed: layout when the tree or the width changed, and rasterizing when the result would look
     /// different (it was laid out again, scrolled, or resized). A call where nothing changed costs almost nothing,
     /// and `version` stays the same, so the host can skip uploading.
+    /// The tiles of the page's content that the viewport shows at the page's current scroll, plus one more on each side,
+    /// rendering the ones not already rendered. Tiles stay until the layout, size, background or fonts change, so a
+    /// scroll only renders the tiles it newly reveals. The pinned parts are not in the tiles: they are drawn over them
+    /// by [`Canvas::fixed_layer`]. Empty when tiling doesn't apply, in which case the whole page is drawn as before.
+    pub fn visible_tiles(&mut self) -> std::ops::Range<u32> {
+        // Drawn from whichever list the canvas draws from: at a scale other than 1 that is the physical one, and the
+        // scroll and content are in physical pixels too.
+        let cmds = if self.uses_scaled { &self.scaled_cmds } else { &self.cmds };
+        let basics_same = self.tile_key.as_ref().is_some_and(|k| {
+            k.width == self.width && k.height == self.height && k.background == self.background && k.fonts == crate::font::library_revision()
+        });
+        if !basics_same {
+            self.tiles.clear();
+            self.tile_gen.clear();
+            self.tile_key = Some(TileKey { width: self.width, height: self.height, background: self.background, fonts: crate::font::library_revision() });
+            self.tile_cmds.clone_from(cmds);
+        } else if self.tile_cmds != *cmds {
+            // A colour that fades, or a hover that changes a fill, changes a few commands, not the page. Only the tiles
+            // those commands reach are drawn again; the rest are kept. A command that moved or was inserted changes
+            // everything after it, which is what its old and new bounds cover too.
+            let mut changed = Vec::new();
+            for i in 0..cmds.len().max(self.tile_cmds.len()) {
+                let (now, before) = (cmds.get(i), self.tile_cmds.get(i));
+                if now == before {
+                    continue;
+                }
+                for cmd in now.into_iter().chain(before) {
+                    changed.push(cmd_bounds(cmd, 0, &mut self.fonts));
+                }
+            }
+            for (index, tile) in self.tiles.iter_mut().enumerate() {
+                let top = index as i64 * i64::from(TILE_HEIGHT);
+                let bottom = top + i64::from(TILE_HEIGHT);
+                let reached = changed.iter().any(|r| r.w > 0 && r.h > 0 && i64::from(r.y) < bottom && i64::from(r.y + r.h) > top);
+                if reached {
+                    *tile = None;
+                }
+            }
+            self.tile_cmds.clone_from(cmds);
+        }
+        let content = if self.uses_scaled { (self.content_height as f32 * self.effective_scale()).ceil() as u32 } else { self.content_height.max(0) as u32 };
+        let top = self.painted_scroll.max(0) as u32;
+        let first = (top / TILE_HEIGHT).saturating_sub(1);
+        let last = (((top + self.height) / TILE_HEIGHT) + 2).min(content.div_ceil(TILE_HEIGHT));
+        for index in first..last {
+            if self.tiles.len() <= index as usize {
+                self.tiles.resize_with(index as usize + 1, || None);
+            }
+            if self.tiles[index as usize].is_none() {
+                let tile = self.render_content_tile(index, TILE_HEIGHT);
+                self.tiles[index as usize] = Some(tile);
+                self.tile_renders += 1;
+                if self.tile_gen.len() <= index as usize {
+                    self.tile_gen.resize(index as usize + 1, 0);
+                }
+                self.tile_gen[index as usize] = self.tile_renders;
+            }
+        }
+        // Tiles the viewport no longer needs are dropped, so the cache is the visible rows plus the margin however long the
+        // page is. Scrolling back renders them again, which costs one tile's drawing.
+        for (index, tile) in self.tiles.iter_mut().enumerate() {
+            if (index as u32) < first || index as u32 >= last {
+                *tile = None;
+            }
+        }
+        first..last
+    }
+
+    /// Bytes the canvas holds for pictures: the whole-page texture, and the tiles kept (with how many there are).
+    pub fn picture_bytes(&self) -> (usize, usize, usize) {
+        let tiles = self.tiles.iter().flatten();
+        (self.texture.data.capacity(), tiles.clone().map(|t| t.data.capacity()).sum(), tiles.count())
+    }
+
+    /// The page's scroll at the last draw, in pixels: the tiles are placed at `tile * TILE_HEIGHT - this`.
+    pub fn tile_scroll(&self) -> i32 {
+        self.painted_scroll
+    }
+
+    /// The generation of a tile: it changes every time the tile is rendered again.
+    pub fn tile_generation(&self, index: u32) -> u64 {
+        self.tile_gen.get(index as usize).copied().unwrap_or(0)
+    }
+
+    /// The tiles the viewport shows at the last draw, when the canvas is tiled.
+    pub fn visible(&self) -> std::ops::Range<u32> {
+        self.visible.clone()
+    }
+
+    /// A tile rendered by [`Canvas::visible_tiles`], if it is still there.
+    pub fn tile(&self, index: u32) -> Option<&Texture> {
+        self.tiles.get(index as usize).and_then(Option::as_ref)
+    }
+
+    /// The pinned parts as a picture with a transparent background, premultiplied, to be drawn over the tiles. `None`
+    /// when the page has no pinned parts (then the tiles are the whole picture). It is drawn again only when the
+    /// pinned commands, the size, the fonts or the subpixel setting change, and not on a scroll.
+    pub fn fixed_layer(&mut self) -> Option<&Texture> {
+        let fixed = if self.uses_scaled { &self.scaled_fixed_cmds } else { &self.fixed_cmds };
+        if fixed.is_empty() {
+            self.fixed_tex.data = Vec::new();
+            self.fixed_key = None;
+            self.fixed_painted.clear();
+            return None;
+        }
+        let key = FixedKey { width: self.width, height: self.height, fonts: crate::font::library_revision(), subpixel: self.subpixel_text };
+        if self.fixed_key != Some(key) || self.fixed_painted != *fixed {
+            self.fixed_tex.reset(self.width, self.height, Color { r: 0, g: 0, b: 0, a: 0.0 });
+            self.fonts.subpixel = self.subpixel_text;
+            self.fixed_tex.execute(fixed, 0, &mut self.fonts);
+            self.fixed_tex.scissor = None;
+            self.fixed_painted.clone_from(fixed);
+            self.fixed_key = Some(key);
+            self.fixed_gen += 1;
+        }
+        Some(&self.fixed_tex)
+    }
+
+    /// Changes every time the pinned picture is drawn again, so a host uploads it only then.
+    pub fn fixed_generation(&self) -> u64 {
+        self.fixed_gen
+    }
+
+    /// Draws one tile of the page's content: the rows `index * tile_h ..` of everything that scrolls, as they are when
+    /// the page is not scrolled at all, into a texture `tile_h` rows tall. The fixed parts are not in it. This is the
+    /// building block of a tiled layer: a scroll then moves tiles instead of drawing the whole page again.
+    /// At a scale other than 1 it draws from the physical list, like the whole page does.
+    pub fn render_content_tile(&mut self, index: u32, tile_h: u32) -> Texture {
+        let (cmds, _) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+        let mut tile = Texture { width: 0, height: 0, data: Vec::new(), scissor: None };
+        tile.reset(self.width, tile_h, self.background);
+        self.fonts.subpixel = self.subpixel_text;
+        let top = (index as i64 * i64::from(tile_h)).min(i64::from(i32::MAX)) as i32;
+        tile.execute(cmds, -top, &mut self.fonts);
+        tile
+    }
+
+    /// Draws as [`Canvas::draw`] does, and says whether the picture changed.
+    pub fn draw_changed(&mut self) -> bool {
+        let before = self.version;
+        self.draw();
+        self.version != before
+    }
+
     pub fn draw(&mut self) -> &Texture {
         let laid_out = self.prepare_draw();
         let scroll = self.paint_scroll();
+        if self.tiled {
+            self.painted_scroll = scroll;
+            self.visible = self.visible_tiles();
+            if !self.visible.is_empty() {
+                // The texture is not the picture now, so the next full draw starts from nothing. Its memory goes back too:
+                // a tiled page never shows it.
+                self.paints = 0;
+                if self.texture.data.capacity() != 0 {
+                    self.texture.data = Vec::new();
+                }
+                return &self.texture;
+            }
+        }
+        self.visible = 0..0;
         let scale = self.effective_scale();
         let size = (self.width, self.height);
         let fonts_revision = crate::font::library_revision();
@@ -697,14 +931,179 @@ impl Canvas {
         used
     }
 
+    /// Brings the commands up to date with what the elements show. Opacity and box colours are patched into the commands
+    /// that were laid out; anything else, or a layout that is already out of date, takes a new layout. Returns whether the
+    /// commands changed, which is what a draw looks at (a patch changes them without a layout).
+    fn refresh_layout(&mut self, changed: bool, other: bool, changes: &Changes) -> bool {
+        let scale = self.effective_scale();
+        let current = self.laid_out_revision == Some(dirty::revision())
+            && self.laid_out_width == self.width
+            && (!self.layout_uses_viewport || self.laid_out_height == self.height)
+            && self.laid_out_scale == scale;
+        if changed && !other && current && self.patch(changes) {
+            return true;
+        }
+        self.layout_if_changed(changed, other)
+    }
+
+    /// Applies opacity and box colour changes to the commands from the last layout, without laying out again. An affected
+    /// command's alpha is scaled by the ratio of its new fade to its old one, which gives what a layout would; a box's colour
+    /// takes its new value at its current fade. Returns false, with nothing changed, when that can't be done: an element that
+    /// wasn't faded or drew no box at the last layout, a fade that was zero (it has no alpha left to scale), or a box that would
+    /// stop being drawn.
+    fn patch(&mut self, changes: &Changes) -> bool {
+        if changes.opacity.is_empty() && changes.colours.is_empty() && changes.scales.is_empty() {
+            return true;
+        }
+        // Checks first, so a patch that can't be done changes nothing.
+        let mut opacity: Vec<f32> = self.fades.iter().map(|f| f.opacity).collect();
+        for &(uid, value) in &changes.opacity {
+            let mut found = false;
+            for (fade, o) in self.fades.iter().zip(opacity.iter_mut()) {
+                if fade.uid == uid {
+                    *o = value;
+                    found = true;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        // Every colour change needs a box to put it in, and a box that a layout would still draw: one with a visible background,
+        // or a painted border in a visible colour (what layout draws a box for).
+        let boxes: Option<Vec<crate::layout::BoxRecord>> = changes
+            .colours
+            .iter()
+            .map(|&(uid, background, border)| {
+                let mut matches = self.boxes.iter().filter(|b| b.uid == uid);
+                let record = *matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                let list = if record.fixed { &self.fixed_cmds } else { &self.cmds };
+                let painted = matches!(list.get(record.index), Some(DrawCmd::Box { border: widths, .. }) if widths.iter().any(|&w| w > 0));
+                (background.a > 0.0 || (painted && border.a > 0.0)).then_some(record)
+            })
+            .collect();
+        let Some(boxes) = boxes else { return false };
+        // A scale is patched on an element that was scaled at the last layout, and isn't nested in another scaled one.
+        // Its scale is one of 1.0 (within rounding) or the value itself, as layout reads it.
+        let mut scales = Vec::new();
+        for &(uid, k) in &changes.scales {
+            let mut matches = self.transforms.iter().enumerate().filter(|(_, t)| t.uid == uid);
+            let Some((index, transform)) = matches.next() else { return false };
+            if matches.next().is_some() || transform.nested {
+                return false;
+            }
+            scales.push((index, if (k - 1.0).abs() > 1e-3 { k } else { 1.0 }));
+        }
+        let out = fade_factors(self.cmds.len(), &self.fades, &opacity, false);
+        let fixed = fade_factors(self.fixed_cmds.len(), &self.fades, &opacity, true);
+        let stuck = |old: &[f32], new: &[f32]| old.iter().zip(new).any(|(o, n)| *o < 1e-3 && o != n);
+        if stuck(&self.out_factors, &out) || stuck(&self.fixed_factors, &fixed) {
+            return false;
+        }
+
+        // Apply. Whatever is changed in the commands is changed in the copies a scale starts from too, so a later scale
+        // starts from what is current.
+        let uses_scaled = self.uses_scaled;
+        let scale = self.effective_scale();
+        for (i, (&old, &new)) in self.out_factors.iter().zip(&out).enumerate() {
+            if old != new {
+                let ratio = new / old;
+                crate::layout::fade(&mut self.cmds[i..=i], ratio);
+                if uses_scaled {
+                    crate::layout::fade(&mut self.scaled_cmds[i..=i], ratio);
+                }
+                mirror(&mut self.transforms, false, i, |c| crate::layout::fade(std::slice::from_mut(c), ratio));
+            }
+        }
+        for (i, (&old, &new)) in self.fixed_factors.iter().zip(&fixed).enumerate() {
+            if old != new {
+                let ratio = new / old;
+                crate::layout::fade(&mut self.fixed_cmds[i..=i], ratio);
+                if uses_scaled {
+                    crate::layout::fade(&mut self.scaled_fixed_cmds[i..=i], ratio);
+                }
+                mirror(&mut self.transforms, true, i, |c| crate::layout::fade(std::slice::from_mut(c), ratio));
+            }
+        }
+        self.out_factors = out;
+        self.fixed_factors = fixed;
+        // Boxes take their new colour at the fade they are now at, and their scaled copy follows.
+        for (&(_, background, border), record) in changes.colours.iter().zip(&boxes) {
+            let (list, scaled, factors) = if record.fixed {
+                (&mut self.fixed_cmds, &mut self.scaled_fixed_cmds, &self.fixed_factors)
+            } else {
+                (&mut self.cmds, &mut self.scaled_cmds, &self.out_factors)
+            };
+            let factor = factors[record.index];
+            let (new_background, new_border) = (Color { a: background.a * factor, ..background }, Color { a: border.a * factor, ..border });
+            if let DrawCmd::Box { background: bg, border_color, .. } = &mut list[record.index] {
+                *bg = new_background;
+                *border_color = new_border;
+            }
+            if uses_scaled {
+                scaled[record.index] = list[record.index].scaled(scale);
+            }
+            mirror(&mut self.transforms, record.fixed, record.index, |c| {
+                if let DrawCmd::Box { background: bg, border_color, .. } = c {
+                    *bg = new_background;
+                    *border_color = new_border;
+                }
+            });
+        }
+        // Scales: each scaled element's commands go back to what they were before the scale, and the scale is applied again
+        // as layout applies it; its rectangles (for hit-testing) follow.
+        for (index, k) in scales {
+            let transform = &mut self.transforms[index];
+            let (cx, cy) = transform.centre;
+            for part in &transform.parts {
+                let (list, scaled) = if part.fixed { (&mut self.fixed_cmds, &mut self.scaled_fixed_cmds) } else { (&mut self.cmds, &mut self.scaled_cmds) };
+                let run = &mut list[part.range.clone()];
+                run.clone_from_slice(&part.pre);
+                if k != 1.0 {
+                    for cmd in run.iter_mut() {
+                        cmd.scaled_about(cx, cy, k, transform.outer_clip);
+                    }
+                }
+                if uses_scaled {
+                    for (dst, src) in scaled[part.range.clone()].iter_mut().zip(list[part.range.clone()].iter()) {
+                        *dst = src.scaled(scale);
+                    }
+                }
+            }
+            transform.k = k;
+            if let Some(el) = self.root.find_uid_mut(transform.uid) {
+                crate::layout::set_rects(el, &mut transform.rects.iter());
+                if k != 1.0 {
+                    crate::layout::scale_rects(el, cx, cy, k);
+                }
+            }
+        }
+        for (fade, o) in self.fades.iter_mut().zip(opacity) {
+            fade.opacity = o;
+        }
+        true
+    }
+
     /// Lays the tree out again if it changed since the last time. Returns whether it did.
-    fn layout_if_changed(&mut self, force: bool) -> bool {
+    fn layout_if_changed(&mut self, force: bool, other: bool) -> bool {
         let revision = dirty::revision();
         let scale = self.effective_scale();
         let size_matches = self.laid_out_width == self.width && (!self.layout_uses_viewport || self.laid_out_height == self.height) && self.laid_out_scale == scale;
         if !force && self.laid_out_revision == Some(revision) && size_matches {
             return false;
         }
+        let cause = if self.laid_out_revision.is_none() {
+            0
+        } else if !size_matches {
+            1
+        } else if self.laid_out_revision != Some(revision) {
+            if other { 2 } else { 3 }
+        } else {
+            4
+        };
 
         let avail_w = self.logical_width();
         // Layout reads the style that state styles (hover, focus...) resolved to, and the elements get their own back.
@@ -716,7 +1115,15 @@ impl Canvas {
         let mut view = View::new(viewport, &mut self.fixed_cmds);
         layout(&mut self.root, 0, 0, avail_w, &self.text, &mut self.fonts, &mut self.cmds, &mut view);
         self.layout_uses_viewport = view.uses_viewport;
+        let fades = std::mem::take(&mut view.fades);
+        self.boxes = std::mem::take(&mut view.boxes);
+        self.transforms = std::mem::take(&mut view.transforms);
+        crate::layout::mark_nested(&mut self.transforms);
         exit_layout_styles(&mut self.root);
+        let opacity: Vec<f32> = fades.iter().map(|f| f.opacity).collect();
+        self.out_factors = fade_factors(self.cmds.len(), &fades, &opacity, false);
+        self.fixed_factors = fade_factors(self.fixed_cmds.len(), &fades, &opacity, true);
+        self.fades = fades;
 
         // Layout was in logical pixels. Everything drawn from here is in physical ones.
         self.uses_scaled = scale != 1.0;
@@ -735,6 +1142,7 @@ impl Canvas {
         self.laid_out_height = self.height;
         self.laid_out_scale = scale;
         self.layouts += 1;
+        self.layout_causes[cause] += 1;
         true
     }
 
@@ -908,16 +1316,61 @@ fn push_glyph_quads(
 /// Updates what every element is showing (colors, numbers, opacity, position, animations). Returns whether any changed,
 /// and whether any is still on its way. `inherited` is the text style the element inherits, and `shown_above` is whether
 /// everything `el` is inside is shown.
-fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool) -> (bool, bool) {
-    let (mut changed, mut moving) = el.advance(now, inherited, shown_above);
+/// What a frame changed that a patch can apply without a layout: opacity, and the colours of element boxes.
+#[derive(Default)]
+pub(crate) struct Changes {
+    opacity: Vec<(u32, f32)>,
+    colours: Vec<(u32, Color, Color)>,
+    scales: Vec<(u32, f32)>,
+}
+
+/// Returns whether anything changed, whether anything is still moving, and whether something besides opacity and box
+/// colours changed. The changes that can be patched are added to `changes`.
+fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool, changes: &mut Changes) -> (bool, bool, bool) {
+    let (before_opacity, before_background, before_border, before_scale) = (el.opacity(), el.background(), el.border_color(), el.scale());
+    let (mut changed, mut moving, mut other) = el.advance(now, inherited, shown_above);
+    if el.opacity() != before_opacity {
+        changes.opacity.push((el.uid, el.opacity()));
+    }
+    if el.scale() != before_scale {
+        changes.scales.push((el.uid, el.scale()));
+    }
+    if el.background() != before_background || el.border_color() != before_border {
+        changes.colours.push((el.uid, el.background(), el.border_color()));
+    }
     let shown = shown_above && el.style.visible;
     let text = el.text_style(inherited);
     for child in &mut el.children {
-        let (child_changed, child_moving) = advance_colors(child, now, &text, shown);
+        let (child_changed, child_moving, child_other) = advance_colors(child, now, &text, shown, changes);
         changed |= child_changed;
         moving |= child_moving;
+        other |= child_other;
     }
-    (changed, moving)
+    (changed, moving, other)
+}
+
+/// Applies `edit` to the copy of command `index` in each scaled element that has one, so the copies follow the commands.
+fn mirror(transforms: &mut [crate::layout::Transform], fixed: bool, index: usize, edit: impl Fn(&mut DrawCmd)) {
+    for transform in transforms {
+        for part in &mut transform.parts {
+            if part.fixed == fixed && part.range.contains(&index) {
+                edit(&mut part.pre[index - part.range.start]);
+            }
+        }
+    }
+}
+
+/// The fraction of each command's alpha that the fades covering it account for, given each fade's opacity.
+fn fade_factors(len: usize, fades: &[crate::layout::Fade], opacity: &[f32], fixed: bool) -> Vec<f32> {
+    let mut out = vec![1.0; len];
+    for (fade, &o) in fades.iter().zip(opacity) {
+        for range in if fixed { &fade.fixed } else { &fade.out } {
+            for x in &mut out[range.clone()] {
+                *x *= o;
+            }
+        }
+    }
+    out
 }
 
 /// Puts each element's state-resolved style in place of its own for layout, and takes it out again.
@@ -935,6 +1388,11 @@ fn exit_layout_styles(el: &mut Element) {
 fn shift_rects(el: &mut Element, dy: i32) {
     if el.style.position == Position::Fixed {
         return; // Pinned to the canvas, so scrolling doesn't move it or anything inside it.
+    }
+    if !el.style.visible {
+        // Hidden elements aren't laid out again until they show, so their rects must keep the value they were laid out at:
+        // shifting them every frame would pile the scroll up in them.
+        return;
     }
     el.rect.y += dy;
     for child in &mut el.children {
@@ -2860,5 +3318,687 @@ mod tests {
         }
         out
     }
+
+    /// Whether two command lists are the same, with each alpha within rounding of the other's.
+    fn same_up_to_alpha(a: &[DrawCmd], b: &[DrawCmd]) -> bool {
+        fn close(x: f32, y: f32) -> bool {
+            (x - y).abs() < 1e-5
+        }
+        fn close_color(x: Color, y: Color) -> bool {
+            close(x.a, y.a) && Color { a: 0.0, ..x } == Color { a: 0.0, ..y }
+        }
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                let mut t = x.clone();
+                // Each alpha is checked against the reference's, then copied over, so the rest is compared exactly.
+                let alphas_ok = match (&mut t, y) {
+                    (DrawCmd::Box { background, border_color, gradient, .. }, DrawCmd::Box { background: bb, border_color: bc, gradient: bg, .. }) => {
+                        let mut ok = close_color(*background, *bb) && close_color(*border_color, *bc);
+                        *background = *bb;
+                        *border_color = *bc;
+                        match (gradient, bg) {
+                            (Some(g), Some(h)) => {
+                                ok &= close_color(g.from, h.from) && close_color(g.to, h.to);
+                                g.from = h.from;
+                                g.to = h.to;
+                            }
+                            (None, None) => {}
+                            _ => ok = false,
+                        }
+                        ok
+                    }
+                    (DrawCmd::Text { color, .. }, DrawCmd::Text { color: bc, .. }) => {
+                        let ok = close_color(*color, *bc);
+                        *color = *bc;
+                        ok
+                    }
+                    (DrawCmd::Image { opacity, .. }, DrawCmd::Image { opacity: bo, .. }) => {
+                        let ok = close(*opacity, *bo);
+                        *opacity = *bo;
+                        ok
+                    }
+                    _ => true,
+                };
+                alphas_ok && t == *y
+            })
+    }
+
+    #[test]
+    fn an_opacity_change_is_patched_into_the_commands_without_a_new_layout() {
+        // At scale 1 and at the phone's 2.625, where the canvas draws from the scaled copies of the commands.
+        for scale in [1.0, 2.625] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml");
+            let fresh = |o: f32| {
+                let mut c = Canvas::new();
+                c.width = 411;
+                c.height = 914;
+                c.scale = scale;
+                c.load_xml_file(&path).unwrap();
+                c.root.children[0].style.opacity = o;
+                c.set_time(0.0);
+                c.draw();
+                c
+            };
+            // The references are laid out first: a layout moves a revision every canvas shares, so one made in the loop
+            // would make the patched canvas look out of date.
+            let steps = [0.25, 0.75, 0.4];
+            let references: Vec<Canvas> = steps.iter().map(|&o| fresh(o)).collect();
+            let mut c = fresh(0.5);
+            let mut now = 0.0;
+            for (&o, reference) in steps.iter().zip(&references) {
+                let layouts = c.layouts;
+                c.root.children[0].style.opacity = o;
+                // The transition starts on the first frame after the change and has run by the next one.
+                c.set_time(now);
+                c.draw();
+                now += 1.0;
+                c.set_time(now);
+                c.draw();
+                assert_eq!(c.layouts, layouts, "scale {scale}: an opacity change is patched, not laid out again (to {o})");
+                // Chained ratios round differently from one layout, so alphas are compared to a tolerance; everything else
+                // has to be exact.
+                assert!(same_up_to_alpha(&c.cmds, &reference.cmds), "scale {scale}: patched commands match a fresh layout (to {o})");
+                assert!(same_up_to_alpha(&c.fixed_cmds, &reference.fixed_cmds), "scale {scale}: and so do the fixed ones (to {o})");
+                let (patched, want) = if c.uses_scaled { (&c.scaled_cmds, &reference.scaled_cmds) } else { (&c.cmds, &reference.cmds) };
+                assert!(same_up_to_alpha(patched, want), "scale {scale}: the drawn copies match too (to {o})");
+            }
+            // Anything the patch doesn't cover still lays out: a change to the tree itself.
+            let layouts = c.layouts;
+            crate::dirty::invalidate();
+            for _ in 0..2 {
+                now += 1.0;
+                c.set_time(now);
+                c.draw();
+            }
+            assert!(c.layouts > layouts, "scale {scale}: a change to the tree takes a new layout");
+        }
+    }
+
+    #[test]
+    fn a_pressed_button_patched_draws_the_same_pixels_as_a_layout() {
+        let mut canvas = Canvas::new();
+        canvas.width = 400;
+        canvas.height = 300;
+        canvas.scale = 2.0;
+        canvas.set_time(0.0);
+        canvas.root.style.padding.base = 12;
+        canvas.root.style.gap = 8;
+        for label in ["Normal", "Hovered", "Pressed"] {
+            let button = canvas.root.add_child(Element::button(Orientation::Vertical));
+            button.style.transition.duration = 0.0;
+            button.style.padding.base = 10;
+            button.style.background = Color { r: 0, g: 0x60, b: 0xcb, a: 1.0 };
+            button.style.border_size.base = 1;
+            button.style.border_color = Color { r: 0x9a, g: 0xc8, b: 0xff, a: 1.0 };
+            button.style.corner_radius = 8;
+            button.style.hover_background = None;
+            button.style.pressed_background = None;
+            for (key, value) in [("hover:border_width", "3"), ("hover:background", "#2282ed"), ("active:background", "#00498f"), ("hover:corner_radius", "14")] {
+                button.set_style(key, value).unwrap();
+            }
+            button.add_child(Element::text(label));
+        }
+        canvas.draw();
+        let target = canvas.root.children[2].rect;
+        canvas.input.mouse.x = (target.x + 10) as f32 * 2.0;
+        canvas.input.mouse.y = (target.y + 10) as f32 * 2.0;
+        canvas.draw();
+        canvas.input.mouse.buttons |= crate::input::BUTTON_LEFT;
+        canvas.input.mouse.pressed |= crate::input::BUTTON_LEFT;
+        canvas.draw();
+        // The press changes the button's colour, which is patched in; a full layout of the same state must draw the same.
+        let patched_pixels = canvas.draw().data.clone();
+        let layouts = canvas.layouts;
+        crate::dirty::invalidate();
+        let fresh_pixels = canvas.draw().data.clone();
+        assert!(canvas.layouts > layouts, "the reference is a full layout");
+        assert!(patched_pixels == fresh_pixels, "the patched pixels match a full layout");
+    }
+
+    #[test]
+    fn a_scale_change_is_applied_from_the_unscaled_commands_without_a_new_layout() {
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"><Stack id="kid" background="#ff0000" width="10" height="10"/></Stack></Stack><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff"><Stack id="inner" background="#00ff00" width="20" height="10"/></Stack></Canvas>"##;
+        for scale in [1.0, 2.625] {
+            for id in ["card", "pin"] {
+                // (scale, opacity) steps for `id`, from a layout where it is already scaled (so there is something to patch).
+                let steps = [(1.0, 0.9), (0.92, 0.9), (0.85, 0.5), (1.0, 1.0), (0.9, 0.8)];
+                let start = (0.85, 0.9);
+                let fresh = |k: f32, o: f32| {
+                    let mut c = Canvas::new();
+                    c.width = 411;
+                    c.height = 914;
+                    c.scale = scale;
+                    c.load_xml(xml, Path::new(".")).unwrap();
+                    let el = c.root.find_mut(id).unwrap();
+                    el.style.scale = k;
+                    el.style.opacity = o;
+                    c.set_time(0.0);
+                    c.draw();
+                    c
+                };
+                // Every reference is laid out first, since a layout moves a revision every canvas shares.
+                let references: Vec<Canvas> = steps.iter().map(|&(k, o)| fresh(k, o)).collect();
+                let mut c = fresh(start.0, start.1);
+                let mut now = 0.0;
+                for (k, (&(scale_to, opacity_to), reference)) in steps.iter().zip(&references).enumerate() {
+                    let layouts = c.layouts;
+                    let el = c.root.find_mut(id).unwrap();
+                    el.style.scale = scale_to;
+                    el.style.opacity = opacity_to;
+                    for _ in 0..3 {
+                        now += 0.2;
+                        c.set_time(now);
+                        c.draw();
+                    }
+                    assert_eq!(c.layouts, layouts, "scale {scale}: step {k} (#{id}) patches its scale without a layout");
+                    assert!(same_up_to_alpha(&c.cmds, &reference.cmds), "scale {scale}: step {k} (#{id}): scrolling commands match");
+                    assert!(same_up_to_alpha(&c.fixed_cmds, &reference.fixed_cmds), "scale {scale}: step {k} (#{id}): fixed commands match");
+                    assert_eq!(rects_of(&c.root), rects_of(&reference.root), "scale {scale}: step {k} (#{id}): hit boxes match");
+                    c.draw();
+                    let differing = c.texture.data.iter().zip(&reference.texture.data).filter(|(a, b)| a != b).count();
+                    assert!(differing == 0, "scale {scale}: step {k} (#{id}): the picture matches ({differing} bytes differ)");
+                }
+            }
+        }
+    }
+
+    fn text_of(el: &Element) -> String {
+        let mut out = match &el.kind {
+            ElementKind::Text(t) => t.clone(),
+            _ => String::new(),
+        };
+        for ch in &el.children {
+            out.push_str(&text_of(ch));
+        }
+        out
+    }
+
+    fn find_button<'a>(el: &'a Element, text: &str) -> Option<&'a Element> {
+        if matches!(el.kind, ElementKind::Button(_)) && text_of(el).contains(text) {
+            return Some(el);
+        }
+        el.children.iter().find_map(|ch| find_button(ch, text))
+    }
+
+    #[test]
+    fn a_hidden_section_keeps_its_rects_when_the_page_scrolls() {
+        let mut c = Canvas::new();
+        c.width = 390;
+        c.height = 844;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.root.find_mut("g-overlays").unwrap().style.visible = true;
+        dirty::invalidate();
+        c.draw();
+        // Scroll the Buttons section into view, then hide it, as a tap on another section in the drawer does.
+        c.scroll_y = 100.0;
+        c.scroll_target = 100.0;
+        dirty::invalidate();
+        c.draw();
+        c.root.find_mut("g-buttons").unwrap().style.visible = false;
+        dirty::invalidate();
+        c.draw();
+        let filled = |c: &Canvas| find_button(&c.root, "Filled").map(|b| b.rect.y);
+        let before = filled(&c);
+        for scroll in [8.0f32, 60.0, 120.0] {
+            for _ in 0..3 {
+                c.scroll_y = scroll;
+                c.scroll_target = scroll;
+                dirty::invalidate();
+                c.draw();
+            }
+        }
+        assert_eq!(filled(&c), before, "a hidden button moved while the page scrolled");
+        // Shown again, it is laid out where a fresh layout at the same scroll puts it.
+        c.root.find_mut("g-buttons").unwrap().style.visible = true;
+        c.scroll_y = 120.0;
+        c.scroll_target = 120.0;
+        dirty::invalidate();
+        c.draw();
+        let mut fresh = Canvas::new();
+        fresh.width = 390;
+        fresh.height = 844;
+        fresh.set_time(0.0);
+        fresh.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        fresh.root.find_mut("g-overlays").unwrap().style.visible = true;
+        fresh.scroll_y = 120.0;
+        fresh.scroll_target = 120.0;
+        dirty::invalidate();
+        fresh.draw();
+        assert_eq!(filled(&c), filled(&fresh), "a section shown again is not where a fresh layout puts it");
+    }
+
+    #[test]
+    fn the_open_dialog_button_opens_the_dialog_at_each_scroll_and_again() {
+        let mut c = Canvas::new();
+        c.width = 390;
+        c.height = 844;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.root.find_mut("g-overlays").unwrap().style.visible = true;
+        dirty::invalidate();
+        c.draw();
+        // The button is far down the page: scroll it to several places on the screen, and tap it there.
+        let content_y = {
+            c.scroll_y = 0.0;
+            c.scroll_target = 0.0;
+            c.draw();
+            find_button(&c.root, "Open dialog").expect("the button").rect.y as f32
+        };
+        for target in [700.0f32, 500.0, 300.0, 120.0] {
+            let scroll = (content_y - target).max(0.0);
+            c.scroll_y = scroll;
+            c.scroll_target = scroll;
+            c.draw();
+            let (rect, text) = {
+                let b = find_button(&c.root, "Open dialog").expect("the button");
+                (b.rect, text_of(b))
+            };
+            let (x, y) = (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
+            assert!(y >= 0.0 && y < 844.0, "{text:?} is on screen at scroll {scroll}");
+            click(&mut c, x, y);
+            c.draw();
+            assert!(c.root.find("dlg").unwrap().style.visible, "the dialog opens at scroll {scroll}");
+            // Tapping the same button again, with nothing else tapped in between: it should open again, as before.
+            c.root.find_mut("dlg").unwrap().style.visible = false;
+            dirty::invalidate();
+            c.draw();
+            click(&mut c, x, y);
+            c.draw();
+            assert!(c.root.find("dlg").unwrap().style.visible, "a second tap opens it again at scroll {scroll}");
+            c.root.find_mut("dlg").unwrap().style.visible = false;
+            dirty::invalidate();
+            c.draw();
+        }
+    }
+
+    #[test]
+    fn each_full_layout_is_counted_under_its_cause() {
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"/></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let cause = |c: &Canvas, name: &str| c.layout_causes[LAYOUT_CAUSES.iter().position(|&n| n == name).unwrap()];
+        assert_eq!(cause(&c, "first"), 1, "the first layout");
+        // A colour change is patched, so it adds no layout at all.
+        c.root.find_mut("card").unwrap().style.background = Color { r: 255, g: 0, b: 0, a: 1.0 };
+        c.set_time(0.5);
+        c.draw();
+        let total = c.layouts;
+        // An edit to the tree is a tree layout.
+        dirty::invalidate();
+        c.set_time(1.0);
+        c.draw();
+        assert_eq!(cause(&c, "tree"), 1);
+        // A new width is a size layout.
+        c.width = 320;
+        c.draw();
+        assert_eq!(cause(&c, "size"), 1);
+        assert_eq!(c.layout_causes.iter().sum::<u64>(), c.layouts, "every layout has a cause");
+        assert!(c.layouts > total);
+    }
+
+    #[test]
+    fn a_box_colour_change_is_patched_into_the_commands_without_a_new_layout() {
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"/></Stack><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff"/></Canvas>"##;
+        let red = Color { r: 255, g: 0, b: 0, a: 1.0 };
+        let green = Color { r: 0, g: 200, b: 60, a: 0.8 };
+        let blue = Color { r: 20, g: 40, b: 255, a: 1.0 };
+        for scale in [1.0, 2.625] {
+            // (element, colour to set, opacity to set) for each step, starting from a layout with each element faded.
+            let steps: [(&str, Color, f32); 4] = [("card", red, 0.9), ("pin", green, 0.9), ("card", green, 0.5), ("pin", blue, 0.6)];
+            // The references are the same state laid out from scratch, built first (a layout moves a shared revision).
+            let fresh = |state: &[(&str, Color, f32)]| {
+                let mut c = Canvas::new();
+                c.width = 411;
+                c.height = 914;
+                c.scale = scale;
+                c.load_xml(xml, Path::new(".")).unwrap();
+                for &(id, colour, o) in state {
+                    let el = c.root.find_mut(id).unwrap();
+                    el.style.background = colour;
+                    el.style.opacity = o;
+                }
+                c.set_time(0.0);
+                c.draw();
+                c
+            };
+            let start: Vec<(&str, Color, f32)> = vec![("card", blue, 0.9), ("pin", Color::WHITE, 0.9)];
+            // Every reference is laid out first, from each state the steps reach.
+            let mut state = start.clone();
+            let mut references = Vec::new();
+            for &(id, colour, o) in &steps {
+                for entry in state.iter_mut().filter(|e| e.0 == id) {
+                    entry.1 = colour;
+                    entry.2 = o;
+                }
+                references.push(fresh(&state));
+            }
+            let mut state = start.clone();
+            let mut c = fresh(&state);
+            let mut now = 0.0;
+            for (k, (&(id, colour, o), reference)) in steps.iter().zip(&references).enumerate() {
+                let layouts = c.layouts;
+                let el = c.root.find_mut(id).unwrap();
+                el.style.background = colour;
+                el.style.opacity = o;
+                for entry in state.iter_mut().filter(|e| e.0 == id) {
+                    entry.1 = colour;
+                    entry.2 = o;
+                }
+                for _ in 0..3 {
+                    now += 0.2;
+                    c.set_time(now);
+                    c.draw();
+                }
+                assert_eq!(c.layouts, layouts, "scale {scale}: step {k} (#{id}) patches its colour without a layout");
+                assert!(same_up_to_alpha(&c.cmds, &reference.cmds), "scale {scale}: step {k}: scrolling commands match");
+                assert!(same_up_to_alpha(&c.fixed_cmds, &reference.fixed_cmds), "scale {scale}: step {k}: fixed commands match");
+            }
+            // A box that would stop being drawn is a layout, not a patch.
+            let layouts = c.layouts;
+            c.root.find_mut("card").unwrap().style.background = Color { a: 0.0, ..blue };
+            for _ in 0..3 {
+                now += 0.2;
+                c.set_time(now);
+                c.draw();
+            }
+            assert!(c.layouts > layouts, "scale {scale}: a box that goes transparent takes a layout");
+        }
+    }
+
+    #[test]
+    fn a_pinned_element_fades_by_patching_too() {
+        // A pinned element with a pinned child, inside a normal one: the fades of pinned commands have to land in the
+        // right list. No animation runs here, so only the fades change.
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"/></Stack><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff"><Stack id="inner" background="#ff0000" width="20" height="10"/></Stack></Canvas>"##;
+        for scale in [1.0, 2.625] {
+            let fresh = |id: &str, o: f32| {
+                let mut c = Canvas::new();
+                c.width = 411;
+                c.height = 914;
+                c.scale = scale;
+                c.load_xml(xml, Path::new(".")).unwrap();
+                c.root.find_mut(id).expect("the element").style.opacity = o;
+                c.set_time(0.0);
+                c.draw();
+                c
+            };
+            for id in ["pin", "inner", "body", "card"] {
+                let steps = [0.5, 0.2];
+                let references: Vec<Canvas> = steps.iter().map(|&o| fresh(id, o)).collect();
+                // Starts faded, since an element that wasn't faded at the last layout has nothing to patch (and lays out).
+                let mut c = fresh(id, 0.9);
+                let mut now = 0.0;
+                for (&o, reference) in steps.iter().zip(&references) {
+                    let layouts = c.layouts;
+                    c.root.find_mut(id).unwrap().style.opacity = o;
+                    for _ in 0..3 {
+                        now += 0.2;
+                        c.set_time(now);
+                        c.draw();
+                    }
+                    assert_eq!(c.layouts, layouts, "scale {scale}: #{id} fades by patching (to {o})");
+                    assert!(same_up_to_alpha(&c.fixed_cmds, &reference.fixed_cmds), "scale {scale}: #{id} fixed commands match (to {o})");
+                    assert!(same_up_to_alpha(&c.cmds, &reference.cmds), "scale {scale}: #{id} scrolling commands match (to {o})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_colour_change_redraws_only_the_tiles_it_reaches_and_each_tile_stays_exact() {
+        let mut c = Canvas::new();
+        c.width = 995;
+        c.height = 1625;
+        c.scale = 2.625;
+        c.tiled = true;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.draw();
+        let visible = c.visible_tiles();
+        assert!(visible.len() >= 4, "the phone shows several tiles");
+        let before: Vec<u64> = visible.clone().map(|i| c.tile_generation(i)).collect();
+        // Recolour one box that sits in the second visible tile, and nothing else.
+        let tile_h = i64::from(TILE_HEIGHT);
+        let target = visible.start + 1;
+        let (lo, hi) = (i64::from(target) * tile_h, (i64::from(target) + 1) * tile_h);
+        // At this scale the canvas draws from the physical list, so that is the one to change.
+        let drawn = if c.uses_scaled { &mut c.scaled_cmds } else { &mut c.cmds };
+        let idx = drawn.iter().position(|cmd| matches!(cmd, DrawCmd::Box { rect, background, .. }
+            if background.a > 0.0 && i64::from(rect.y) >= lo && i64::from(rect.y + rect.h) <= hi && rect.h < TILE_HEIGHT as i32))
+            .expect("a box inside that tile");
+        if let DrawCmd::Box { background, .. } = &mut drawn[idx] {
+            *background = Color { r: 9, g: 200, b: 40, a: 1.0 };
+        }
+        c.draw();
+        c.visible_tiles();
+        for (k, i) in visible.clone().enumerate() {
+            let changed = c.tile_generation(i) != before[k];
+            let (tlo, thi) = (i64::from(i) * tile_h, (i64::from(i) + 1) * tile_h);
+            let reached = matches!(&c.scaled_cmds[idx], DrawCmd::Box { rect, .. } if i64::from(rect.y) < thi && i64::from(rect.y + rect.h) > tlo);
+            assert_eq!(changed, reached, "tile {i}: redrawn only when the recoloured box reaches it");
+            // Whatever was kept or drawn again is the same as a fresh render of that tile.
+            let fresh = c.render_content_tile(i, TILE_HEIGHT);
+            assert!(c.tile(i).unwrap().data == fresh.data, "tile {i} matches a fresh render");
+        }
+        assert!(visible.clone().any(|i| c.tile_generation(i) != 0), "something was drawn");
+    }
+
+    #[test]
+    fn a_tiled_page_keeps_only_the_tiles_near_the_viewport_and_no_whole_page_picture() {
+        let mut c = Canvas::new();
+        c.width = 995;
+        c.height = 1625;
+        c.scale = 2.625;
+        c.tiled = true;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        let mut most = 0;
+        for i in 0..60 {
+            c.input.mouse.x = 200.0;
+            c.input.mouse.y = 500.0;
+            c.input.mouse.scroll_y = -1.0;
+            c.set_time(0.1 * f64::from(i + 1));
+            c.draw();
+            let (texture, tiles, count) = c.picture_bytes();
+            assert_eq!(texture, 0, "a tiled page doesn't keep the whole-page picture");
+            assert_eq!(tiles, count * 995 * 256 * 4);
+            most = most.max(count);
+        }
+        assert!(c.painted_scroll > 0, "the page scrolled");
+        // The viewport is 1625 rows: 7 tiles of 256, one more when it straddles, plus one on each side.
+        assert!(most <= 10, "at most ten tiles at a time, saw {most}");
+    }
+
+    #[test]
+    fn scrolling_reuses_tiles_and_each_cached_tile_is_a_fresh_render() {
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.draw();
+        let first = c.visible_tiles();
+        assert!(!first.is_empty());
+        let renders = c.tile_renders;
+        assert_eq!(renders, u64::from(first.end - first.start), "every visible tile is rendered once");
+        // Scroll a little: the tiles that were already there are reused, and only the newly revealed ones are rendered.
+        for i in 0..6 {
+            c.input.mouse.x = 200.0;
+            c.input.mouse.y = 500.0;
+            c.input.mouse.scroll_y = -1.0;
+            c.set_time(0.1 * f64::from(i + 1));
+            c.draw();
+            c.visible_tiles();
+        }
+        let scrolled = c.painted_scroll;
+        assert!(scrolled > 0, "the page scrolled");
+        let range = c.visible_tiles();
+        let fresh = c.tile_renders - renders;
+        assert!(fresh < u64::from(range.end - range.start) + 10, "scrolling rendered {fresh} tiles");
+        // Every tile in the cache is what a fresh render of that tile gives.
+        for index in range.clone() {
+            let cached = c.tile(index).expect("in range").data.clone();
+            let fresh_tile = c.render_content_tile(index, TILE_HEIGHT).data;
+            assert!(cached == fresh_tile, "tile {index} differs from a fresh render");
+        }
+        // A new size drops them all.
+        c.width = 300;
+        c.draw();
+        c.visible_tiles();
+        assert!(c.tile(first.start).map_or(true, |t| t.width == 300));
+    }
+
+    /// A page taller than its viewport, with a pinned panel over its bottom right, scrolled part way.
+    fn scrolling_page_with_pinned_panel(tiled: bool) -> Canvas {
+        let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="900"><Stack id="a" background="#3366ff" width="80" height="40"/><Stack id="b" background="#ff0000" width="300" height="300" margin="0 0 0 0"/></Stack><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff80"><Stack id="inner" background="#00ff00" width="20" height="10"/></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.tiled = tiled;
+        c.set_time(0.0);
+        c.load_xml(xml, std::path::Path::new(".")).unwrap();
+        c.draw();
+        for i in 0..4 {
+            c.input.mouse.x = 150.0;
+            c.input.mouse.y = 100.0;
+            c.input.mouse.scroll_y = -1.0;
+            c.set_time(0.1 * f64::from(i + 1));
+            c.draw();
+        }
+        c
+    }
+
+    #[test]
+    fn the_pinned_layer_over_the_tiles_is_the_whole_page_picture() {
+        // The reference is built first: building a canvas bumps the shared revision, which would redraw the other one.
+        let mut reference = scrolling_page_with_pinned_panel(false);
+        let reference_picture = reference.draw().data.clone();
+        let mut c = scrolling_page_with_pinned_panel(true);
+        c.draw();
+        let scroll = c.tile_scroll();
+        assert!(scroll > 0, "the page scrolled");
+        assert!(!c.visible().is_empty(), "the page is tiled, with pinned parts");
+        let fixed = c.fixed_layer().expect("the pinned panel has a layer").data.clone();
+        let (w, h) = (300usize, 200usize);
+        for y in 0..h {
+            let row = y + scroll as usize;
+            let tile = c.tile((row / TILE_HEIGHT as usize) as u32).expect("the row's tile is rendered");
+            for x in 0..w {
+                let t = &tile.data[((row % TILE_HEIGHT as usize) * w + x) * 4..][..4];
+                let f = &fixed[(y * w + x) * 4..][..4];
+                let a = 255 - f[3] as i32;
+                for ch in 0..4 {
+                    let got = f[ch] as i32 + t[ch] as i32 * a / 255;
+                    let want = reference_picture[(y * w + x) * 4 + ch] as i32;
+                    assert!((got - want).abs() <= 2, "pixel ({x},{y}) channel {ch}: {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pinned_layer_is_not_drawn_again_by_a_scroll_and_goes_when_the_pinned_parts_do() {
+        let mut c = scrolling_page_with_pinned_panel(true);
+        c.draw();
+        let generation = c.fixed_generation();
+        c.input.mouse.x = 150.0;
+        c.input.mouse.y = 100.0;
+        c.input.mouse.scroll_y = -1.0;
+        c.set_time(1.0);
+        c.draw();
+        assert_eq!(c.fixed_generation(), generation, "a scroll leaves the pinned picture alone");
+        c.load_xml(r##"<Canvas><Stack id="body" background="#202020" width="300" height="900"/></Canvas>"##, std::path::Path::new(".")).unwrap();
+        c.draw();
+        assert!(c.fixed_layer().is_none(), "no pinned parts, no pinned picture");
+    }
+
+    #[test]
+    fn a_tiled_draw_renders_only_the_viewport_and_turning_it_off_gives_the_whole_page_back() {
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        c.draw();
+        let whole = c.draw().data.clone();
+        c.tiled = true;
+        c.draw();
+        let visible = c.visible();
+        assert!(!visible.is_empty());
+        assert!(u64::from(visible.end - visible.start) < u64::from(c.content_height as u32 / TILE_HEIGHT) + 1);
+        c.tiled = false;
+        assert!(c.draw().data == whole, "the whole page is the same as before tiling");
+    }
+
+    #[test]
+    fn tiles_at_the_phone_scale_match_the_full_render() {
+        let mut c = Canvas::new();
+        c.width = 995;
+        c.height = 1625;
+        c.scale = 2.625;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        // Scroll a little so the tiles are not all at the top.
+        for i in 0..8 {
+            c.input.mouse.x = 500.0;
+            c.input.mouse.y = 300.0;
+            c.input.mouse.scroll_y = -1.0;
+            c.set_time(0.05 * f64::from(i + 1));
+            c.draw();
+        }
+        c.tiled = true;
+        c.draw();
+        let range = c.visible();
+        assert!(!range.is_empty(), "tiles apply at the phone's scale");
+        let scroll = i64::from(c.tile_scroll());
+        // The full picture at the same scroll, with tiling off.
+        c.tiled = false;
+        c.paints = 0;
+        let (h, w, full) = {
+            let t = c.draw();
+            (t.height as i64, t.width as usize, t.data.clone())
+        };
+        let row = 4 * w;
+        for index in range.clone() {
+            let tile = c.render_content_tile(index, TILE_HEIGHT);
+            // Tile row j is content row index*T + j, which is on screen at row index*T + j - scroll.
+            for j in 0..TILE_HEIGHT as i64 {
+                let screen = i64::from(index) * i64::from(TILE_HEIGHT) + j - scroll;
+                if screen < 0 || screen >= h {
+                    continue;
+                }
+                let a = &tile.data[j as usize * row..(j as usize + 1) * row];
+                let b = &full[screen as usize * row..(screen as usize + 1) * row];
+                assert!(a == b, "tile {index} row {j} differs from the full picture at screen row {screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_content_tile_is_the_same_rows_as_the_full_render() {
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 2052;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        let (w, h, full) = {
+            let t = c.draw();
+            (t.width as usize, t.height as usize, t.data.clone())
+        };
+        let tile_h = 256u32;
+        for index in 0..(h as u32).div_ceil(tile_h) {
+            let tile = c.render_content_tile(index, tile_h);
+            let first = index as usize * tile_h as usize;
+            let rows = (h - first).min(tile_h as usize);
+            let (a, b) = (first * w * 4, (first + rows) * w * 4);
+            assert!(tile.data[..rows * w * 4] == full[a..b], "tile {index} differs from the full render");
+        }
+    }
+
 }
 

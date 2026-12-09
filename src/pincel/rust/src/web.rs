@@ -202,9 +202,14 @@ pub extern "C" fn pincel_web_frame(seconds: f64) -> u32 {
             c.input.set_mouse(w.mouse.0, w.mouse.1, w.buttons, std::mem::take(&mut w.scroll.0), std::mem::take(&mut w.scroll.1));
             c.input.set_keyboard(std::mem::take(&mut w.keys), std::mem::take(&mut w.text), w.modifiers);
             let (version, dirty) = {
+                // The picture is converted only when it changed (or its size did): converting every frame, even an idle
+                // one, costs more than the drawing a static page needs.
+                let drawn = c.draw_changed();
                 let texture = c.draw();
                 let changed_all = w.pixels.len() != texture.data.len();
-                w.pixels = if changed_all { straight_rgba(texture) } else { straight_rgba_into(texture, std::mem::take(&mut w.pixels)) };
+                if changed_all || drawn {
+                    w.pixels = if changed_all { straight_rgba(texture) } else { straight_rgba_into(texture, std::mem::take(&mut w.pixels)) };
+                }
                 (c.version, c.dirty)
             };
             let changed = version != w.version;
@@ -355,6 +360,48 @@ pub unsafe extern "C" fn pincel_web_file(name: *const u8, name_len: usize, conte
     crate::markup::include::register_file(&text(name, name_len), &text(content, content_len));
 }
 
+/// Registers a font family the page's layouts can name in `fontFamily` (and `<Var name="font">`, for the theme). Each
+/// face is a font file's contents, TrueType or OpenType: regular is needed, and italic, bold and bold italic may be
+/// empty (length 0). Returns 0, or -1 with the reason in the error (`pincel_web_error`) if a file isn't a usable font or
+/// the name is taken.
+///
+/// # Safety
+/// Each pointer and length must describe bytes written from [`pincel_web_alloc`] (or be empty).
+#[no_mangle]
+pub unsafe extern "C" fn pincel_web_font_register(
+    name: *const u8,
+    name_len: usize,
+    regular: *const u8,
+    regular_len: usize,
+    italic: *const u8,
+    italic_len: usize,
+    bold: *const u8,
+    bold_len: usize,
+    bold_italic: *const u8,
+    bold_italic_len: usize,
+) -> i32 {
+    let face = |p: *const u8, n: usize| (n != 0).then(|| std::slice::from_raw_parts(p, n).to_vec());
+    let faces = [face(regular, regular_len), face(italic, italic_len), face(bold, bold_len), face(bold_italic, bold_italic_len)];
+    match crate::font::register_family(&text(name, name_len), faces) {
+        Ok(_) => 0,
+        Err(e) => {
+            with(|w| w.error = e, ());
+            -1
+        }
+    }
+}
+
+/// Draws text with per-channel (LCD) coverage where the background is opaque, or in grayscale. Off by default.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_subpixel(on: bool) {
+    with(|w| {
+        if w.canvas.subpixel_text != on {
+            w.canvas.subpixel_text = on;
+            crate::dirty::invalidate();
+        }
+    }, ());
+}
+
 /// Forgets every registered file (before registering the ones a reload needs).
 #[no_mangle]
 pub extern "C" fn pincel_web_clear_files() {
@@ -414,5 +461,94 @@ pub unsafe extern "C" fn pincel_web_set_variant(name: *const u8, name_len: usize
             }
         },
         false,
+    )
+}
+
+/// Whether the host composites the page's content itself, from tiles (see `pincel_web_tile_ptr`). Set it before the
+/// first frame, and only when the host can draw the tiles; a page the tiles don't apply to is drawn whole as before.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_tiled(tiled: bool) {
+    with(|w| w.canvas.tiled = tiled, ());
+}
+
+/// The first tile the viewport shows at the last frame, and the tile after the last one.
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_first() -> u32 {
+    with(|w| w.canvas.visible().start, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_end() -> u32 {
+    with(|w| w.canvas.visible().end, 0)
+}
+
+/// The pixels of a tile: `TILE_HEIGHT` rows of the canvas's width, straight RGBA, row 0 at the top of the tile.
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_ptr(index: u32) -> *const u8 {
+    with(|w| w.canvas.tile(index).map_or(std::ptr::null(), |t| t.data.as_ptr()), std::ptr::null())
+}
+
+/// Changes every time a tile is rendered again, so a host re-uploads only the tiles whose number changed.
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_generation(index: u32) -> u64 {
+    with(|w| w.canvas.tile_generation(index), 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_height() -> u32 {
+    crate::canvas::TILE_HEIGHT
+}
+
+/// The page's scroll at the last frame, in pixels (the tiles sit at `tile * pincel_web_tile_height() - this`).
+#[no_mangle]
+pub extern "C" fn pincel_web_tile_scroll() -> i32 {
+    with(|w| w.canvas.tile_scroll(), 0)
+}
+
+/// The pinned picture, premultiplied RGBA, drawn over the tiles, or null when the page has no pinned parts. Its size is
+/// the canvas's; it is at the top left and doesn't scroll.
+#[no_mangle]
+pub extern "C" fn pincel_web_fixed_ptr() -> *const u8 {
+    with(|w| w.canvas.fixed_layer().map_or(std::ptr::null(), |t| t.data.as_ptr()), std::ptr::null())
+}
+
+/// Changes every time the pinned picture is drawn again.
+#[no_mangle]
+pub extern "C" fn pincel_web_fixed_generation() -> u64 {
+    with(|w| w.canvas.fixed_generation(), 0)
+}
+
+/// Full layouts run so far, for one cause (an index into `canvas::LAYOUT_CAUSES`). Returned as a number, not a 64-bit integer.
+#[no_mangle]
+pub extern "C" fn pincel_web_layout_cause(index: u32) -> f64 {
+    with(|w| w.canvas.layout_causes.get(index as usize).copied().unwrap_or(0) as f64, 0.0)
+}
+
+/// Full layouts run so far. A patched change (a colour, an opacity or a scale) doesn't add one.
+#[no_mangle]
+pub extern "C" fn pincel_web_layouts() -> u64 {
+    with(|w| w.canvas.layouts, 0)
+}
+
+/// Memory in bytes, by `part`: 0 the module's linear memory (it only grows), 1 the canvas's whole-page picture, 2 the
+/// tiles it keeps, 3 how many tiles, 4 the converted picture handed to the host.
+#[no_mangle]
+pub extern "C" fn pincel_web_memory(part: u32) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    if part == 0 {
+        return (core::arch::wasm32::memory_size(0) * 65536) as f64;
+    }
+    with(
+        |w| {
+            let (texture, tiles, count) = w.canvas.picture_bytes();
+            match part {
+                1 => texture as f64,
+                2 => tiles as f64,
+                3 => count as f64,
+                4 => w.pixels.capacity() as f64,
+                _ => 0.0,
+            }
+        },
+        0.0,
     )
 }

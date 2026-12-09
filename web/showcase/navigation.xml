@@ -4,8 +4,8 @@
 	<Text classes="h3">Navigation</Text>
 	<Text classes="body muted">App bars, a bottom navigation bar, a rail, a drawer, tabs, breadcrumbs, steps and pagination.</Text>
 	<Stack classes="divider" margin="8 0 12 0"/>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Top app bar</Text>
 		</Stack>
 		<Row classes="appbar surface-container" width="420">
@@ -15,8 +15,8 @@
 			</Button>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Primary app bar</Text>
 		</Stack>
 		<Row classes="appbar appbar-primary" width="420">
@@ -26,8 +26,8 @@
 			</Button>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Navigation bar</Text>
 			<Text classes="small">Bottom bar with four destinations.</Text>
 		</Stack>
@@ -58,8 +58,8 @@
 			</Stack>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Navigation rail</Text>
 		</Stack>
 		<Stack classes="rail surface-container r16" height="260">
@@ -86,8 +86,8 @@
 			</Stack>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Navigation drawer</Text>
 		</Stack>
 		<Stack classes="drawer" height="280">
@@ -109,8 +109,8 @@
 			</Row>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Tabs</Text>
 			<Text classes="small">Click a tab: it shows its panel, its line, and hides the others.</Text>
 		</Stack>
@@ -136,8 +136,8 @@
 			</Stack>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Pill tabs</Text>
 			<Text classes="small">Segmented, with a hover state.</Text>
 		</Stack>
@@ -153,8 +153,8 @@
 			</Button>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Breadcrumbs</Text>
 		</Stack>
 		<Row gap="8" alignItems="center">
@@ -165,8 +165,8 @@
 			<Text classes="body" fontWeight="semibold">Data</Text>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Stepper</Text>
 		</Stack>
 		<Row gap="8" alignItems="center">
@@ -183,8 +183,8 @@
 			</Stack>
 		</Row>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Pagination</Text>
 		</Stack>
 		<Row gap="4" alignItems="center">

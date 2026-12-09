@@ -21,6 +21,12 @@ use crate::text_input::InputKind;
 /// What layout needs to know beyond the element it is laying out: the canvas, for elements placed against it,
 /// and where their draw commands go (they must not scroll, so they are kept apart from the rest).
 pub struct View<'a> {
+    /// Each element that was faded when laid out: what it was faded by, and which commands it covers.
+    pub(crate) fades: Vec<Fade>,
+    /// The main box of each element that drew one, where it is, so its colours can be changed without a layout.
+    pub(crate) boxes: Vec<BoxRecord>,
+    /// The elements that were scaled when laid out, with what they drew before the scale (see `Transform`).
+    pub(crate) transforms: Vec<Transform>,
     /// The visible canvas, from (0, 0).
     pub viewport: Rect,
     /// Draw commands for `Fixed` elements, which the canvas draws after (over) everything else.
@@ -34,9 +40,84 @@ pub struct View<'a> {
     pub clip: Option<Rect>,
 }
 
+/// A run of one command list, as it was before its element was scaled.
+#[derive(Clone, Debug)]
+pub(crate) struct Part {
+    pub fixed: bool,
+    pub range: std::ops::Range<usize>,
+    pub pre: Vec<DrawCmd>,
+}
+
+/// An element that was scaled when laid out. Its commands and rectangles are kept as they were before the scale, so a new
+/// scale is applied to those in the same way layout applies one, and gives what a layout would. `nested` is set for an
+/// element inside another scaled one, whose scale is not patched (the outer one would have to be applied again too).
+#[derive(Clone, Debug)]
+pub(crate) struct Transform {
+    pub uid: u32,
+    /// The scale in effect (1.0 when it is within rounding of none), and the point it is about.
+    pub k: f32,
+    pub centre: (f32, f32),
+    pub outer_clip: Option<Rect>,
+    pub parts: Vec<Part>,
+    /// The element's rectangle and those of everything in it, in order, before the scale.
+    pub rects: Vec<Rect>,
+    pub nested: bool,
+}
+
+/// Every rectangle in the tree under `el`, in order, starting with `el`'s own.
+pub(crate) fn collect_rects(el: &Element, out: &mut Vec<Rect>) {
+    out.push(el.rect);
+    for child in &el.children {
+        collect_rects(child, out);
+    }
+}
+
+/// Puts rectangles back on the tree under `el`, in the order `collect_rects` gives them.
+pub(crate) fn set_rects<'a>(el: &mut Element, rects: &mut impl Iterator<Item = &'a Rect>) {
+    if let Some(&rect) = rects.next() {
+        el.rect = rect;
+    }
+    for child in &mut el.children {
+        set_rects(child, rects);
+    }
+}
+
+/// Marks the transforms whose commands overlap another's, which are nested in one another.
+pub(crate) fn mark_nested(transforms: &mut [Transform]) {
+    for i in 0..transforms.len() {
+        for j in i + 1..transforms.len() {
+            let overlap = transforms[i].parts.iter().any(|a| {
+                transforms[j].parts.iter().any(|b| a.fixed == b.fixed && a.range.start < b.range.end && b.range.start < a.range.end)
+            });
+            if overlap {
+                transforms[i].nested = true;
+                transforms[j].nested = true;
+            }
+        }
+    }
+}
+
+/// An element's main box: its command's index in the list it is in (the fixed list when `fixed`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BoxRecord {
+    pub uid: u32,
+    pub index: usize,
+    pub fixed: bool,
+}
+
+/// An element whose opacity was applied to the commands it drew: the commands in each list it covers.
+#[derive(Clone, Debug)]
+pub(crate) struct Fade {
+    pub uid: u32,
+    pub opacity: f32,
+    /// The ranges of the scrolling commands it covers, and of the fixed ones.
+    pub out: Vec<std::ops::Range<usize>>,
+    pub fixed: Vec<std::ops::Range<usize>>,
+}
+
 impl<'a> View<'a> {
     pub fn new(viewport: Rect, fixed: &'a mut Vec<DrawCmd>) -> View<'a> {
-        View { viewport, fixed, uses_viewport: false, in_fixed: false, clip: None }
+        View { viewport, fixed, uses_viewport: false, in_fixed: false, clip: None, fades: Vec::new(), boxes: Vec::new(), transforms: Vec::new() }
     }
 }
 
@@ -120,7 +201,7 @@ fn fit_radii(radii: [u16; 4], w: i32, h: i32) -> [i32; 4] {
 
 /// Multiplies the alpha of everything in `cmds` by `opacity`, which is how an element's opacity is applied to what it
 /// and the elements inside it have drawn. (A text shadow takes the text's alpha when it is drawn, so it fades too.)
-fn fade(cmds: &mut [DrawCmd], opacity: f32) {
+pub(crate) fn fade(cmds: &mut [DrawCmd], opacity: f32) {
     let scale = |color: &mut Color| color.a *= opacity;
     for cmd in cmds {
         match cmd {
@@ -584,10 +665,33 @@ fn place_out_of_flow(el: &mut Element, container: Rect, neighbours: &Siblings, i
         // Fixed elements don't scroll, so their commands go in their own list (kept in order, drawn last).
         let mut commands = Vec::new();
         let (outer_clip, outer_fixed) = (view.clip.take(), view.in_fixed);
+        let (fades_before, boxes_before, transforms_before) = (view.fades.len(), view.boxes.len(), view.transforms.len());
         view.in_fixed = true;
         layout_fit(el, x - margin_left, y - margin_top, w + margin_left + margin_right, fit, inherited, fonts, &mut commands, view);
         view.in_fixed = outer_fixed;
         view.clip = outer_clip;
+        // The commands made here are about to be appended to the fixed list, so the fades recorded for them move with
+        // them: their scrolling ranges become fixed ones, at the place the commands go.
+        let start = view.fixed.len();
+        for fade in &mut view.fades[fades_before..] {
+            for range in fade.out.drain(..) {
+                fade.fixed.push(start + range.start..start + range.end);
+            }
+        }
+        for record in &mut view.boxes[boxes_before..] {
+            if !record.fixed {
+                record.index += start;
+                record.fixed = true;
+            }
+        }
+        for transform in &mut view.transforms[transforms_before..] {
+            for part in &mut transform.parts {
+                if !part.fixed {
+                    part.range = start + part.range.start..start + part.range.end;
+                    part.fixed = true;
+                }
+            }
+        }
         view.fixed.extend(commands);
     } else {
         layout_fit(el, x - margin_left, y - margin_top, w + margin_left + margin_right, fit, inherited, fonts, out, view);
@@ -801,6 +905,10 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
     // The frame that is drawn can differ from the one layout reserved room for (a hover border), and is drawn inside.
     let painted_border = el.painted_border(border);
     if gradient.is_some() || el.background().a > 0.0 || (painted_border.iter().any(|&b| b > 0) && el.border_color().a > 0.0) {
+        // A box with a gradient keeps its colours in the gradient, so only a plain one can be recoloured in place.
+        if gradient.is_none() {
+            view.boxes.push(BoxRecord { uid: el.uid, index: out.len(), fixed: false });
+        }
         out.push(DrawCmd::Box {
             rect,
             background: el.background(),
@@ -992,6 +1100,7 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
     if opacity < 1.0 {
         fade(&mut out[out_start..], opacity);
         fade(&mut view.fixed[fixed_start..], opacity);
+        view.fades.push(Fade { uid: el.uid, opacity, out: vec![out_start..out.len()], fixed: vec![fixed_start..view.fixed.len()] });
     }
 
     // And as big as it is scaled to be, about its center, with the boxes the mouse finds following it.
@@ -999,6 +1108,16 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
     if (k - 1.0).abs() > 1e-3 {
         let (cx, cy) = (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
         let outer = outer_clip_for_scale;
+        // What is drawn before the scale is kept, so a new scale can be applied to it (see `Transform`).
+        let mut parts = Vec::new();
+        if out.len() > out_start {
+            parts.push(Part { fixed: false, range: out_start..out.len(), pre: out[out_start..].to_vec() });
+        }
+        if view.fixed.len() > fixed_start {
+            parts.push(Part { fixed: true, range: fixed_start..view.fixed.len(), pre: view.fixed[fixed_start..].to_vec() });
+        }
+        let mut rects = Vec::new();
+        collect_rects(el, &mut rects);
         for cmd in &mut out[out_start..] {
             cmd.scaled_about(cx, cy, k, outer);
         }
@@ -1006,11 +1125,12 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
             cmd.scaled_about(cx, cy, k, outer);
         }
         scale_rects(el, cx, cy, k);
+        view.transforms.push(Transform { uid: el.uid, k, centre: (cx, cy), outer_clip: outer, parts, rects, nested: false });
     }
 }
 
 /// Scales the boxes `el` and what is in it were laid out in, about `(cx, cy)`, so hit-testing follows the drawing.
-fn scale_rects(el: &mut Element, cx: f32, cy: f32, k: f32) {
+pub(crate) fn scale_rects(el: &mut Element, cx: f32, cy: f32, k: f32) {
     let edge = |v: i32, c: f32| (c + (v as f32 - c) * k).round() as i32;
     let r = el.rect;
     let (x0, y0, x1, y1) = (edge(r.x, cx), edge(r.y, cy), edge(r.x + r.w, cx), edge(r.y + r.h, cy));

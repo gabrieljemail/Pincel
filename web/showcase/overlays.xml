@@ -4,8 +4,8 @@
 	<Text classes="h3">Overlays</Text>
 	<Text classes="body muted">Dialogs, a confirm dialog that must be answered, bottom and side sheets, and a menu. Dialogs and sheets are Modals: a scrim over the canvas that closes on a click outside or Escape.</Text>
 	<Stack classes="divider" margin="8 0 12 0"/>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Dialog</Text>
 			<Text classes="small">A Modal with a dialog inside.</Text>
 		</Stack>
@@ -29,8 +29,8 @@
 			</Modal>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Confirm dialog</Text>
 			<Text classes="small">dismiss=false: only its own buttons close it.</Text>
 		</Stack>
@@ -54,8 +54,8 @@
 			</Modal>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Form dialog</Text>
 		</Stack>
 		<Stack>
@@ -79,8 +79,8 @@
 			</Modal>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Bottom sheet</Text>
 		</Stack>
 		<Stack>
@@ -103,8 +103,8 @@
 			</Modal>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Side sheet</Text>
 		</Stack>
 		<Stack>
@@ -129,8 +129,8 @@
 			</Modal>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Menu</Text>
 			<Text classes="small">Opens under its button; Escape does not close it, picking an item (or the button again) does.</Text>
 		</Stack>

@@ -4,8 +4,8 @@
 	<Text classes="h3">Lists</Text>
 	<Text classes="body muted">List items with leading marks and trailing text, selected rows, subheaders and dividers.</Text>
 	<Stack classes="divider" margin="8 0 12 0"/>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">List</Text>
 		</Stack>
 		<Stack classes="list surface-container r12 p8" width="320">
@@ -43,14 +43,14 @@
 			</Row>
 		</Stack>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Divider</Text>
 		</Stack>
 		<Stack classes="divider" width="240"/>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Subheader</Text>
 		</Stack>
 		<Text classes="subheader">Subheader</Text>

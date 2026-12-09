@@ -60,8 +60,8 @@ fn main() {
         for component in group.elements() {
             let cname = &component.attr("name").unwrap().value;
             let note = component.attr("note").map_or("", |a| a.value.as_str());
-            let _ = writeln!(part, "\t<Row gap=\"24\" alignItems=\"center\" padding=\"10 0\">");
-            let _ = writeln!(part, "\t\t<Stack width=\"200\" gap=\"2\">");
+            let _ = writeln!(part, "\t<Row gap=\"24\" alignItems:y=\"center\" padding=\"10 0\" orientation=\"horizontal\" compact:orientation=\"vertical\" compact:gap=\"8\">");
+            let _ = writeln!(part, "\t\t<Stack width=\"200\" compact:width=\"150\" gap=\"2\">");
             let _ = writeln!(part, "\t\t\t<Text classes=\"label\">{}</Text>", escape(cname));
             if !note.is_empty() {
                 let _ = writeln!(part, "\t\t\t<Text classes=\"small\">{}</Text>", escape(note));
@@ -114,12 +114,12 @@ fn main() {
     let _ = writeln!(page, "\t<Stylesheet src=\"components/luna.xml\"/>");
     let _ = writeln!(page, "\t<Row classes=\"appbar surface-container\" gap=\"16\">");
     let _ = writeln!(page, "\t\t<Text classes=\"h4\">Pincel Components</Text>");
-    let _ = writeln!(page, "\t\t<Text classes=\"small grow\">A component library for Pincel, after JiniesLuna. Pick a group on the left.</Text>");
-    let _ = writeln!(page, "\t\t<Text id=\"hook-log\" classes=\"small\">hooks: none yet</Text>");
+    let _ = writeln!(page, "\t\t<Text classes=\"small grow\" compact:visible=\"false\">A component library for Pincel, after JiniesLuna. Pick a group on the left.</Text>");
+    let _ = writeln!(page, "\t\t<Text id=\"hook-log\" classes=\"small\" compact:visible=\"false\">hooks: none yet</Text>");
     let _ = writeln!(page, "\t\t<Button classes=\"btn tonal\" on:click=\"emit(toggle-theme)\"><Text>Light / dark</Text></Button>");
     let _ = writeln!(page, "\t</Row>");
     let _ = writeln!(page, "\t<Row weight=\"1\">");
-    let _ = writeln!(page, "\t\t<Stack classes=\"drawer\" height=\"fill\" overflow=\"scroll\" compact:width=\"170\">");
+    let _ = writeln!(page, "\t\t<Stack classes=\"drawer\" height=\"fill\" overflow=\"scroll\" compact:width=\"130\">");
     let _ = writeln!(page, "\t\t\t<Text classes=\"subheader\">Components</Text>");
     for (i, group) in groups.iter().enumerate() {
         let name = &group.attr("name").unwrap().value;
@@ -136,6 +136,10 @@ fn main() {
         let _ = writeln!(page, "\t\t\t<Include src=\"showcase/{}.xml\"/>", slug(&group.attr("name").unwrap().value));
     }
     let _ = writeln!(page, "\t\t</Stack>");
+    let _ = writeln!(page, "\t</Row>");
+    // A docked bar at the bottom: the frame rate and timings the loader measures (web/pincel.js).
+    let _ = writeln!(page, "\t<Row classes=\"appbar surface-container\" gap=\"16\">");
+    let _ = writeln!(page, "\t\t<Text id=\"stats\" classes=\"small\">measuring…</Text>");
     let _ = writeln!(page, "\t</Row>");
     let _ = writeln!(page, "</Canvas>");
     std::fs::write(web.join("showcase.xml"), page).unwrap();

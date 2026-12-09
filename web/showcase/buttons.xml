@@ -4,8 +4,8 @@
 	<Text classes="h3">Buttons</Text>
 	<Text classes="body muted">Filled, tonal, outlined, text and elevated buttons, sizes, shapes, and floating action buttons.</Text>
 	<Stack classes="divider" margin="8 0 12 0"/>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Filled</Text>
 			<Text classes="small">The main action.</Text>
 		</Stack>
@@ -13,8 +13,8 @@
 			<Text>Filled</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Tonal</Text>
 			<Text classes="small">A softer main action.</Text>
 		</Stack>
@@ -22,8 +22,8 @@
 			<Text>Tonal</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Outlined</Text>
 			<Text classes="small">A secondary action.</Text>
 		</Stack>
@@ -31,8 +31,8 @@
 			<Text>Outlined</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Text</Text>
 			<Text classes="small">The quietest action.</Text>
 		</Stack>
@@ -40,8 +40,8 @@
 			<Text>Text</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Elevated</Text>
 			<Text classes="small">Lifted off the surface by a shadow.</Text>
 		</Stack>
@@ -49,8 +49,8 @@
 			<Text>Elevated</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Danger</Text>
 			<Text classes="small">A destructive action.</Text>
 		</Stack>
@@ -58,8 +58,8 @@
 			<Text>Delete</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Small</Text>
 			<Text classes="small">Compact.</Text>
 		</Stack>
@@ -67,8 +67,8 @@
 			<Text>Small</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Large</Text>
 			<Text classes="small">Roomy.</Text>
 		</Stack>
@@ -76,8 +76,8 @@
 			<Text>Large</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Square</Text>
 			<Text classes="small">Less round: cornerRadius 8.</Text>
 		</Stack>
@@ -85,8 +85,8 @@
 			<Text>Square</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">With a mark</Text>
 			<Text classes="small">A shape before the label: any element works as an icon.</Text>
 		</Stack>
@@ -95,8 +95,8 @@
 			<Text>With a mark</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Disabled</Text>
 			<Text classes="small">Faded, and the mouse goes through it.</Text>
 		</Stack>
@@ -104,8 +104,8 @@
 			<Text>Disabled</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Floating action button</Text>
 			<Text classes="small">The screen's main action.</Text>
 		</Stack>
@@ -113,24 +113,24 @@
 			<Text>+</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Small FAB</Text>
 		</Stack>
 		<Button classes="fab fab-small">
 			<Text>+</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Large FAB</Text>
 		</Stack>
 		<Button classes="fab fab-large">
 			<Text>+</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Extended FAB</Text>
 			<Text classes="small">A FAB with a label.</Text>
 		</Stack>
@@ -139,8 +139,8 @@
 			<Text fontSize="15" fontWeight="semibold">Compose</Text>
 		</Button>
 	</Row>
-	<Row gap="24" alignItems="center" padding="10 0">
-		<Stack width="200" gap="2">
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Button group</Text>
 			<Text classes="small">Joined buttons: only the outer corners are round.</Text>
 		</Stack>

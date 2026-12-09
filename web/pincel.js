@@ -55,6 +55,308 @@ const dirOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/"
 const joinPath = (dir, path) => normalize(dir ? dir + "/" + path : path);
 const isPlain = (src) => src && !src.includes("$") && !/^([a-z][a-z0-9+.-]+:|\/)/i.test(src);
 
+/**
+ * Presents RGBA pixels with WebGPU: the texture is written straight from the wasm memory and drawn with one full-screen
+ * triangle. Null when WebGPU isn't available, so the caller falls back to WebGL2 or the 2D canvas. A canvas takes only
+ * one kind of context, so this is decided before any other is asked for.
+ */
+async function createWebGPUPresenter(canvas) {
+  if (!navigator.gpu) return null;
+  const adapter = await navigator.gpu.requestAdapter().catch(() => null);
+  // Timestamp queries give the GPU's own time for the pass, when the device offers them.
+  const timed = adapter?.features.has("timestamp-query");
+  const device = adapter && (await adapter.requestDevice({ requiredFeatures: timed ? ["timestamp-query"] : [] }).catch(() => null));
+  if (!device) return null;
+  const stamps = timed ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
+  const resolve = stamps ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
+  const readback = stamps ? device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }) : null;
+  // The last measurements; the loader averages them.
+  const timing = { cpu: 0, gpu: -1, done: 0 };
+  const context = canvas.getContext("webgpu");
+  if (!context) return null;
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  // The engine's pixels are straight alpha; the canvas wants premultiplied, so the shader multiplies.
+  context.configure({ device, format, alphaMode: "premultiplied" });
+  const module = device.createShaderModule({
+    code: `
+      @group(0) @binding(0) var tex: texture_2d<f32>;
+      struct VOut { @builtin(position) pos: vec4f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+        let x = f32((i << 1u) & 2u);
+        let y = f32(i & 2u);
+        var o: VOut;
+        o.pos = vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+        return o;
+      }
+      @fragment fn fs(v: VOut) -> @location(0) vec4f {
+        let c = textureLoad(tex, vec2i(v.pos.xy), 0);
+        return vec4f(c.rgb * c.a, c.a);
+      }`,
+  });
+  const pipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module, entryPoint: "vs" },
+    fragment: { module, entryPoint: "fs", targets: [{ format }] },
+    primitive: { topology: "triangle-list" },
+  });
+  // Tiles: each is a textured rectangle placed by a uniform, drawn as a strip of four corners.
+  const tileModule = device.createShaderModule({
+    code: `
+      struct U { rect: vec4f, top: vec4f };
+      @group(0) @binding(0) var tex: texture_2d<f32>;
+      @group(0) @binding(1) var<uniform> u: U;
+      struct VOut { @builtin(position) pos: vec4f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+        let cx = f32(i & 1u);
+        let cy = f32((i >> 1u) & 1u);
+        var o: VOut;
+        o.pos = vec4f(mix(u.rect.x, u.rect.z, cx), mix(u.rect.y, u.rect.w, cy), 0.0, 1.0);
+        return o;
+      }
+      @fragment fn fs(v: VOut) -> @location(0) vec4f {
+        let c = textureLoad(tex, vec2i(i32(v.pos.x), i32(v.pos.y - u.top.x)), 0);
+        return vec4f(c.rgb * c.a, c.a);
+      }`,
+  });
+  const tilePipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: tileModule, entryPoint: "vs" },
+    fragment: { module: tileModule, entryPoint: "fs", targets: [{ format }] },
+    primitive: { topology: "triangle-strip" },
+  });
+  // The pinned picture: premultiplied, transparent where nothing is pinned, so it blends over the tiles with "over".
+  // It has its own shader because the tile one multiplies by alpha, which is right only for opaque tiles.
+  const fixedModule = device.createShaderModule({
+    code: `
+      struct U { rect: vec4f, top: vec4f };
+      @group(0) @binding(0) var tex: texture_2d<f32>;
+      @group(0) @binding(1) var<uniform> u: U;
+      struct VOut { @builtin(position) pos: vec4f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+        let cx = f32(i & 1u);
+        let cy = f32((i >> 1u) & 1u);
+        var o: VOut;
+        o.pos = vec4f(mix(u.rect.x, u.rect.z, cx), mix(u.rect.y, u.rect.w, cy), 0.0, 1.0);
+        return o;
+      }
+      @fragment fn fs(v: VOut) -> @location(0) vec4f {
+        return textureLoad(tex, vec2i(i32(v.pos.x), i32(v.pos.y)), 0);
+      }`,
+  });
+  const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" };
+  const fixedPipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: fixedModule, entryPoint: "vs" },
+    fragment: { module: fixedModule, entryPoint: "fs", targets: [{ format, blend: { color: over, alpha: over } }] },
+    primitive: { topology: "triangle-strip" },
+  });
+  // It covers the whole canvas and doesn't scroll, so its placement never changes.
+  const fixedPlacement = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(fixedPlacement, 0, new Float32Array([-1, 1, 1, -1, 0, 0, 0, 0]));
+  let fixed = null; // The pinned picture on the GPU: its texture, size, generation uploaded and bind group.
+
+  // The tiles on the GPU, by number: their texture, the generation uploaded, the size, and their placement.
+  const tiles = new Map();
+
+  let texture = null, bind = null, size = "";
+  return {
+    backend: "webgpu",
+    timing,
+    /** Bytes the presenter holds on the GPU: the tiles, the whole-page texture, and the canvas's own swapchain (estimated: three buffers). */
+    memory() {
+      let tilesBytes = 0;
+      for (const t of tiles.values()) tilesBytes += t.width * (t.height ?? 0) * 4;
+      const page = texture ? canvas.width * canvas.height * 4 : 0;
+      return { tiles: tilesBytes, tileCount: tiles.size, page, swapchain: canvas.width * canvas.height * 4 * 3 };
+    },
+    /**
+     * Draws the tiles the engine shows, at the engine's scroll. Returns false when there are none to draw (the engine then
+     * drew the whole page, which `draw` shows).
+     */
+    drawTiles(wasm, width, height) {
+      const first = wasm.pincel_web_tile_first(), end = wasm.pincel_web_tile_end();
+      if (end <= first || canvas.width !== width || canvas.height !== height) return false;
+      const t0 = performance.now();
+      const tileH = wasm.pincel_web_tile_height();
+      const scroll = wasm.pincel_web_tile_scroll();
+      // A tiled page never shows the whole-page texture, so its memory goes back.
+      if (texture) { texture.destroy(); texture = null; bind = null; size = ""; }
+      for (const [index, tile] of tiles) {
+        if (index < first || index >= end || tile.width !== width) {
+          tile.texture.destroy();
+          tile.placement.destroy();
+          tiles.delete(index);
+        }
+      }
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        timestampWrites: stamps ? { querySet: stamps, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined,
+      });
+      pass.setPipeline(tilePipeline);
+      for (let index = first; index < end; index++) {
+        let tile = tiles.get(index);
+        if (!tile) {
+          const texture = device.createTexture({ size: [width, tileH], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+          // One placement per tile: the writes below are queued in order, so a shared buffer would give every tile the last one's place.
+          const placement = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          tile = { texture, width, height: tileH, gen: -1, placement, bind: null };
+          tile.bind = device.createBindGroup({
+            layout: tilePipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: placement } }],
+          });
+          tiles.set(index, tile);
+        }
+        const gen = wasm.pincel_web_tile_generation(index);
+        if (tile.gen !== gen) {
+          const ptr = wasm.pincel_web_tile_ptr(index);
+          if (ptr) {
+            const pixels = new Uint8Array(wasm.memory.buffer, ptr, width * tileH * 4);
+            device.queue.writeTexture({ texture: tile.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: tileH }, [width, tileH]);
+          }
+          tile.gen = gen;
+        }
+        // Where the tile sits on screen: its top row, and its edges in clip space (y runs up, rows run down).
+        const top = index * tileH - scroll;
+        const y0 = 1 - (2 * top) / height, y1 = 1 - (2 * (top + tileH)) / height;
+        device.queue.writeBuffer(tile.placement, 0, new Float32Array([-1, y0, 1, y1, top, 0, 0, 0]));
+        pass.setBindGroup(0, tile.bind);
+        pass.draw(4);
+      }
+      // The pinned parts go over the tiles. A page without them has none, and the picture is the tiles alone.
+      if (wasm.pincel_web_fixed_ptr()) {
+        const gen = wasm.pincel_web_fixed_generation();
+        if (!fixed || fixed.width !== width || fixed.height !== height) {
+          fixed?.texture.destroy();
+          const texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+          const bind = device.createBindGroup({
+            layout: fixedPipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: fixedPlacement } }],
+          });
+          fixed = { texture, width, height, gen: -1, bind };
+        }
+        if (fixed.gen !== gen) {
+          const pixels = new Uint8Array(wasm.memory.buffer, wasm.pincel_web_fixed_ptr(), width * height * 4);
+          device.queue.writeTexture({ texture: fixed.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]);
+          fixed.gen = gen;
+        }
+        pass.setPipeline(fixedPipeline);
+        pass.setBindGroup(0, fixed.bind);
+        pass.draw(4);
+      } else if (fixed) {
+        fixed.texture.destroy();
+        fixed = null;
+      }
+      pass.end();
+      if (stamps && readback.mapState === "unmapped") {
+        encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);
+        encoder.copyBufferToBuffer(resolve, 0, readback, 0, 16);
+      }
+      device.queue.submit([encoder.finish()]);
+      timing.cpu = performance.now() - t0;
+      const submitted = performance.now();
+      device.queue.onSubmittedWorkDone().then(() => { timing.done = performance.now() - submitted; });
+      if (stamps && readback.mapState === "unmapped") {
+        readback.mapAsync(GPUMapMode.READ).then(() => {
+          const [start, end] = new BigUint64Array(readback.getMappedRange());
+          readback.unmap();
+          timing.gpu = Number(end - start) / 1e6;
+        }).catch(() => {});
+      }
+      return true;
+    },
+    draw(width, height, pixels) {
+      if (canvas.width !== width || canvas.height !== height) return;
+      const t0 = performance.now();
+      if (size !== `${width}x${height}`) {
+        texture?.destroy();
+        texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        bind = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: texture.createView() }] });
+        size = `${width}x${height}`;
+      }
+      device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]);
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        timestampWrites: stamps ? { querySet: stamps, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined,
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bind);
+      pass.draw(3);
+      pass.end();
+      if (stamps && readback.mapState === "unmapped") {
+        encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);
+        encoder.copyBufferToBuffer(resolve, 0, readback, 0, 16);
+      }
+      device.queue.submit([encoder.finish()]);
+      timing.cpu = performance.now() - t0;
+      // Work is finished when the queue says so: this is the submit-to-done time, which includes waiting in the queue.
+      const submitted = performance.now();
+      device.queue.onSubmittedWorkDone().then(() => { timing.done = performance.now() - submitted; });
+      if (stamps && readback.mapState === "unmapped") {
+        readback.mapAsync(GPUMapMode.READ).then(() => {
+          const [start, end] = new BigUint64Array(readback.getMappedRange());
+          readback.unmap();
+          timing.gpu = Number(end - start) / 1e6;
+        }).catch(() => {});
+      }
+    },
+  };
+}
+
+/** Presents RGBA pixels with WebGL2 through a texture and one full-screen triangle. Null when there is no WebGL2. */
+function createPresenter(canvas) {
+  const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: false, antialias: false });
+  if (!gl) return null;
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  };
+  const program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, `#version 300 es
+    out vec2 uv;
+    void main() {
+      vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
+      uv = p * 0.5 + 0.5;
+      gl_Position = vec4(p, 0.0, 1.0);
+    }`));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, `#version 300 es
+    precision mediump float;
+    uniform sampler2D tex;
+    in vec2 uv;
+    out vec4 color;
+    void main() { color = texture(tex, vec2(uv.x, 1.0 - uv.y)); }`));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  let allocated = "";
+  return {
+    draw(width, height, pixels) {
+      if (canvas.width !== width || canvas.height !== height) return;
+      gl.viewport(0, 0, width, height);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      // Reallocate only when the size changes; the rest of the time the pixels are overwritten in place.
+      if (allocated !== `${width}x${height}`) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        allocated = `${width}x${height}`;
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      }
+      gl.useProgram(program);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+  };
+}
+
 export class Pincel {
   /**
    * Starts Pincel in `canvas`. Options:
@@ -71,7 +373,8 @@ export class Pincel {
     const wasmUrl = options.wasm ?? new URL("pincel.wasm", import.meta.url);
     const bytes = await (await fetch(wasmUrl)).arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
-    const ui = new Pincel(canvas, instance.exports, options.fit ?? "parent");
+    const presenter = await createWebGPUPresenter(canvas).catch(() => null);
+    const ui = new Pincel(canvas, instance.exports, options.fit ?? "parent", presenter);
     if (options.vars) ui.initialVars = options.vars;
     const layout = options.layout ?? canvas.dataset.layout;
     if (layout) await ui.load(layout);
@@ -81,11 +384,15 @@ export class Pincel {
     return ui;
   }
 
-  constructor(canvas, wasm, fit) {
+  constructor(canvas, wasm, fit, presenter = null) {
     this.canvas = canvas;
     this.w = wasm;
     this.fit = fit;
-    this.ctx = canvas.getContext("2d");
+    // The engine's pixels are presented as a texture: WebGPU if the start-up found it, else WebGL2, else the 2D canvas.
+    this.gl = presenter ?? createPresenter(canvas);
+    this.ctx = this.gl ? null : canvas.getContext("2d");
+    canvas.dataset.backend = this.gl ? (this.gl.backend ?? "webgl2") : "2d";
+    // A presenter that can draw tiles gets them: the engine then draws only what is on screen, and scrolls move tiles.
     this.listeners = new Map();
     this.buttons = 0;
     this.modifiers = 0;
@@ -97,6 +404,9 @@ export class Pincel {
     this.layout = null;
     this.initialVars = null;
     this.w.pincel_web_init(canvas.width || 300, canvas.height || 150, 1);
+    // A presenter that can draw tiles gets them: the engine then draws only what is on screen, and scrolls move tiles.
+    // `?notiles` in the page's address turns tiling off, to compare the two paths. A page can also call setTiling.
+    this.setTiling(!new URLSearchParams(location.search).has("notiles"));
     this.resize();
     this.bind();
   }
@@ -268,6 +578,13 @@ export class Pincel {
     return this;
   }
 
+  /** Turns tiling on or off, when the presenter can draw tiles. Turning it off draws the whole page again. */
+  setTiling(on) {
+    this.tiled = !!this.gl?.drawTiles && on;
+    this.w.pincel_web_set_tiled(this.tiled);
+    this.image = null;
+  }
+
   // ---- The frame loop ----
 
   run() {
@@ -289,10 +606,15 @@ export class Pincel {
   }
 
   frame(seconds) {
+    const t0 = performance.now();
     this.flags = this.w.pincel_web_frame(seconds);
+    const t1 = performance.now();
     const w = this.w;
-    if (this.flags & FLAG_CHANGED || !this.image) this.paint();
+    // Tiles are placed at the scroll every frame, so a tiled page is presented every frame.
+    if (this.tiled || this.flags & FLAG_CHANGED || !this.image) this.paint();
+    this.countFrame(t1 - t0, performance.now() - t1);
     this.canvas.style.cursor = CURSORS[w.pincel_web_cursor()] ?? "default";
+    if (!(this.flags & FLAG_KEYBOARD) && document.activeElement === this.kbd) this.kbd.blur();
     while (w.pincel_web_event()) {
       const name = this.text(w.pincel_web_event_name(), w.pincel_web_event_name_len());
       const element = this.text(w.pincel_web_event_element(), w.pincel_web_event_element_len());
@@ -301,9 +623,78 @@ export class Pincel {
     }
   }
 
+  // Frames per second, and the time an engine frame (layout and drawing) and the copy to the canvas take, averaged over
+  // half a second. Written to the layout's element `stats`, if it has one.
+  /**
+   * What the page holds in memory, in bytes: the engine's linear memory (a high-water mark, it never shrinks), what its
+   * pictures use inside that (the whole-page picture, the converted copy, the tiles kept), and what the presenter holds on the
+   * GPU. `heap` is the JavaScript heap where the browser reports it.
+   */
+  memory() {
+    const w = this.w;
+    const gpu = this.gl?.memory?.() ?? null;
+    return {
+      wasm: w.pincel_web_memory(0),
+      page: w.pincel_web_memory(1),
+      converted: w.pincel_web_memory(4),
+      tiles: w.pincel_web_memory(2),
+      tileCount: w.pincel_web_memory(3),
+      gpu,
+      heap: performance.memory?.usedJSHeapSize ?? null,
+    };
+  }
+
+  countFrame(engineMs, paintMs) {
+    const s = (this.stats ??= { n: 0, engine: 0, paint: 0, upload: 0, gpu: 0, gpuN: 0, done: 0, since: performance.now() });
+    s.n++;
+    s.engine += engineMs;
+    s.paint += paintMs;
+    const t = this.gl?.timing;
+    if (t) {
+      s.upload += t.cpu;
+      s.done += t.done;
+      if (t.gpu >= 0) { s.gpu += t.gpu; s.gpuN++; }
+    }
+    const now = performance.now();
+    if (now - s.since < 500) return;
+    const seconds = (now - s.since) / 1000;
+    // CPU: the engine's frame (layout and drawing), the copy into the presenter and the submit. GPU: the render pass's own
+    // time when timestamps are available, else -1. Done: from submit until the GPU reports the work finished.
+    this.timing = {
+      fps: Math.round(s.n / seconds),
+      engine: s.engine / s.n,
+      paint: s.paint / s.n,
+      upload: t ? s.upload / s.n : -1,
+      gpu: s.gpuN ? s.gpu / s.gpuN : -1,
+      done: t ? s.done / s.n : -1,
+      backend: this.canvas.dataset.backend,
+      // Full layouts so far, and how many ran in this second. A patched change (colour, opacity, scale) adds none.
+      layouts: Number(this.w.pincel_web_layouts()),
+      layoutsPerSecond: Number(this.w.pincel_web_layouts()) - (this.lastLayouts ?? 0),
+      // Layouts in this second by cause, in the order of the engine's LAYOUT_CAUSES (first, size, animated, tree, unpatched).
+      causes: [0, 1, 2, 3, 4].map((i) => Number(this.w.pincel_web_layout_cause(i)) - (this.lastCauses?.[i] ?? 0)),
+    };
+    this.lastLayouts = this.timing.layouts;
+    this.lastCauses = [0, 1, 2, 3, 4].map((i) => Number(this.w.pincel_web_layout_cause(i)));
+    const f = this.timing;
+    const text = `${f.fps} fps · cpu ${(f.engine + f.paint).toFixed(1)} ms (engine ${f.engine.toFixed(1)}, upload ${f.upload.toFixed(1)}) · gpu ${f.gpu.toFixed(2)} ms`;
+    try { this.set("stats", "text", text); } catch { /* the layout has no stats element */ }
+    this.stats = { n: 0, engine: 0, paint: 0, upload: 0, gpu: 0, gpuN: 0, done: 0, since: now };
+  }
+
   paint() {
     const w = this.w;
     const width = w.pincel_web_width(), height = w.pincel_web_height();
+    if (this.tiled && this.gl.drawTiles(w, width, height)) {
+      this.image = { width, height };
+      return;
+    }
+    if (this.gl) {
+      const pixels = new Uint8Array(w.memory.buffer, w.pincel_web_pixels(), width * height * 4);
+      this.gl.draw(width, height, pixels);
+      this.image = { width, height };
+      return;
+    }
     const pixels = new Uint8ClampedArray(w.memory.buffer, w.pincel_web_pixels(), width * height * 4);
     if (!this.image || this.image.width !== width || this.image.height !== height) {
       this.image = new ImageData(width, height);
@@ -349,6 +740,16 @@ export class Pincel {
 
   bind() {
     const c = this.canvas;
+    c.style.webkitTapHighlightColor = "transparent";
+    // Phones only open the soft keyboard for a focused text field, so a hidden one takes the text typed on it.
+    const kbd = (this.kbd = document.createElement("textarea"));
+    Object.assign(kbd.style, { position: "fixed", left: "0", top: "0", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", margin: "0", resize: "none", fontSize: "16px", outline: "none" });
+    kbd.setAttribute("autocapitalize", "off");
+    kbd.setAttribute("autocorrect", "off");
+    kbd.setAttribute("spellcheck", "false");
+    kbd.setAttribute("aria-hidden", "true");
+    kbd.tabIndex = -1;
+    document.body.appendChild(kbd);
     const at = (e) => {
       const r = c.getBoundingClientRect();
       return [((e.clientX - r.left) * c.width) / r.width, ((e.clientY - r.top) * c.height) / r.height];
@@ -360,17 +761,112 @@ export class Pincel {
       target.addEventListener(type, handler, options);
       return () => target.removeEventListener(type, handler, options);
     };
+    // A finger that moves a few pixels is a drag, not a tap: it scrolls what is under it, the way the wheel does. The
+    // press is held at the finger's place during the drag, so the engine finds the element under it, and it is released
+    // where the finger lifts, so a drag never clicks what it started on. Mouse and pen are unchanged.
+    // A touch has no hover before it lands, and the engine decides a press from the hover of the frame before it, so the
+    // press comes one animation frame after the finger is first seen; a lift that comes sooner waits for the press.
+    let touch = null; // { id, x, y, x0, y0, dragging, pressed, lifted, samples } while a finger is down
+    const DRAG_SLOP = 8; // CSS pixels a finger may wander before it counts as a drag
+    // The engine scrolls one wheel notch by this many CSS pixels (DEFAULT_SCROLL_STEP in canvas.rs), so a finger's
+    // pixels are sent as notches of this size, which moves the content exactly as far as the finger does.
+    const SCROLL_STEP = 48;
+    // A fling carries on after the finger lifts, slowing exponentially: the distance it travels is about its speed
+    // times FLING_TIME, and it stops when it is slower than FLING_MIN px/s.
+    const FLING_TIME = 0.35, FLING_MIN = 30;
+    let fling = null; // { v, last, id } while the content coasts after a flick
+    const stopFling = () => { if (fling) cancelAnimationFrame(fling.id); fling = null; };
+    const coast = (now) => {
+      if (!fling) return;
+      const dt = Math.min(0.05, (now - fling.last) / 1000);
+      fling.last = now;
+      const step = fling.v * dt; // CSS pixels this frame, with the sign the finger had
+      fling.v *= Math.exp(-dt / FLING_TIME);
+      w.pincel_web_wheel(0, step / SCROLL_STEP);
+      if (Math.abs(fling.v) < FLING_MIN) { stopFling(); w.pincel_web_mouse(NaN, NaN, 0); return; } // Nothing stays hovered.
+      fling.id = requestAnimationFrame(coast);
+    };
     const offs = [
-      on(c, "pointermove", (e) => { const [x, y] = at(e); w.pincel_web_mouse(x, y, buttons(e)); }),
+      on(c, "pointermove", (e) => {
+        if (touch && e.pointerType === "touch" && e.buttons) {
+          if (!touch.dragging && Math.hypot(e.clientX - touch.x0, e.clientY - touch.y0) < DRAG_SLOP) return;
+          // A drag cancels the press, so it can't click what it started on: the content moves under the finger, and a
+          // release there would land on the same button. The pointer stays on the canvas (the engine only scrolls for a
+          // wheel over it), with no button held.
+          touch.dragging = true;
+          touch.pressed = false;
+          const [x, y] = at(e);
+          w.pincel_web_mouse(x, y, 0);
+          // A finger moving up (negative) scrolls the content down, which is what a negative wheel does.
+          const dy = e.clientY - (touch.cy ?? touch.y0);
+          w.pincel_web_wheel(0, dy / SCROLL_STEP);
+          touch.cx = e.clientX;
+          touch.cy = e.clientY;
+          const now = e.timeStamp;
+          touch.samples = [...(touch.samples ?? []).filter((q) => now - q.t < 100), { t: now, y: e.clientY }];
+          return;
+        }
+        const [x, y] = at(e);
+        w.pincel_web_mouse(x, y, buttons(e));
+      }),
       on(c, "pointerdown", (e) => {
         c.setPointerCapture(e.pointerId);
         c.focus?.();
         const [x, y] = at(e);
-        w.pincel_web_mouse(x, y, buttons(e) || 1);
+        if (e.pointerType !== "touch") {
+          w.pincel_web_mouse(x, y, buttons(e) || 1);
+          return;
+        }
+        const mine = { id: e.pointerId, x, y, x0: e.clientX, y0: e.clientY, dragging: false, pressed: false, lifted: false, cancelled: false, samples: [] };
+        touch = mine;
+        stopFling(); // A new touch stops a fling, as on Android.
+        w.pincel_web_mouse(x, y, 0); // Where the finger is, first.
+        // The press comes one frame later, even if the finger has already lifted: a quick tap still clicks. Only a drag
+        // or a cancelled touch doesn't press.
+        requestAnimationFrame(() => {
+          if (mine.dragging || mine.cancelled) return;
+          w.pincel_web_mouse(mine.x, mine.y, 1);
+          mine.pressed = true;
+        });
       }),
-      on(c, "pointerup", (e) => { const [x, y] = at(e); w.pincel_web_mouse(x, y, buttons(e)); }),
-      on(c, "pointerleave", (e) => { if (!e.buttons) w.pincel_web_mouse(NaN, NaN, 0); }),
+      on(c, "pointerup", (e) => {
+        const [x, y] = at(e);
+        if (e.pointerType !== "touch") {
+          w.pincel_web_mouse(x, y, buttons(e));
+          return;
+        }
+        const mine = touch;
+        touch = null;
+        if (!mine) return;
+        if (mine.dragging) {
+          // The speed over the last 100 ms, in CSS pixels per second, which is what the fling starts at.
+          const recent = (mine.samples ?? []).filter((q) => e.timeStamp - q.t < 100);
+          if (recent.length >= 2) {
+            const first = recent[0], last = recent[recent.length - 1];
+            const v = (last.y - first.y) / Math.max(0.001, (last.t - first.t) / 1000);
+            if (Math.abs(v) >= FLING_MIN) { fling = { v, last: performance.now(), id: 0 }; fling.id = requestAnimationFrame(coast); }
+          }
+          // The press was cancelled when the drag began, so lifting it clicks nothing. A fling keeps the pointer on the
+          // canvas (it scrolls with the wheel) and clears it when it stops; otherwise clear it now.
+          if (!fling) w.pincel_web_mouse(NaN, NaN, 0);
+          return;
+        }
+        if (mine.pressed) {
+          w.pincel_web_mouse(x, y, 0);
+        } else {
+          // The press hasn't been seen yet: let it go by, then release the next frame, so the engine sees both.
+          mine.lifted = true;
+          requestAnimationFrame(() => requestAnimationFrame(() => w.pincel_web_mouse(x, y, 0)));
+        }
+      }),
+      on(c, "pointercancel", (e) => { if (e.pointerType === "touch") { if (touch) touch.cancelled = true; touch = null; w.pincel_web_mouse(NaN, NaN, 0); } }),
+      on(c, "pointerleave", (e) => { if (!e.buttons && e.pointerType !== "touch") w.pincel_web_mouse(NaN, NaN, 0); }),
       on(c, "contextmenu", (e) => e.preventDefault()),
+      on(c, "click", () => { if (this.flags & FLAG_KEYBOARD) kbd.focus({ preventScroll: true }); }),
+      on(kbd, "input", () => {
+        for (const ch of kbd.value) w.pincel_web_text(ch.codePointAt(0));
+        kbd.value = "";
+      }),
       on(c, "wheel", (e) => {
         const unit = e.deltaMode === 1 ? 1 : e.deltaMode === 2 ? 10 : 1 / 100;
         w.pincel_web_wheel(-e.deltaX * unit, -e.deltaY * unit);
@@ -387,7 +883,7 @@ export class Pincel {
       this.observer = new ResizeObserver(() => this.resize());
       this.observer.observe(target);
     }
-    this.unbind = () => offs.forEach((off) => off());
+    this.unbind = () => { offs.forEach((off) => off()); kbd.remove(); };
   }
 
   key(e, action, modifiers) {
@@ -406,10 +902,35 @@ export class Pincel {
   // ---- Memory ----
 
   put(string) {
-    const bytes = new TextEncoder().encode(string);
+    return this.putBytes(new TextEncoder().encode(string));
+  }
+
+  putBytes(bytes) {
     const ptr = this.w.pincel_web_alloc(bytes.length);
     new Uint8Array(this.w.memory.buffer, ptr, bytes.length).set(bytes);
     return [ptr, bytes.length];
+  }
+
+  /**
+   * Registers a font family the layouts can name in `fontFamily`, from font files (TrueType or OpenType). `faces` gives
+   * the URLs of the regular face, and optionally `italic`, `bold` and `boldItalic`. Call it before loading a layout that
+   * uses the family, since a layout names families as it loads. Throws if a file can't be fetched or isn't a font.
+   */
+  async registerFont(name, faces) {
+    const load = async (url) => url ? new Uint8Array(await (await fetch(url)).arrayBuffer()) : null;
+    const [regular, italic, bold, boldItalic] = await Promise.all([faces.regular, faces.italic, faces.bold, faces.boldItalic].map(load));
+    if (!regular) throw new Error(`registerFont(${name}): a regular face is needed`);
+    const [n, nl] = this.put(name);
+    const parts = [regular, italic, bold, boldItalic].map((b) => (b ? this.putBytes(b) : [0, 0]));
+    const status = this.w.pincel_web_font_register(n, nl, ...parts.flat());
+    this.w.pincel_web_free(n, nl);
+    for (const [p, l] of parts) if (l) this.w.pincel_web_free(p, l);
+    if (status !== 0) throw new Error(this.text(this.w.pincel_web_error(), this.w.pincel_web_error_len()));
+  }
+
+  /** Draws text with LCD subpixel coverage (true) or in grayscale (false). Off by default. */
+  setSubpixel(on) {
+    this.w.pincel_web_set_subpixel(!!on);
   }
 
   text(ptr, len) {
