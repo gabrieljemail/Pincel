@@ -55,6 +55,68 @@ const dirOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/"
 const joinPath = (dir, path) => normalize(dir ? dir + "/" + path : path);
 const isPlain = (src) => src && !src.includes("$") && !/^([a-z][a-z0-9+.-]+:|\/)/i.test(src);
 
+/**
+ * Presents RGBA pixels with WebGPU: the texture is written straight from the wasm memory and drawn with one full-screen
+ * triangle. Null when WebGPU isn't available, so the caller falls back to WebGL2 or the 2D canvas. A canvas takes only
+ * one kind of context, so this is decided before any other is asked for.
+ */
+async function createWebGPUPresenter(canvas) {
+  if (!navigator.gpu) return null;
+  const adapter = await navigator.gpu.requestAdapter().catch(() => null);
+  const device = adapter && (await adapter.requestDevice().catch(() => null));
+  if (!device) return null;
+  const context = canvas.getContext("webgpu");
+  if (!context) return null;
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  // The engine's pixels are straight alpha; the canvas wants premultiplied, so the shader multiplies.
+  context.configure({ device, format, alphaMode: "premultiplied" });
+  const module = device.createShaderModule({
+    code: `
+      @group(0) @binding(0) var tex: texture_2d<f32>;
+      struct VOut { @builtin(position) pos: vec4f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+        let x = f32((i << 1u) & 2u);
+        let y = f32(i & 2u);
+        var o: VOut;
+        o.pos = vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+        return o;
+      }
+      @fragment fn fs(v: VOut) -> @location(0) vec4f {
+        let c = textureLoad(tex, vec2i(v.pos.xy), 0);
+        return vec4f(c.rgb * c.a, c.a);
+      }`,
+  });
+  const pipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module, entryPoint: "vs" },
+    fragment: { module, entryPoint: "fs", targets: [{ format }] },
+    primitive: { topology: "triangle-list" },
+  });
+  let texture = null, bind = null, size = "";
+  return {
+    backend: "webgpu",
+    draw(width, height, pixels) {
+      if (canvas.width !== width || canvas.height !== height) return;
+      if (size !== `${width}x${height}`) {
+        texture?.destroy();
+        texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        bind = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: texture.createView() }] });
+        size = `${width}x${height}`;
+      }
+      device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]);
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bind);
+      pass.draw(3);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+    },
+  };
+}
+
 /** Presents RGBA pixels with WebGL2 through a texture and one full-screen triangle. Null when there is no WebGL2. */
 function createPresenter(canvas) {
   const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: false, antialias: false });
@@ -124,7 +186,8 @@ export class Pincel {
     const wasmUrl = options.wasm ?? new URL("pincel.wasm", import.meta.url);
     const bytes = await (await fetch(wasmUrl)).arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
-    const ui = new Pincel(canvas, instance.exports, options.fit ?? "parent");
+    const presenter = await createWebGPUPresenter(canvas).catch(() => null);
+    const ui = new Pincel(canvas, instance.exports, options.fit ?? "parent", presenter);
     if (options.vars) ui.initialVars = options.vars;
     const layout = options.layout ?? canvas.dataset.layout;
     if (layout) await ui.load(layout);
@@ -134,13 +197,14 @@ export class Pincel {
     return ui;
   }
 
-  constructor(canvas, wasm, fit) {
+  constructor(canvas, wasm, fit, presenter = null) {
     this.canvas = canvas;
     this.w = wasm;
     this.fit = fit;
-    // WebGL2 presents the engine's pixels as a texture, straight from the wasm memory; the 2D canvas is the fallback.
-    this.gl = createPresenter(canvas);
+    // The engine's pixels are presented as a texture: WebGPU if the start-up found it, else WebGL2, else the 2D canvas.
+    this.gl = presenter ?? createPresenter(canvas);
     this.ctx = this.gl ? null : canvas.getContext("2d");
+    canvas.dataset.backend = this.gl ? (this.gl.backend ?? "webgl2") : "2d";
     this.listeners = new Map();
     this.buttons = 0;
     this.modifiers = 0;
