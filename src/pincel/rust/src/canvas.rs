@@ -613,7 +613,10 @@ impl Canvas {
     /// scroll only renders the tiles it newly reveals. Empty when tiling doesn't apply (a page with fixed parts, or a
     /// canvas at a scale other than 1), in which case the whole page is drawn as before.
     pub fn visible_tiles(&mut self) -> std::ops::Range<u32> {
-        if self.effective_scale() != 1.0 || self.uses_scaled || !self.fixed_cmds.is_empty() {
+        // Drawn from whichever list the canvas draws from: at a scale other than 1 that is the physical one, and the
+        // scroll and content are in physical pixels too.
+        let (cmds, fixed) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
+        if !fixed.is_empty() {
             return 0..0;
         }
         let same = self.tile_key.as_ref().is_some_and(|k| {
@@ -621,7 +624,7 @@ impl Canvas {
                 && k.height == self.height
                 && k.background == self.background
                 && k.fonts == crate::font::library_revision()
-                && k.cmds == self.cmds
+                && k.cmds == *cmds
         });
         if !same {
             self.tiles.clear();
@@ -631,10 +634,10 @@ impl Canvas {
                 height: self.height,
                 background: self.background,
                 fonts: crate::font::library_revision(),
-                cmds: self.cmds.clone(),
+                cmds: cmds.clone(),
             });
         }
-        let content = self.content_height.max(0) as u32;
+        let content = if self.uses_scaled { (self.content_height as f32 * self.effective_scale()).ceil() as u32 } else { self.content_height.max(0) as u32 };
         let top = self.painted_scroll.max(0) as u32;
         let first = (top / TILE_HEIGHT).saturating_sub(1);
         let last = (((top + self.height) / TILE_HEIGHT) + 2).min(content.div_ceil(TILE_HEIGHT));
@@ -678,7 +681,7 @@ impl Canvas {
     /// Draws one tile of the page's content: the rows `index * tile_h ..` of everything that scrolls, as they are when
     /// the page is not scrolled at all, into a texture `tile_h` rows tall. The fixed parts are not in it. This is the
     /// building block of a tiled layer: a scroll then moves tiles instead of drawing the whole page again.
-    /// Only for a canvas at its own scale (`scale` 1); the scaled path draws the same way from `scaled_cmds`.
+    /// At a scale other than 1 it draws from the physical list, like the whole page does.
     pub fn render_content_tile(&mut self, index: u32, tile_h: u32) -> Texture {
         let (cmds, _) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
         let mut tile = Texture { width: 0, height: 0, data: Vec::new(), scissor: None };
@@ -3047,6 +3050,50 @@ mod tests {
         assert!(u64::from(visible.end - visible.start) < u64::from(c.content_height as u32 / TILE_HEIGHT) + 1);
         c.tiled = false;
         assert!(c.draw().data == whole, "the whole page is the same as before tiling");
+    }
+
+    #[test]
+    fn tiles_at_the_phone_scale_match_the_full_render() {
+        let mut c = Canvas::new();
+        c.width = 995;
+        c.height = 1625;
+        c.scale = 2.625;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        // Scroll a little so the tiles are not all at the top.
+        for i in 0..8 {
+            c.input.mouse.x = 500.0;
+            c.input.mouse.y = 300.0;
+            c.input.mouse.scroll_y = -1.0;
+            c.set_time(0.05 * f64::from(i + 1));
+            c.draw();
+        }
+        c.tiled = true;
+        c.draw();
+        let range = c.visible();
+        assert!(!range.is_empty(), "tiles apply at the phone's scale");
+        let scroll = i64::from(c.tile_scroll());
+        // The full picture at the same scroll, with tiling off.
+        c.tiled = false;
+        c.paints = 0;
+        let (h, w, full) = {
+            let t = c.draw();
+            (t.height as i64, t.width as usize, t.data.clone())
+        };
+        let row = 4 * w;
+        for index in range.clone() {
+            let tile = c.render_content_tile(index, TILE_HEIGHT);
+            // Tile row j is content row index*T + j, which is on screen at row index*T + j - scroll.
+            for j in 0..TILE_HEIGHT as i64 {
+                let screen = i64::from(index) * i64::from(TILE_HEIGHT) + j - scroll;
+                if screen < 0 || screen >= h {
+                    continue;
+                }
+                let a = &tile.data[j as usize * row..(j as usize + 1) * row];
+                let b = &full[screen as usize * row..(screen as usize + 1) * row];
+                assert!(a == b, "tile {index} row {j} differs from the full picture at screen row {screen}");
+            }
+        }
     }
 
     #[test]
