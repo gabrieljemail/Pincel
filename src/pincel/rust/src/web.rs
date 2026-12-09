@@ -462,3 +462,26 @@ pub extern "C" fn pincel_web_tile_height() -> u32 {
 pub extern "C" fn pincel_web_tile_scroll() -> i32 {
     with(|w| w.canvas.tile_scroll(), 0)
 }
+
+/// Memory in bytes, by `part`: 0 the module's linear memory (it only grows), 1 the canvas's whole-page picture, 2 the
+/// tiles it keeps, 3 how many tiles, 4 the converted picture handed to the host.
+#[no_mangle]
+pub extern "C" fn pincel_web_memory(part: u32) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    if part == 0 {
+        return (core::arch::wasm32::memory_size(0) * 65536) as f64;
+    }
+    with(
+        |w| {
+            let (texture, tiles, count) = w.canvas.picture_bytes();
+            match part {
+                1 => texture as f64,
+                2 => tiles as f64,
+                3 => count as f64,
+                4 => w.pixels.capacity() as f64,
+                _ => 0.0,
+            }
+        },
+        0.0,
+    )
+}

@@ -655,7 +655,20 @@ impl Canvas {
                 self.tile_gen[index as usize] = self.tile_renders;
             }
         }
+        // Tiles the viewport no longer needs are dropped, so the cache is the visible rows plus the margin however long the
+        // page is. Scrolling back renders them again, which costs one tile's drawing.
+        for (index, tile) in self.tiles.iter_mut().enumerate() {
+            if (index as u32) < first || index as u32 >= last {
+                *tile = None;
+            }
+        }
         first..last
+    }
+
+    /// Bytes the canvas holds for pictures: the whole-page texture, and the tiles kept (with how many there are).
+    pub fn picture_bytes(&self) -> (usize, usize, usize) {
+        let tiles = self.tiles.iter().flatten();
+        (self.texture.data.capacity(), tiles.clone().map(|t| t.data.capacity()).sum(), tiles.count())
     }
 
     /// The page's scroll at the last draw, in pixels: the tiles are placed at `tile * TILE_HEIGHT - this`.
@@ -706,8 +719,12 @@ impl Canvas {
             self.painted_scroll = scroll;
             self.visible = self.visible_tiles();
             if !self.visible.is_empty() {
-                // The texture is not the picture now, so the next full draw starts from nothing.
+                // The texture is not the picture now, so the next full draw starts from nothing. Its memory goes back too:
+                // a tiled page never shows it.
                 self.paints = 0;
+                if self.texture.data.capacity() != 0 {
+                    self.texture.data = Vec::new();
+                }
                 return &self.texture;
             }
         }
@@ -2993,6 +3010,32 @@ mod tests {
             out.extend(rects_of(child));
         }
         out
+    }
+
+    #[test]
+    fn a_tiled_page_keeps_only_the_tiles_near_the_viewport_and_no_whole_page_picture() {
+        let mut c = Canvas::new();
+        c.width = 995;
+        c.height = 1625;
+        c.scale = 2.625;
+        c.tiled = true;
+        c.set_time(0.0);
+        c.load_xml_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../web/showcase.xml")).unwrap();
+        let mut most = 0;
+        for i in 0..60 {
+            c.input.mouse.x = 200.0;
+            c.input.mouse.y = 500.0;
+            c.input.mouse.scroll_y = -1.0;
+            c.set_time(0.1 * f64::from(i + 1));
+            c.draw();
+            let (texture, tiles, count) = c.picture_bytes();
+            assert_eq!(texture, 0, "a tiled page doesn't keep the whole-page picture");
+            assert_eq!(tiles, count * 995 * 256 * 4);
+            most = most.max(count);
+        }
+        assert!(c.painted_scroll > 0, "the page scrolled");
+        // The viewport is 1625 rows: 7 tiles of 256, one more when it straddles, plus one on each side.
+        assert!(most <= 10, "at most ten tiles at a time, saw {most}");
     }
 
     #[test]

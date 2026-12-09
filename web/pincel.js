@@ -131,6 +131,13 @@ async function createWebGPUPresenter(canvas) {
   return {
     backend: "webgpu",
     timing,
+    /** Bytes the presenter holds on the GPU: the tiles, the whole-page texture, and the canvas's own swapchain (estimated: three buffers). */
+    memory() {
+      let tilesBytes = 0;
+      for (const t of tiles.values()) tilesBytes += t.width * (t.height ?? 0) * 4;
+      const page = texture ? canvas.width * canvas.height * 4 : 0;
+      return { tiles: tilesBytes, tileCount: tiles.size, page, swapchain: canvas.width * canvas.height * 4 * 3 };
+    },
     /**
      * Draws the tiles the engine shows, at the engine's scroll. Returns false when there are none to draw (the engine then
      * drew the whole page, which `draw` shows).
@@ -138,8 +145,11 @@ async function createWebGPUPresenter(canvas) {
     drawTiles(wasm, width, height) {
       const first = wasm.pincel_web_tile_first(), end = wasm.pincel_web_tile_end();
       if (end <= first || canvas.width !== width || canvas.height !== height) return false;
+      const t0 = performance.now();
       const tileH = wasm.pincel_web_tile_height();
       const scroll = wasm.pincel_web_tile_scroll();
+      // A tiled page never shows the whole-page texture, so its memory goes back.
+      if (texture) { texture.destroy(); texture = null; bind = null; size = ""; }
       for (const [index, tile] of tiles) {
         if (index < first || index >= end || tile.width !== width) {
           tile.texture.destroy();
@@ -159,7 +169,7 @@ async function createWebGPUPresenter(canvas) {
           const texture = device.createTexture({ size: [width, tileH], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
           // One placement per tile: the writes below are queued in order, so a shared buffer would give every tile the last one's place.
           const placement = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-          tile = { texture, width, gen: -1, placement, bind: null };
+          tile = { texture, width, height: tileH, gen: -1, placement, bind: null };
           tile.bind = device.createBindGroup({
             layout: tilePipeline.getBindGroupLayout(0),
             entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: placement } }],
@@ -188,6 +198,16 @@ async function createWebGPUPresenter(canvas) {
         encoder.copyBufferToBuffer(resolve, 0, readback, 0, 16);
       }
       device.queue.submit([encoder.finish()]);
+      timing.cpu = performance.now() - t0;
+      const submitted = performance.now();
+      device.queue.onSubmittedWorkDone().then(() => { timing.done = performance.now() - submitted; });
+      if (stamps && readback.mapState === "unmapped") {
+        readback.mapAsync(GPUMapMode.READ).then(() => {
+          const [start, end] = new BigUint64Array(readback.getMappedRange());
+          readback.unmap();
+          timing.gpu = Number(end - start) / 1e6;
+        }).catch(() => {});
+      }
       return true;
     },
     draw(width, height, pixels) {
@@ -550,6 +570,25 @@ export class Pincel {
 
   // Frames per second, and the time an engine frame (layout and drawing) and the copy to the canvas take, averaged over
   // half a second. Written to the layout's element `stats`, if it has one.
+  /**
+   * What the page holds in memory, in bytes: the engine's linear memory (a high-water mark, it never shrinks), what its
+   * pictures use inside that (the whole-page picture, the converted copy, the tiles kept), and what the presenter holds on the
+   * GPU. `heap` is the JavaScript heap where the browser reports it.
+   */
+  memory() {
+    const w = this.w;
+    const gpu = this.gl?.memory?.() ?? null;
+    return {
+      wasm: w.pincel_web_memory(0),
+      page: w.pincel_web_memory(1),
+      converted: w.pincel_web_memory(4),
+      tiles: w.pincel_web_memory(2),
+      tileCount: w.pincel_web_memory(3),
+      gpu,
+      heap: performance.memory?.usedJSHeapSize ?? null,
+    };
+  }
+
   countFrame(engineMs, paintMs) {
     const s = (this.stats ??= { n: 0, engine: 0, paint: 0, upload: 0, gpu: 0, gpuN: 0, done: 0, since: performance.now() });
     s.n++;
