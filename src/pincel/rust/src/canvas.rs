@@ -604,6 +604,15 @@ impl Canvas {
         self.ffi_glyphs.clear();
         let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
         for (command, dy) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))) {
+            // The C ABI draws boxes only, so a shadow goes out as its stack of boxes (see `layout::shadow_layers`).
+            if let DrawCmd::Shadow { rect, shadow, radii, clip } = command {
+                let rect = Rect { y: rect.y + dy, ..*rect };
+                let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
+                for layer in crate::layout::shadow_layers(shadow, rect, *radii, clip) {
+                    self.ffi_cmds.push(DrawCmdFfi::from_command(&layer, 0));
+                }
+                continue;
+            }
             let mut ffi = DrawCmdFfi::from_command(command, dy);
             if let DrawCmd::Text { x, y, text, font, font_size, scale, shadow, .. } = command {
                 let (shadow_start, shadow_count, glyph_start, glyph_count) = text_glyph_ranges(

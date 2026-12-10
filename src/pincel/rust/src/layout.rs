@@ -215,21 +215,31 @@ pub(crate) fn fade(cmds: &mut [DrawCmd], opacity: f32) {
             }
             DrawCmd::Text { color, .. } => scale(color),
             DrawCmd::Image { opacity: own, .. } => *own *= opacity,
+            DrawCmd::Shadow { shadow, .. } => scale(&mut shadow.color),
         }
     }
 }
 
-/// The complementary error function for `x >= 0` (Abramowitz and Stegun 7.1.26, good to about 1e-7).
-fn erfc(x: f32) -> f32 {
+/// The complementary error function (Abramowitz and Stegun 7.1.26, good to about 1e-7), for any `x`.
+pub(crate) fn erfc(x: f32) -> f32 {
+    if x < 0.0 {
+        return 2.0 - erfc(-x);
+    }
     let t = 1.0 / (1.0 + 0.327_591_1 * x);
     let poly = t * (0.254_829_6 + t * (-0.284_496_72 + t * (1.421_413_8 + t * (-1.453_152 + t * 1.061_405_4))));
     poly * (-x * x).exp()
 }
 
-/// Draws a soft shadow behind `rect` as nested translucent boxes, outermost first. The alpha each adds is chosen so
-/// that where they stack up the shadow is what a Gaussian blur of the box's edge would give: half its opacity at the edge,
-/// falling to nothing `blur` pixels out. Few boxes (at most 10) keep it cheap, and the steps are too small to see.
+/// Emits a soft shadow behind `rect` as one [`DrawCmd::Shadow`], which the rasterizer draws in a single pass.
 fn emit_shadow(shadow: &BoxShadow, rect: Rect, radii: [i32; 4], clip: Option<Rect>, out: &mut Vec<DrawCmd>) {
+    out.push(DrawCmd::Shadow { rect, shadow: *shadow, radii, clip });
+}
+
+/// The same shadow as a stack of translucent boxes, outermost first, for hosts that can only draw boxes (the C ABI's
+/// draw list). The alpha each adds is chosen so that where they stack up the shadow is what a Gaussian blur of the box's
+/// edge would give: half its opacity at the edge, falling to nothing `blur` pixels out. At most 10 boxes.
+pub fn shadow_layers(shadow: &BoxShadow, rect: Rect, radii: [i32; 4], clip: Option<Rect>) -> Vec<DrawCmd> {
+    let mut out = Vec::new();
     let mut push = |expand: i32, alpha: f32| {
         let (x, y) = (rect.x + shadow.offset_x - expand, rect.y + shadow.offset_y - expand);
         let (w, h) = (rect.w + 2 * expand, rect.h + 2 * expand);
@@ -250,7 +260,7 @@ fn emit_shadow(shadow: &BoxShadow, rect: Rect, radii: [i32; 4], clip: Option<Rec
     let blur = i32::from(shadow.blur);
     if blur == 0 {
         push(spread, shadow.color.a);
-        return;
+        return out;
     }
     let layers = ((blur + 1) / 2).clamp(2, 10);
     let sigma = blur as f32 / 2.0;
@@ -264,6 +274,7 @@ fn emit_shadow(shadow: &BoxShadow, rect: Rect, radii: [i32; 4], clip: Option<Rec
         so_far = total;
         push(spread + reach.round() as i32, alpha);
     }
+    out
 }
 
 /// One row of an Input as it is drawn: characters `start..start + len` of the value.
@@ -1928,16 +1939,23 @@ mod tests {
         el.style.corner_radius = 6;
         el.style.box_shadow = Some(BoxShadow { offset_x: 2, offset_y: 4, blur: 12, spread: 0, color: Color { r: 0, g: 0, b: 0, a: 0.5 } });
         let cmds = run(&mut el, WIDE, &mut fonts);
-        let boxes = box_cmds(&cmds);
-
-        assert!(boxes.len() >= 4, "several layers and then the box itself");
-        let (shadow, element) = boxes.split_at(boxes.len() - 1);
-        assert_eq!(*element[0].0, Rect { x: 0, y: 0, w: 40, h: 40 });
+        // Layout emits the shadow as one command, then the box itself.
+        assert!(matches!(cmds[0], DrawCmd::Shadow { .. }), "the shadow comes first, as one command: {:?}", cmds[0]);
+        assert_eq!(cmds.len(), 2);
+        // The stacked-box form, which the C ABI draws, is the same shadow.
+        let shadow_style = BoxShadow { offset_x: 2, offset_y: 4, blur: 12, spread: 0, color: Color { r: 0, g: 0, b: 0, a: 0.5 } };
+        let layers = shadow_layers(&shadow_style, Rect { x: 0, y: 0, w: 40, h: 40 }, [6; 4], None);
+        let boxes: Vec<(&Rect, Color, i32)> = layers.iter().filter_map(|c| match c {
+            DrawCmd::Box { rect, background, radii, .. } => Some((rect, *background, radii[0])),
+            _ => None,
+        }).collect();
+        assert!(boxes.len() >= 4, "several layers");
+        let shadow = &boxes;
         assert_eq!(*shadow[0].0, Rect { x: 2 - 12, y: 4 - 12, w: 40 + 24, h: 40 + 24 }, "the biggest goes first, offset and as far out as the blur");
         let sizes: Vec<i32> = shadow.iter().map(|b| b.0.w).collect();
         assert!(sizes.windows(2).all(|w| w[1] < w[0]), "each is inside the last: {sizes:?}");
         assert!(shadow.iter().all(|b| b.1.a > 0.0 && b.1.a < 0.5 && (b.1.r, b.1.g, b.1.b) == (0, 0, 0)));
-        assert_eq!(shadow[0].2[0], 6 + 12, "corners grow with the box");
+        assert_eq!(shadow[0].2, 6 + 12, "corners grow with the box");
 
         // Stacked, the layers reach about half the shadow's opacity at the element's edge and none far out.
         let stacked = shadow.iter().fold(0.0f32, |acc, b| 1.0 - (1.0 - acc) * (1.0 - b.1.a));
@@ -1951,7 +1969,9 @@ mod tests {
         let mut hard = sized(10, 10);
         hard.style.box_shadow = Some(BoxShadow { offset_x: 3, offset_y: 3, blur: 0, spread: 2, color: black });
         let cmds = run(&mut hard, WIDE, &mut fonts);
-        assert_eq!(rects(&cmds), vec![Rect { x: 1, y: 1, w: 14, h: 14 }, Rect { x: 0, y: 0, w: 10, h: 10 }]);
+        // One shadow command for the box (its offset and spread travel with it), then the box.
+        assert!(matches!(cmds[0], DrawCmd::Shadow { rect: Rect { x: 0, y: 0, w: 10, h: 10 }, shadow: BoxShadow { offset_x: 3, offset_y: 3, spread: 2, .. }, .. }), "{:?}", cmds[0]);
+        assert_eq!(cmds.len(), 2);
 
         let mut clear = sized(10, 10);
         clear.style.box_shadow = Some(BoxShadow { color: Color::TRANSPARENT, ..hard.style.box_shadow.unwrap() });
