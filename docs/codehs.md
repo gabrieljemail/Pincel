@@ -53,6 +53,7 @@ import { Pincel } from "https://cdn.jsdelivr.net/gh/USER/REPO@v0.1.0/web/pincel.
 
 const layout = `
 <Canvas background="#262626" foreground="#f7f7f7">
+  <Var name="score" value="0"/>
   <Stack orientation="vertical">
     <Text fontSize="24" text="Score: $score"/>
     <Button id="play" on:click="emit(play)">Play</Button>
