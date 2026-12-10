@@ -1548,19 +1548,36 @@ fn glide_elements(el: &mut Element, dt: f32, duration: f32) -> bool {
 
 /// The deepest element under the point, or `None`. Later siblings are drawn on top, so they are checked first.
 fn hit_test(el: &Element, x: f32, y: f32) -> Option<u32> {
+    // Pinned elements paint over everything else, so they are looked at first, wherever they are in the tree.
+    pinned_hit(el, x, y).or_else(|| hit_test_in(el, x, y, false))
+}
+
+/// The pinned elements' hit, searched through the whole tree: a fixed element is tried with the rules of `hit_test_in`.
+fn pinned_hit(el: &Element, x: f32, y: f32) -> Option<u32> {
     if !el.style.visible {
         return None;
     }
-    // What is cut off by a clipping element can't be reached through it.
-    if el.style.overflow != Overflow::Visible && !el.rect.contains(x, y) {
+    if el.style.position == Position::Fixed {
+        return hit_test_in(el, x, y, false);
+    }
+    el.children.iter().rev().find_map(|child| pinned_hit(child, x, y))
+}
+
+/// `hit_test`, with `clipped` set when a clipping ancestor has cut the point off. Such a subtree can't be reached, except
+/// through a fixed element: those are not clipped by their ancestors (as in CSS), and they don't move with the scroll,
+/// so a fixed button inside a clipping box that has scrolled away is still tapped.
+fn hit_test_in(el: &Element, x: f32, y: f32, clipped: bool) -> Option<u32> {
+    if !el.style.visible {
         return None;
     }
+    let clipped = clipped && el.style.position != Position::Fixed;
+    let below = clipped || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y));
     // Children are looked at even when the point isn't in this element: one that is placed can be outside it.
     el.children
         .iter()
         .rev()
-        .find_map(|child| hit_test(child, x, y))
-        .or_else(|| (el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
+        .find_map(|child| hit_test_in(child, x, y, below))
+        .or_else(|| (!clipped && el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
 }
 
 /// The cursor an element shows: its own, or an I-beam for an Input, or what it is inside's.
@@ -1570,15 +1587,34 @@ fn own_cursor(el: &Element, inherited: Cursor) -> Cursor {
 
 /// The cursor of the deepest element under the point (found the way `hit_test` does), or `None` if there is none.
 fn cursor_at(el: &Element, x: f32, y: f32, inherited: Cursor) -> Option<Cursor> {
-    if !el.style.visible || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y)) {
+    cursor_pinned(el, x, y, inherited).or_else(|| cursor_at_in(el, x, y, inherited, false))
+}
+
+/// `pinned_hit` for the cursor: the cursor a fixed element shows, with what it inherits from the elements above it.
+fn cursor_pinned(el: &Element, x: f32, y: f32, inherited: Cursor) -> Option<Cursor> {
+    if !el.style.visible {
         return None;
     }
+    if el.style.position == Position::Fixed {
+        return cursor_at_in(el, x, y, inherited, false);
+    }
+    let own = own_cursor(el, inherited);
+    el.children.iter().rev().find_map(|child| cursor_pinned(child, x, y, own))
+}
+
+/// `cursor_at`, with the clipping rule of `hit_test_in`.
+fn cursor_at_in(el: &Element, x: f32, y: f32, inherited: Cursor, clipped: bool) -> Option<Cursor> {
+    if !el.style.visible {
+        return None;
+    }
+    let clipped = clipped && el.style.position != Position::Fixed;
+    let below = clipped || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y));
     let own = own_cursor(el, inherited);
     el.children
         .iter()
         .rev()
-        .find_map(|child| cursor_at(child, x, y, own))
-        .or_else(|| (el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(own))
+        .find_map(|child| cursor_at_in(child, x, y, own, below))
+        .or_else(|| (!clipped && el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(own))
 }
 
 /// The cursor of the element with this id, or `None` if it isn't in the tree.
@@ -1592,14 +1628,32 @@ fn cursor_of(el: &Element, uid: u32, inherited: Cursor) -> Option<Cursor> {
 
 /// The deepest element under the point that takes keyboard input, or `None`.
 fn hit_focusable(el: &Element, x: f32, y: f32) -> Option<u32> {
-    if !el.style.visible || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y)) {
+    focusable_pinned(el, x, y).or_else(|| hit_focusable_in(el, x, y, false))
+}
+
+/// `pinned_hit` for focus: a fixed element that takes keyboard input under the point, found first.
+fn focusable_pinned(el: &Element, x: f32, y: f32) -> Option<u32> {
+    if !el.style.visible {
         return None;
     }
+    if el.style.position == Position::Fixed {
+        return hit_focusable_in(el, x, y, false);
+    }
+    el.children.iter().rev().find_map(|child| focusable_pinned(child, x, y))
+}
+
+/// `hit_focusable`, with the clipping rule of `hit_test_in`.
+fn hit_focusable_in(el: &Element, x: f32, y: f32, clipped: bool) -> Option<u32> {
+    if !el.style.visible {
+        return None;
+    }
+    let clipped = clipped && el.style.position != Position::Fixed;
+    let below = clipped || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y));
     el.children
         .iter()
         .rev()
-        .find_map(|child| hit_focusable(child, x, y))
-        .or_else(|| (el.kind.takes_focus() && el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
+        .find_map(|child| hit_focusable_in(child, x, y, below))
+        .or_else(|| (!clipped && el.kind.takes_focus() && el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
 }
 
 /// Carries out `request_focus` and `request_blur` calls made since the last draw. Returns the element that was
@@ -3875,6 +3929,42 @@ mod tests {
         assert_eq!(r[12], 12.0, "blur at 12");
         assert_eq!(&r[13..16], &[0.0, 0.0, 0.0], "unused floats are zero");
         assert_eq!(&r[16..20], &[0.0, 0.0, 0.0, 1.0], "colour in 0 to 1, alpha included");
+    }
+
+    #[test]
+    fn a_fixed_button_stays_tappable_when_a_clipping_parent_has_scrolled_away() {
+        // The page scrolls 50 px and the clipping box that holds the fixed panel moves up with it. The panel is pinned,
+        // so its point is still on it: the tap has to reach the panel, not the filler under the box.
+        let xml = r##"<Canvas><Stack id="content" overflow="hidden" width="300" height="100"><Stack id="pin" position="fixed" dock="top left" width="300" height="100" background="#ffffff"/></Stack><Stack width="300" height="800"/></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 300;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let pin = c.root.children[0].children[0].uid;
+        assert_eq!(hit_test(&c.root, 10.0, 80.0), Some(pin), "at the top");
+        c.scroll_y = 50.0;
+        c.draw();
+        assert_eq!(c.root.children[0].rect.y, -50, "the clipping box moved up");
+        assert_eq!(hit_test(&c.root, 10.0, 80.0), Some(pin), "still tappable after the scroll");
+        assert_eq!(hit_focusable(&c.root, 10.0, 80.0), None, "a panel with no field isn't focusable");
+    }
+
+    #[test]
+    fn a_plain_child_of_a_scrolled_clipping_box_is_not_reached_through_it() {
+        // The clip still hides what isn't fixed: a plain child of the scrolled box is not tapped at the filler's point.
+        let xml = r##"<Canvas><Stack id="content" overflow="hidden" width="300" height="100"><Stack id="plain" width="300" height="100" background="#ffffff"/></Stack><Stack width="300" height="800"/></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 300;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c.scroll_y = 50.0;
+        c.draw();
+        let filler = c.root.children[1].uid;
+        assert_eq!(hit_test(&c.root, 10.0, 80.0), Some(filler), "the clipped child is not reached");
     }
 
     #[test]
