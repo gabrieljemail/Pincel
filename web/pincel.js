@@ -1,3 +1,14 @@
+// Upload accounting for the probe overlay: per kind, the count, bytes and CPU time of the writes.
+const uploadStats = {};
+function upload(kind, bytes, write) {
+  const t0 = performance.now();
+  const out = write();
+  const u = (uploadStats[kind] ??= { n: 0, bytes: 0, ms: 0, worst: 0 });
+  const ms = performance.now() - t0;
+  u.n++; u.bytes += bytes; u.ms += ms; u.worst = Math.max(u.worst, ms);
+  return out;
+}
+window.pincelUploads = () => uploadStats;
 // Pincel for the browser: loads pincel.wasm, draws a layout into a <canvas>, and forwards the mouse, touch, wheel and
 // keyboard to it. No build step and no dependencies.
 //
@@ -150,6 +161,194 @@ async function createWebGPUPresenter(canvas) {
     fragment: { module: fixedModule, entryPoint: "fs", targets: [{ format, blend: { color: over, alpha: over } }] },
     primitive: { topology: "triangle-strip" },
   });
+  // The shadow pass: one quad per shadow, its colour from the Gaussian of the distance to the shape's rounded edge.
+  // It is the same function as the engine's raster (erfc of the distance over sigma * sqrt 2), one pixel at a time.
+  const shadowModule = device.createShaderModule({
+    code: `
+      struct S { area: vec4f, shape: vec4f, radii: vec4f, blur: vec4f, color: vec4f, clip: vec4f, canvas: vec4f };
+      @group(0) @binding(0) var<uniform> s: S;
+      struct VOut { @builtin(position) pos: vec4f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+        let cx = f32(i & 1u);
+        let cy = f32((i >> 1u) & 1u);
+        let x = s.area.x + cx * s.area.z;
+        let y = s.area.y + cy * s.area.w;
+        var o: VOut;
+        o.pos = vec4f(x / s.canvas.x * 2.0 - 1.0, 1.0 - y / s.canvas.y * 2.0, 0.0, 1.0);
+        return o;
+      }
+      // erfc for x >= 0 (Abramowitz and Stegun 7.1.26); erfc of a negative x is 2 minus erfc of its magnitude.
+      fn erfc_pos(x: f32) -> f32 {
+        let t = 1.0 / (1.0 + 0.3275911 * x);
+        let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+        return poly * exp(-x * x);
+      }
+      fn erfc_any(x: f32) -> f32 {
+        let e = erfc_pos(abs(x));
+        return select(e, 2.0 - e, x < 0.0);
+      }
+      @fragment fn fs(v: VOut) -> @location(0) vec4f {
+        let p = v.pos.xy;
+        if (p.x < s.clip.x || p.y < s.clip.y || p.x >= s.clip.x + s.clip.z || p.y >= s.clip.y + s.clip.w) { discard; }
+        let hsz = s.shape.zw * 0.5;
+        let d = p - (s.shape.xy + hsz);
+        var r = s.radii.x;
+        if (d.x >= 0.0 && d.y < 0.0) { r = s.radii.y; }
+        if (d.x >= 0.0 && d.y >= 0.0) { r = s.radii.z; }
+        if (d.x < 0.0 && d.y >= 0.0) { r = s.radii.w; }
+        let q = abs(d) - (hsz - vec2f(r));
+        let dist = length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        let sigma = s.blur.x * 0.5;
+        var coverage = select(0.0, 1.0, dist <= 0.0);
+        if (sigma > 0.0) { coverage = 0.5 * erfc_any(dist / (sigma * 1.41421356)); }
+        let a = s.color.a * min(coverage, 1.0);
+        return vec4f(s.color.rgb * a, a);
+      }`,
+  });
+  const shadowPipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: shadowModule, entryPoint: "vs" },
+    fragment: { module: shadowModule, entryPoint: "fs", targets: [{ format, blend: { color: over, alpha: over } }] },
+    primitive: { topology: "triangle-strip" },
+  });
+  // One uniform buffer per shadow: the writes are queued before the pass runs, so a shared one would draw the last.
+  const shadowSlots = [];
+  const shadowSlot = (i) => {
+    while (shadowSlots.length <= i) {
+      const buffer = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      const bind = device.createBindGroup({ layout: shadowPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer } }] });
+      shadowSlots.push({ buffer, bind });
+    }
+    return shadowSlots[i];
+  };
+
+  // The image pass: the pinned images the engine leaves to the host (see Canvas::image_pass_list). One texture per image,
+  // kept by its id under a byte budget. When an upload goes over the budget, the least recently used textures that this
+  // frame does not draw are freed first; textures in use are never freed.
+  const IMAGE_BUDGET = 64 * 1024 * 1024;
+  const imageModule = device.createShaderModule({
+    code: `
+      struct I { rect: vec4f, radii: vec4f, opts: vec4f, clip: vec4f, canvas: vec4f };
+      @group(0) @binding(0) var<uniform> im: I;
+      @group(0) @binding(1) var tex: texture_2d<f32>;
+      @group(0) @binding(2) var lin: sampler;
+      @group(0) @binding(3) var near: sampler;
+      struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+        let cx = f32(i & 1u);
+        let cy = f32((i >> 1u) & 1u);
+        let x = im.rect.x + cx * im.rect.z;
+        let y = im.rect.y + cy * im.rect.w;
+        var o: VOut;
+        o.pos = vec4f(x / im.canvas.x * 2.0 - 1.0, 1.0 - y / im.canvas.y * 2.0, 0.0, 1.0);
+        o.uv = vec2f(cx, cy);
+        return o;
+      }
+      @fragment fn fs(v: VOut) -> @location(0) vec4f {
+        let p = v.pos.xy;
+        if (p.x < im.clip.x || p.y < im.clip.y || p.x >= im.clip.x + im.clip.z || p.y >= im.clip.y + im.clip.w) { discard; }
+        // The rounded corners: the same rule as the shadow pass, one pixel of antialiasing at the edge.
+        let hsz = im.rect.zw * 0.5;
+        let d = p - (im.rect.xy + hsz);
+        var r = im.radii.x;
+        if (d.x >= 0.0 && d.y < 0.0) { r = im.radii.y; }
+        if (d.x >= 0.0 && d.y >= 0.0) { r = im.radii.z; }
+        if (d.x < 0.0 && d.y >= 0.0) { r = im.radii.w; }
+        let q = abs(d) - (hsz - vec2f(r));
+        let dist = length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        let mask = clamp(0.5 - dist, 0.0, 1.0);
+        // Both samplers are read and one kept, so the choice needs no uniform control flow.
+        let s = select(textureSampleLevel(tex, lin, v.uv, 0.0), textureSampleLevel(tex, near, v.uv, 0.0), im.opts.y > 0.5);
+        let a = s.a * im.opts.x * mask;
+        return vec4f(s.rgb * a, a);
+      }`,
+  });
+  const imagePipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: imageModule, entryPoint: "vs" },
+    fragment: { module: imageModule, entryPoint: "fs", targets: [{ format, blend: { color: over, alpha: over } }] },
+    primitive: { topology: "triangle-strip" },
+  });
+  const linearSampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+  const nearestSampler = device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
+  const images = new Map(); // key (the id) -> { texture, bytes, used: the frame it was last drawn in }
+  let imageFrame = 0;
+  // One uniform buffer per image drawn: the writes are queued before the pass runs, as for the shadows.
+  const imageSlots = [];
+  const imageSlot = (i) => {
+    while (imageSlots.length <= i) imageSlots.push(device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    return imageSlots[i];
+  };
+  // The in-flow images have their own uniforms, so the two lists never write the same buffer in one pass.
+  const contentSlots = [];
+  const contentSlot = (i) => {
+    while (contentSlots.length <= i) contentSlots.push(device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    return contentSlots[i];
+  };
+  const uploadImage = (key, w, h, pixels) => {
+    const texture = device.createTexture({ size: [w, h], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    upload('image-upload', w * h * 4, () => device.queue.writeTexture({ texture }, pixels, { bytesPerRow: w * 4, rowsPerImage: h }, [w, h]));
+    const entry = { texture, bytes: w * h * 4, used: 0 };
+    images.set(key, entry);
+    return entry;
+  };
+  /**
+   * Draws one list of images the engine leaves to the host (see `pincel_web_image_build` and
+   * `pincel_web_content_image_build`), each with its own uniform, in the list's order. `api` says where the list is.
+   */
+  const pixelsOf = (wasm, api, i) => {
+    const [ptr, len] = api.pixels(i);
+    return new Uint8Array(wasm.memory.buffer, ptr, len);
+  };
+  const drawImages = (wasm, pass, width, height, api) => {
+    const count = api.build();
+    if (!count) return;
+    const floats = new Float32Array(wasm.memory.buffer, api.floats(), count * 16).slice();
+    const info = new Uint32Array(wasm.memory.buffer, api.info(), count * 4).slice();
+    pass.setPipeline(imagePipeline);
+    for (let i = 0; i < count; i++) {
+      // The id's two words make an exact key; a number would lose the high bits past 2^53.
+      const key = `${info[i * 4 + 1]}:${info[i * 4]}`;
+      const entry = images.get(key) ?? uploadImage(key, info[i * 4 + 2], info[i * 4 + 3], pixelsOf(wasm, api, i));
+      entry.used = imageFrame;
+      // The engine's 16 floats are rect, radii, (opacity, filter, has-clip, unused), clip; then the canvas size.
+      const f = floats.subarray(i * 16, i * 16 + 16);
+      const u = new Float32Array(20);
+      u.set(f.subarray(0, 4), 0);
+      u.set(f.subarray(4, 8), 4);
+      u.set([f[8], f[9], f[10], 0], 8);
+      u.set(f.subarray(12, 16), 12);
+      u[16] = width;
+      u[17] = height;
+      const slot = api.slot(i);
+      upload('image', 80, () => device.queue.writeBuffer(slot.buffer, 0, u));
+      const bind = device.createBindGroup({
+        layout: imagePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: slot.buffer } },
+          { binding: 1, resource: entry.texture.createView() },
+          { binding: 2, resource: linearSampler },
+          { binding: 3, resource: nearestSampler },
+        ],
+      });
+      pass.setBindGroup(0, bind);
+      pass.draw(4);
+    }
+  };
+
+  const evictImages = () => {
+    let total = 0;
+    for (const e of images.values()) total += e.bytes;
+    if (total <= IMAGE_BUDGET) return;
+    const idle = [...images.entries()].filter(([, e]) => e.used !== imageFrame).sort((a, b) => a[1].used - b[1].used);
+    for (const [key, e] of idle) {
+      if (total <= IMAGE_BUDGET) break;
+      e.texture.destroy();
+      images.delete(key);
+      total -= e.bytes;
+    }
+  };
+
   // It covers the whole canvas and doesn't scroll, so its placement never changes.
   const fixedPlacement = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(fixedPlacement, 0, new Float32Array([-1, 1, 1, -1, 0, 0, 0, 0]));
@@ -167,7 +366,9 @@ async function createWebGPUPresenter(canvas) {
       let tilesBytes = 0;
       for (const t of tiles.values()) tilesBytes += t.width * (t.height ?? 0) * 4;
       const page = texture ? canvas.width * canvas.height * 4 : 0;
-      return { tiles: tilesBytes, tileCount: tiles.size, page, swapchain: canvas.width * canvas.height * 4 * 3 };
+      let imageBytes = 0;
+      for (const e of images.values()) imageBytes += e.bytes;
+      return { tiles: tilesBytes, tileCount: tiles.size, page, images: imageBytes, imageCount: images.size, swapchain: canvas.width * canvas.height * 4 * 3 };
     },
     /**
      * Draws the tiles the engine shows, at the engine's scroll. Returns false when there are none to draw (the engine then
@@ -180,31 +381,31 @@ async function createWebGPUPresenter(canvas) {
       const tileH = wasm.pincel_web_tile_height();
       const scroll = wasm.pincel_web_tile_scroll();
       // A tiled page never shows the whole-page texture, so its memory goes back.
-      if (texture) { texture.destroy(); texture = null; bind = null; size = ""; }
+      if (texture) { upload('destroy', 0, () => texture.destroy()); texture = null; bind = null; size = ""; }
       for (const [index, tile] of tiles) {
         if (index < first || index >= end || tile.width !== width) {
-          tile.texture.destroy();
-          tile.placement.destroy();
+          upload('destroy', 0, () => tile.texture.destroy());
+          upload('destroy', 0, () => tile.placement.destroy());
           tiles.delete(index);
         }
       }
-      const encoder = device.createCommandEncoder();
+      const encoder = upload('encoder', 0, () => device.createCommandEncoder());
       const pass = encoder.beginRenderPass({
-        colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        colorAttachments: [{ view: upload('acquire', 0, () => context.getCurrentTexture()).createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
         timestampWrites: stamps ? { querySet: stamps, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined,
       });
       pass.setPipeline(tilePipeline);
       for (let index = first; index < end; index++) {
         let tile = tiles.get(index);
         if (!tile) {
-          const texture = device.createTexture({ size: [width, tileH], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+          const texture = upload('tile-create', 0, () => device.createTexture({ size: [width, tileH], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST }));
           // One placement per tile: the writes below are queued in order, so a shared buffer would give every tile the last one's place.
           const placement = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
           tile = { texture, width, height: tileH, gen: -1, placement, bind: null };
-          tile.bind = device.createBindGroup({
+          tile.bind = upload('bind-group', 0, () => device.createBindGroup({
             layout: tilePipeline.getBindGroupLayout(0),
             entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: placement } }],
-          });
+          }));
           tiles.set(index, tile);
         }
         const gen = wasm.pincel_web_tile_generation(index);
@@ -212,39 +413,76 @@ async function createWebGPUPresenter(canvas) {
           const ptr = wasm.pincel_web_tile_ptr(index);
           if (ptr) {
             const pixels = new Uint8Array(wasm.memory.buffer, ptr, width * tileH * 4);
-            device.queue.writeTexture({ texture: tile.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: tileH }, [width, tileH]);
+            upload('tile', pixels.byteLength, () => device.queue.writeTexture({ texture: tile.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: tileH }, [width, tileH]));
           }
           tile.gen = gen;
         }
         // Where the tile sits on screen: its top row, and its edges in clip space (y runs up, rows run down).
         const top = index * tileH - scroll;
         const y0 = 1 - (2 * top) / height, y1 = 1 - (2 * (top + tileH)) / height;
-        device.queue.writeBuffer(tile.placement, 0, new Float32Array([-1, y0, 1, y1, top, 0, 0, 0]));
+        upload('placement', 32, () => device.queue.writeBuffer(tile.placement, 0, new Float32Array([-1, y0, 1, y1, top, 0, 0, 0])));
         pass.setBindGroup(0, tile.bind);
         pass.draw(4);
       }
+      // The in-flow images the engine leaves to the host go over the tiles, where they are, and under the shadows and the
+      // pinned parts (which come after them in paint order).
+      imageFrame++;
+      drawImages(wasm, pass, width, height, {
+        build: () => wasm.pincel_web_content_image_build(),
+        floats: () => wasm.pincel_web_content_image_floats_ptr(),
+        info: () => wasm.pincel_web_content_image_info_ptr(),
+        pixels: (i) => [wasm.pincel_web_content_image_pixels_ptr(i), wasm.pincel_web_content_image_pixels_len(i)],
+        slot: contentSlot,
+      });
+      // The shadows of the pinned parts go over the tiles and under the pinned picture (which holds the parts themselves).
+      const shadowCount = wasm.pincel_web_shadow_count();
+      if (shadowCount) {
+        const floats = new Float32Array(wasm.memory.buffer, wasm.pincel_web_shadow_ptr(), shadowCount * 24).slice();
+        pass.setPipeline(shadowPipeline);
+        for (let i = 0; i < shadowCount; i++) {
+          // The engine's 24 floats are the uniform's first 24: area, shape, radii, blur (padded), colour, clip. Then the canvas size.
+          const u = new Float32Array(28);
+          u.set(floats.subarray(i * 24, i * 24 + 24), 0);
+          u[24] = width;
+          u[25] = height;
+          const slot = shadowSlot(i);
+          upload('shadow', 112, () => device.queue.writeBuffer(slot.buffer, 0, u));
+          pass.setBindGroup(0, slot.bind);
+          pass.draw(4);
+        }
+      }
+      // The pinned images the engine leaves to the host go over the tiles and under the pinned picture, in paint order
+      // with the shadows before them.
+      drawImages(wasm, pass, width, height, {
+        build: () => wasm.pincel_web_image_build(),
+        floats: () => wasm.pincel_web_image_floats_ptr(),
+        info: () => wasm.pincel_web_image_info_ptr(),
+        pixels: (i) => [wasm.pincel_web_image_pixels_ptr(i), wasm.pincel_web_image_pixels_len(i)],
+        slot: imageSlot,
+      });
+      evictImages();
       // The pinned parts go over the tiles. A page without them has none, and the picture is the tiles alone.
       if (wasm.pincel_web_fixed_ptr()) {
         const gen = wasm.pincel_web_fixed_generation();
         if (!fixed || fixed.width !== width || fixed.height !== height) {
-          fixed?.texture.destroy();
+          upload('destroy', 0, () => fixed?.texture.destroy());
           const texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-          const bind = device.createBindGroup({
+          const bind = upload('bind-group', 0, () => device.createBindGroup({
             layout: fixedPipeline.getBindGroupLayout(0),
             entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: fixedPlacement } }],
-          });
+          }));
           fixed = { texture, width, height, gen: -1, bind };
         }
         if (fixed.gen !== gen) {
           const pixels = new Uint8Array(wasm.memory.buffer, wasm.pincel_web_fixed_ptr(), width * height * 4);
-          device.queue.writeTexture({ texture: fixed.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]);
+          upload('pinned', pixels.byteLength, () => device.queue.writeTexture({ texture: fixed.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]));
           fixed.gen = gen;
         }
         pass.setPipeline(fixedPipeline);
         pass.setBindGroup(0, fixed.bind);
         pass.draw(4);
       } else if (fixed) {
-        fixed.texture.destroy();
+        upload('destroy', 0, () => fixed.texture.destroy());
         fixed = null;
       }
       pass.end();
@@ -252,7 +490,7 @@ async function createWebGPUPresenter(canvas) {
         encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);
         encoder.copyBufferToBuffer(resolve, 0, readback, 0, 16);
       }
-      device.queue.submit([encoder.finish()]);
+      upload('submit', 0, () => device.queue.submit([encoder.finish()]));
       timing.cpu = performance.now() - t0;
       const submitted = performance.now();
       device.queue.onSubmittedWorkDone().then(() => { timing.done = performance.now() - submitted; });
@@ -269,15 +507,15 @@ async function createWebGPUPresenter(canvas) {
       if (canvas.width !== width || canvas.height !== height) return;
       const t0 = performance.now();
       if (size !== `${width}x${height}`) {
-        texture?.destroy();
+        upload('destroy', 0, () => texture?.destroy());
         texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-        bind = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: texture.createView() }] });
+        bind = upload('bind-group', 0, () => device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: texture.createView() }] }));
         size = `${width}x${height}`;
       }
-      device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]);
-      const encoder = device.createCommandEncoder();
+      upload('page', pixels.byteLength, () => device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]));
+      const encoder = upload('encoder', 0, () => device.createCommandEncoder());
       const pass = encoder.beginRenderPass({
-        colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        colorAttachments: [{ view: upload('acquire', 0, () => context.getCurrentTexture()).createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
         timestampWrites: stamps ? { querySet: stamps, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined,
       });
       pass.setPipeline(pipeline);
@@ -288,7 +526,7 @@ async function createWebGPUPresenter(canvas) {
         encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);
         encoder.copyBufferToBuffer(resolve, 0, readback, 0, 16);
       }
-      device.queue.submit([encoder.finish()]);
+      upload('submit', 0, () => device.queue.submit([encoder.finish()]));
       timing.cpu = performance.now() - t0;
       // Work is finished when the queue says so: this is the submit-to-done time, which includes waiting in the queue.
       const submitted = performance.now();
@@ -582,6 +820,8 @@ export class Pincel {
   setTiling(on) {
     this.tiled = !!this.gl?.drawTiles && on;
     this.w.pincel_web_set_tiled(this.tiled);
+    this.w.pincel_web_set_shadow_pass(this.tiled);
+    this.w.pincel_web_set_image_pass(this.tiled);
     this.image = null;
   }
 
@@ -796,6 +1036,7 @@ export class Pincel {
           touch.dragging = true;
           touch.pressed = false;
           const [x, y] = at(e);
+          w.pincel_web_cancel_press(); // The release below must not click what the finger is still over.
           w.pincel_web_mouse(x, y, 0);
           // A finger moving up (negative) scrolls the content down, which is what a negative wheel does.
           const dy = e.clientY - (touch.cy ?? touch.y0);
