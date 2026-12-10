@@ -1082,6 +1082,27 @@ Isolated cases for the performance work. Each one changes a single thing, so its
 </Stack>
 ```
 
+**Dialog, pop-in, no shadow** — The pop-in animation on, the shadow off. Compare with the first case: the only difference is the shadow.
+
+```xml
+<Stack>
+	<Button classes="btn filled" on:click="open(#st-popnoshadow)">
+		<Text>Open</Text>
+	</Button>
+	<Modal id="st-popnoshadow" background="#00000066">
+		<Stack width="312" padding="24" gap="16" cornerRadius="28" background="$surfaceHigh" foreground="$onSurface" animation="luna-pop">
+			<Text classes="h5">Pop-in, no shadow</Text>
+			<Text classes="body muted">Pop-in on, shadow off.</Text>
+			<Row classes="dialog-actions">
+				<Button classes="btn text" on:click="close(#st-popnoshadow)">
+					<Text>Close</Text>
+				</Button>
+			</Row>
+		</Stack>
+	</Modal>
+</Stack>
+```
+
 **Scrim only** — The modal's scrim with no dialog inside. Click it to close.
 
 ```xml

@@ -72,6 +72,28 @@
 	</Row>
 	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
 		<Stack width="200" compact:width="150" gap="2">
+			<Text classes="label">Dialog, pop-in, no shadow</Text>
+			<Text classes="small">The pop-in animation on, the shadow off. Compare with the first case: the only difference is the shadow.</Text>
+		</Stack>
+		<Stack>
+			<Button classes="btn filled" on:click="open(#st-popnoshadow)">
+				<Text>Open</Text>
+			</Button>
+			<Modal id="st-popnoshadow" background="#00000066">
+				<Stack width="312" padding="24" gap="16" cornerRadius="28" background="$surfaceHigh" foreground="$onSurface" animation="luna-pop">
+					<Text classes="h5">Pop-in, no shadow</Text>
+					<Text classes="body muted">Pop-in on, shadow off.</Text>
+					<Row classes="dialog-actions">
+						<Button classes="btn text" on:click="close(#st-popnoshadow)">
+							<Text>Close</Text>
+						</Button>
+					</Row>
+				</Stack>
+			</Modal>
+		</Stack>
+	</Row>
+	<Row gap="24" alignItems:y="center" padding="10 0" orientation="horizontal" compact:orientation="vertical" compact:gap="8">
+		<Stack width="200" compact:width="150" gap="2">
 			<Text classes="label">Scrim only</Text>
 			<Text classes="small">The modal's scrim with no dialog inside. Click it to close.</Text>
 		</Stack>
