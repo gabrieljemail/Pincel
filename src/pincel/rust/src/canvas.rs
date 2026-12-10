@@ -54,6 +54,45 @@ struct TileKey {
     height: u32,
     background: Color,
     fonts: u64,
+    gpu: bool,
+}
+
+/// Words in one GPU record (see [`Canvas::gpu_records`]). The browser loader reads these offsets, so change them together:
+///
+/// | word | box (kind 0)            | text (kind 1)                  | image (kind 2)                   |
+/// |------|-------------------------|--------------------------------|----------------------------------|
+/// | 0    | 0                       | 1                              | 2                                |
+/// | 1    | has clip                | has clip                       | has clip                         |
+/// | 2-5  | clip x, y, w, h (i32)   | clip x, y, w, h (i32)          | clip x, y, w, h (i32)            |
+/// | 6-9  | rect x, y, w, h (i32)   | shadow glyph start, count, glyph start, count | rect x, y, w, h (i32) |
+/// | 10-13| background (f32 rgba)   | colour (f32 rgba)              | radii tl, tr, br, bl (u32)       |
+/// | 14-17| border colour (f32 rgba)| shadow colour (f32 rgba)       | opacity (f32), filter, image index |
+/// | 18-21| border top, right, bottom, left (u32) | -                | -                                |
+/// | 22-25| radii tl, tr, br, bl (u32) | -                           | -                                |
+///
+/// Colours are straight (not premultiplied), 0 to 1, and each channel is `byte / 255` except alpha.
+pub const GPU_RECORD: usize = 32;
+/// Words in one glyph quad: x, y, w, h, the atlas x and y, the flags, and a spare.
+pub const GPU_QUAD: usize = 8;
+/// Words in one image: the pixels' address in wasm memory, their length, the id's two words, width and height.
+pub const GPU_IMAGE: usize = 6;
+
+/// The flat lists a GPU path draws from. See [`Canvas::gpu_records`].
+#[derive(Default)]
+pub struct GpuRecords {
+    /// `records` records of [`GPU_RECORD`] words, in paint order.
+    pub words: Vec<u32>,
+    /// The glyph quads of every text command (the records' glyph ranges index them), [`GPU_QUAD`] words each.
+    pub quads: Vec<u32>,
+    /// The images the records refer to, [`GPU_IMAGE`] words each.
+    pub images: Vec<u32>,
+    /// The glyph atlas the quads point into.
+    pub atlas: Option<DrawCmdFontAtlas>,
+    /// 0 for grayscale text, 1 for subpixel over an opaque background (three passes), 2 for subpixel averaged over a
+    /// translucent one.
+    pub text_mode: u32,
+    /// How many records there are.
+    pub records: usize,
 }
 
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
@@ -199,6 +238,15 @@ pub struct Canvas {
     /// When set, the host composites the tiles itself: `draw` then renders only the tiles on screen, and not the whole
     /// page. The texture is then not the picture; see [`Canvas::visible`].
     pub tiled: bool,
+    /// When set, a host with a GPU draws the page itself from [`Canvas::gpu_records`] instead of from tiles. Pages with
+    /// a gradient box are still drawn as tiles, since the GPU path doesn't draw gradients yet.
+    pub gpu_content: bool,
+    /// Whether the GPU path is in use for the last draw (see `gpu_content`).
+    gpu_active: bool,
+    /// How many of the command frame's commands are in the flow (the rest are pinned).
+    flow_count: usize,
+    /// The records of the last [`Canvas::gpu_records`].
+    gpu: GpuRecords,
     /// The tiles the viewport shows at the last draw (empty when tiling doesn't apply).
     visible: std::ops::Range<u32>,
     laid_out_width: u32,
@@ -309,6 +357,10 @@ impl Canvas {
             layout_causes: [0; 5],
             tile_gen: Vec::new(),
             tiled: false,
+            gpu_content: false,
+            gpu_active: false,
+            flow_count: 0,
+            gpu: GpuRecords::default(),
             visible: 0..0,
             laid_out_width: 0,
             laid_out_height: 0,
@@ -629,13 +681,24 @@ impl Canvas {
     /// The command frame: commands, their glyph quads, and the atlas those quads point into. All borrowed data is
     /// valid until the next draw or command draw.
     pub fn draw_command_frame(&mut self) -> (&[DrawCmdFfi], &[DrawCmdGlyphQuad], DrawCmdFontAtlas) {
+        self.build_command_frame();
+        (&self.ffi_cmds, &self.ffi_glyphs, self.ffi_atlas)
+    }
+
+    /// Fills the command frame (see [`Canvas::draw_command_frame`]) without borrowing it.
+    fn build_command_frame(&mut self) {
         self.prepare_draw();
         let scroll = self.paint_scroll();
         let view_height = self.height as i32;
         self.ffi_cmds.clear();
         self.ffi_glyphs.clear();
         let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
-        for (command, dy) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))) {
+        let flow_len = cmds.len();
+        let mut flow_end = None;
+        for (index, (command, dy)) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))).enumerate() {
+            if index == flow_len && flow_end.is_none() {
+                flow_end = Some(self.ffi_cmds.len());
+            }
             // The C ABI draws boxes only, so a shadow goes out as its stack of boxes (see `layout::shadow_layers`).
             if let DrawCmd::Shadow { rect, shadow, radii, clip } = command {
                 let rect = Rect { y: rect.y + dy, ..*rect };
@@ -666,8 +729,125 @@ impl Canvas {
             }
             self.ffi_cmds.push(ffi);
         }
+        self.flow_count = flow_end.unwrap_or(self.ffi_cmds.len());
         self.ffi_atlas = self.font_atlas_snapshot();
-        (&self.ffi_cmds, &self.ffi_glyphs, self.ffi_atlas)
+    }
+
+    /// The flat records a GPU draws the page from, for the last command frame (see [`Canvas::gpu_records`]).
+    pub fn gpu_store(&self) -> &GpuRecords {
+        &self.gpu
+    }
+
+    /// Rebuilds the GPU records from the command frame: the page's background, then each flow command that can be seen
+    /// (boxes, text, images), in paint order, at the scroll of the draw. Each record is [`GPU_RECORD`] words; the words
+    /// are `u32`, floats as their bits. The glyph quads and the images are in their own lists, and the records index them.
+    /// Pinned commands are not in it: the host draws those as it always does. Valid until the next call.
+    pub fn gpu_records(&mut self) -> &GpuRecords {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let viewport = Rect { x: 0, y: 0, w, h };
+        let text_mode = if !self.subpixel_text {
+            0
+        } else if self.background.a >= 1.0 {
+            1
+        } else {
+            2
+        };
+        let background = self.background;
+        let (words, quads, images, atlas) = {
+            self.build_command_frame();
+            let (cmds, glyphs, atlas) = (&self.ffi_cmds[..], &self.ffi_glyphs[..], self.ffi_atlas);
+            let flow = &cmds[..self.flow_count.min(cmds.len())];
+            let mut words: Vec<u32> = Vec::new();
+            let mut images: Vec<u32> = Vec::new();
+            let mut quads: Vec<u32> = Vec::with_capacity(glyphs.len() * GPU_QUAD);
+            for q in glyphs {
+                quads.extend([q.x as u32, q.y as u32, q.w as u32, q.h as u32, q.atlas_x, q.atlas_y, q.flags, 0]);
+            }
+            let mut push = |kind: u32, has_clip: bool, clip: Rect, body: &[u32]| {
+                let mut r = [0u32; GPU_RECORD];
+                r[0] = kind;
+                r[1] = u32::from(has_clip);
+                r[2..6].copy_from_slice(&[clip.x as u32, clip.y as u32, clip.w as u32, clip.h as u32]);
+                r[6..6 + body.len()].copy_from_slice(body);
+                words.extend_from_slice(&r);
+            };
+            let color = |c: crate::style::Color| [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a].map(f32::to_bits);
+            let rect = |r: Rect| [r.x as u32, r.y as u32, r.w as u32, r.h as u32];
+            let seen = |bounds: Rect| {
+                let r = bounds.intersect(viewport);
+                r.w > 0 && r.h > 0
+            };
+            // The page's background is the first record, over the whole viewport, so the GPU clears to it.
+            if background.a > 0.0 {
+                // Box layout: rect, background, border colour, border, radii (see the record notes below).
+                let body: Vec<u32> = rect(viewport).into_iter().chain(color(background)).chain([0; 12]).collect();
+                push(0, false, viewport, &body);
+            }
+            for cmd in flow {
+                let has_clip_and_clip = |clip: Option<Rect>| (clip.is_some(), clip.unwrap_or(viewport));
+                match cmd.kind {
+                    0 => {
+                        let b = unsafe { cmd.payload.box_cmd };
+                        let clip = (b.has_clip != 0).then_some(b.clip);
+                        let bounds = clip.map_or(Rect { x: b.rect.x, y: b.rect.y, w: b.rect.w, h: b.rect.h }, |c| b.rect.intersect(c));
+                        if !seen(bounds) || b.has_gradient != 0 {
+                            continue;
+                        }
+                        let body: Vec<u32> = rect(b.rect)
+                            .into_iter()
+                            .chain(color(b.background))
+                            .chain(color(b.border_color))
+                            .chain(b.border.map(|v| v as u32))
+                            .chain(b.radii.map(|v| v as u32))
+                            .collect();
+                        let (has, c) = has_clip_and_clip(clip);
+                        push(0, has, c, &body);
+                    }
+                    1 => {
+                        let t = unsafe { cmd.payload.text_cmd };
+                        if t.glyph_count == 0 && t.shadow_glyph_count == 0 {
+                            continue;
+                        }
+                        let clip = (t.has_clip != 0).then_some(t.clip);
+                        let body: Vec<u32> = [t.shadow_glyph_start as u32, t.shadow_glyph_count as u32, t.glyph_start as u32, t.glyph_count as u32]
+                            .into_iter()
+                            .chain(color(t.color))
+                            .chain(color(t.shadow.color))
+                            .collect();
+                        let (has, c) = has_clip_and_clip(clip);
+                        push(1, has, c, &body);
+                    }
+                    2 => {
+                        let im = unsafe { cmd.payload.image_cmd };
+                        let clip = (im.has_clip != 0).then_some(im.clip);
+                        let bounds = clip.map_or(im.rect, |c| im.rect.intersect(c));
+                        if !seen(bounds) {
+                            continue;
+                        }
+                        let index = (images.len() / GPU_IMAGE) as u32;
+                        images.extend([im.image_data as usize as u32, im.image_len as u32, im.image_id as u32, (im.image_id >> 32) as u32, im.image_width, im.image_height]);
+                        let body: Vec<u32> = rect(im.rect)
+                            .into_iter()
+                            .chain(im.radii.map(|v| v as u32))
+                            .chain([im.opacity.to_bits(), u32::from(im.filter), index])
+                            .collect();
+                        let (has, c) = has_clip_and_clip(clip);
+                        push(2, has, c, &body);
+                    }
+                    _ => {}
+                }
+            }
+            (words, quads, images, atlas)
+        };
+        self.gpu = GpuRecords {
+            records: words.len() / GPU_RECORD,
+            words,
+            quads,
+            images,
+            atlas: Some(atlas),
+            text_mode,
+        };
+        &self.gpu
     }
 
     /// The atlas as the command frame sees it, and clears the dirty region it reports.
@@ -700,17 +880,21 @@ impl Canvas {
         // Drawn from whichever list the canvas draws from: at a scale other than 1 that is the physical one, and the
         // scroll and content are in physical pixels too.
         let cmds = if self.uses_scaled { &self.scaled_cmds } else { &self.cmds };
+        let gpu = self.gpu_content && !cmds.iter().any(|c| matches!(c, DrawCmd::Box { gradient: Some(_), .. }));
+        self.gpu_active = gpu;
         let basics_same = self.tile_key.as_ref().is_some_and(|k| {
-            k.width == self.width && k.height == self.height && k.background == self.background && k.fonts == crate::font::library_revision()
+            k.width == self.width && k.height == self.height && k.background == self.background && k.fonts == crate::font::library_revision() && k.gpu == gpu
         });
+        // The GPU path draws the in-flow images itself, so none are left to the host's image pass.
+        let skip_on = self.image_pass && !gpu;
         if !basics_same {
             self.tiles.clear();
             self.tile_gen.clear();
-            self.tile_key = Some(TileKey { width: self.width, height: self.height, background: self.background, fonts: crate::font::library_revision() });
+            self.tile_key = Some(TileKey { width: self.width, height: self.height, background: self.background, fonts: crate::font::library_revision(), gpu });
             self.tile_cmds.clone_from(cmds);
-            self.tile_skip = content_skip(cmds, self.image_pass, &mut self.fonts);
+            self.tile_skip = content_skip(cmds, skip_on, &mut self.fonts);
         } else if self.tile_cmds != *cmds {
-            let skip = content_skip(cmds, self.image_pass, &mut self.fonts);
+            let skip = content_skip(cmds, skip_on, &mut self.fonts);
             // A colour that fades, or a hover that changes a fill, changes a few commands, not the page. Only the tiles
             // those commands reach are drawn again; the rest are kept. A command that moved or was inserted changes
             // everything after it, which is what its old and new bounds cover too.
@@ -735,6 +919,10 @@ impl Canvas {
             }
             self.tile_cmds.clone_from(cmds);
             self.tile_skip = skip;
+        }
+        if gpu {
+            self.visible = 0..0;
+            return 0..0;
         }
         let content = if self.uses_scaled { (self.content_height as f32 * self.effective_scale()).ceil() as u32 } else { self.content_height.max(0) as u32 };
         let top = self.painted_scroll.max(0) as u32;
@@ -859,6 +1047,19 @@ impl Canvas {
 
     /// Turns the image pass on or off. When on, the pinned images that nothing else overlaps are not drawn into the
     /// pinned picture: the host draws them from [`Canvas::image_pass_list`], between the tiles and the pinned picture.
+    /// Turns the GPU path on or off (see [`Canvas::gpu_content`]).
+    pub fn set_gpu_content(&mut self, on: bool) {
+        if self.gpu_content != on {
+            self.gpu_content = on;
+            self.tile_key = None;
+        }
+    }
+
+    /// Whether the last draw left the page to the GPU path (see [`Canvas::gpu_records`]).
+    pub fn gpu_active(&self) -> bool {
+        self.gpu_active
+    }
+
     pub fn set_image_pass(&mut self, on: bool) {
         if self.image_pass != on {
             self.image_pass = on;
@@ -992,7 +1193,7 @@ impl Canvas {
         if self.tiled {
             self.painted_scroll = scroll;
             self.visible = self.visible_tiles();
-            if !self.visible.is_empty() {
+            if !self.visible.is_empty() || self.gpu_active {
                 // The texture is not the picture now, so the next full draw starts from nothing. Its memory goes back too:
                 // a tiled page never shows it.
                 self.paints = 0;
@@ -4704,5 +4905,58 @@ mod glyph_replay_tests {
         let xml = r##"<Canvas><Stack overflow="hidden" width="60" height="40"><Text>a long line of text that goes past the clip</Text></Stack></Canvas>"##;
         replay_matches(xml, false);
         replay_matches(xml, true);
+    }
+}
+
+#[cfg(test)]
+mod gpu_record_tests {
+    use super::*;
+
+    fn gpu_canvas(xml: &str) -> Canvas {
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.background = Color { r: 255, g: 255, b: 255, a: 1.0 };
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.tiled = true;
+        c.gpu_content = true;
+        c.set_time(0.0);
+        c.draw();
+        c
+    }
+
+    #[test]
+    fn the_gpu_path_lists_the_background_then_the_flow_in_paint_order() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack width="300" height="60" background="#ff0000"/><Text>hello</Text></Canvas>"##);
+        assert!(c.gpu_active(), "no gradient, so the GPU path applies");
+        assert!(c.visible().is_empty(), "no CPU tiles are rendered for it");
+        let g = c.gpu_records();
+        let kinds: Vec<u32> = g.words.chunks(GPU_RECORD).map(|r| r[0]).collect();
+        assert_eq!(kinds, vec![0, 0, 1], "background, the red box, the text");
+        assert_eq!(g.words.len(), g.records * GPU_RECORD);
+        // The background covers the viewport, as an opaque white box.
+        let bg = &g.words[..GPU_RECORD];
+        assert_eq!(&bg[6..10], &[0, 0, 300, 200]);
+        assert_eq!(f32::from_bits(bg[10 + 3]), 1.0);
+        // The text's glyph ranges index the quads, and it has some.
+        let text = &g.words[2 * GPU_RECORD..3 * GPU_RECORD];
+        assert!(text[9] > 0, "the text has glyph quads");
+        assert_eq!(g.quads.len() % GPU_QUAD, 0);
+        assert_eq!(g.text_mode, 0, "grayscale by default");
+    }
+
+    #[test]
+    fn subpixel_over_an_opaque_background_asks_for_three_channel_passes() {
+        let mut c = gpu_canvas(r##"<Canvas><Text>hello</Text></Canvas>"##);
+        c.subpixel_text = true;
+        c.draw();
+        assert_eq!(c.gpu_records().text_mode, 1);
+    }
+
+    #[test]
+    fn a_pinned_part_is_not_in_the_records() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack id="pin" position="fixed" dock="top left" width="50" height="50" background="#0000ff"/><Text>hello</Text></Canvas>"##);
+        let kinds: Vec<u32> = c.gpu_records().words.chunks(GPU_RECORD).map(|r| r[0]).collect();
+        assert_eq!(kinds, vec![0, 1], "only the background and the flow text");
     }
 }

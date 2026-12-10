@@ -1,4 +1,4 @@
-// A rounded box, drawn the way Pincel's CPU rasterizer draws it: the rule in raster.rs (`box_coverage`). One draw per
+// A rounded box, drawn the way Pincel's CPU rasterizer draws it: the rule in raster.rs ('box_coverage'). One draw per
 // box, over whatever is already in the target, with premultiplied "over" blending. The border is painted first, then the
 // background over it. Clipping is done by the quad, which covers only the part of the box inside its clip.
 
@@ -44,7 +44,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     return out;
 }
 
-// How much of the pixel centred at `p` is inside the rounded rect `rect` (x, y, w, h) with corner radii `radii` (top-left,
+// How much of the pixel centred at 'p' is inside the rounded rect 'rect' (x, y, w, h) with corner radii 'radii' (top-left,
 // top-right, bottom-right, bottom-left). The distance to the edge, offset by half a pixel, estimates the covered area.
 fn rounded_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
     let centre = rect.xy + rect.zw * 0.5;

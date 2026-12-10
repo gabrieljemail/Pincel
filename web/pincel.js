@@ -71,6 +71,208 @@ const isPlain = (src) => src && !src.includes("$") && !/^([a-z][a-z0-9+.-]+:|\/)
  * triangle. Null when WebGPU isn't available, so the caller falls back to WebGL2 or the 2D canvas. A canvas takes only
  * one kind of context, so this is decided before any other is asked for.
  */
+// The engine's GPU records: words per record, per image and per glyph quad (see Canvas::gpu_records in canvas.rs).
+const GPU_RECORD = 32, GPU_IMAGE = 6, GPU_QUAD = 8;
+// The shaders are the files in web/ (box.wgsl, text.wgsl), kept as text so they are checked by naga as they are.
+const BOX_WGSL = `// A rounded box, drawn the way Pincel's CPU rasterizer draws it: the rule in raster.rs ('box_coverage'). One draw per
+// box, over whatever is already in the target, with premultiplied "over" blending. The border is painted first, then the
+// background over it. Clipping is done by the quad, which covers only the part of the box inside its clip.
+
+struct Canvas {
+    size: vec2<f32>,
+    pad: vec2<f32>,
+}
+
+struct Box {
+    // x, y, w, h in pixels.
+    rect: vec4<f32>,
+    // top, right, bottom, left, in pixels (the same order as the engine's border).
+    border: vec4<f32>,
+    // top-left, top-right, bottom-right, bottom-left, in pixels.
+    radii: vec4<f32>,
+    // Straight (not premultiplied) colours, 0 to 1.
+    background: vec4<f32>,
+    border_color: vec4<f32>,
+    // x, y, w, h: the clip, which is the whole canvas when there is none.
+    clip: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> canvas: Canvas;
+@group(0) @binding(1) var<uniform> box: Box;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
+    // The part of the box inside its clip, as a quad.
+    let x0 = max(box.rect.x, box.clip.x);
+    let y0 = max(box.rect.y, box.clip.y);
+    let x1 = min(box.rect.x + box.rect.z, box.clip.x + box.clip.z);
+    let y1 = min(box.rect.y + box.rect.w, box.clip.y + box.clip.w);
+    var corners = array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0));
+    let c = corners[index];
+    let p = vec2<f32>(mix(x0, x1, c.x), mix(y0, y1, c.y));
+    let ndc = vec2<f32>(p.x / canvas.size.x * 2.0 - 1.0, 1.0 - p.y / canvas.size.y * 2.0);
+    var out: VertexOut;
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    return out;
+}
+
+// How much of the pixel centred at 'p' is inside the rounded rect 'rect' (x, y, w, h) with corner radii 'radii' (top-left,
+// top-right, bottom-right, bottom-left). The distance to the edge, offset by half a pixel, estimates the covered area.
+fn rounded_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    let centre = rect.xy + rect.zw * 0.5;
+    let half_size = rect.zw * 0.5;
+    let limit = min(rect.z, rect.w) / 2.0;
+    let r4 = clamp(radii, vec4<f32>(0.0), vec4<f32>(limit));
+    let q = p - centre;
+    // The corner the point is nearest decides which radius shapes the edge there.
+    var r: f32;
+    if (q.x >= 0.0) {
+        if (q.y >= 0.0) {
+            r = r4.z;
+        } else {
+            r = r4.y;
+        }
+    } else {
+        if (q.y >= 0.0) {
+            r = r4.w;
+        } else {
+            r = r4.x;
+        }
+    }
+    let d = abs(q) - (half_size - vec2<f32>(r));
+    let distance = length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0) - r;
+    return clamp(0.5 - distance, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = frag.xy; // The pixel centre (the position is at x + 0.5, y + 0.5).
+    let w = box.rect.z;
+    let h = box.rect.w;
+    // The same clamping as the CPU: borders fit the box, and radii fit half its smaller side (whole pixels).
+    let top = min(max(box.border.x, 0.0), h);
+    let right = min(max(box.border.y, 0.0), w - 0.0);
+    let bottom = min(max(box.border.z, 0.0), h - top);
+    let left = min(max(box.border.w, 0.0), w);
+    let right_fit = min(right, w - left);
+    let half_small = floor(min(w, h) / 2.0);
+    let radii = clamp(box.radii, vec4<f32>(0.0), vec4<f32>(half_small));
+
+    let outside = rounded_coverage(p, box.rect, radii);
+    let widest = max(max(top, right_fit), max(bottom, left));
+    let inner_rect = vec4<f32>(box.rect.x + left, box.rect.y + top, w - left - right_fit, h - top - bottom);
+    var inside = 0.0;
+    if (inner_rect.z > 0.0 && inner_rect.w > 0.0) {
+        inside = rounded_coverage(p, inner_rect, max(radii - vec4<f32>(widest), vec4<f32>(0.0)));
+    }
+    inside = min(inside, outside);
+
+    // Border first, then the background over it, both premultiplied "over" the target.
+    let border_a = box.border_color.a * (outside - inside);
+    let background_a = box.background.a * inside;
+    let out_a = background_a + border_a * (1.0 - background_a);
+    let out_rgb = box.background.rgb * background_a + box.border_color.rgb * border_a * (1.0 - background_a);
+    return vec4<f32>(out_rgb, out_a);
+}
+`;
+const TEXT_WGSL = `// Glyph quads from the engine's glyph atlas, drawn the way the CPU rasterizer blends them ('blit_glyphs' and
+// 'blit_lcd_glyph' in raster.rs). One text run is one draw: an instance per quad, with the quads in a storage buffer
+// (the engine's 'GPU_QUAD' words per quad, laid out as 'Glyph'). Premultiplied "over" blending.
+//
+// The run's mode comes from 'Text.target_mode.z', set from the engine's subpixel setting:
+//   0  grayscale: the colour's alpha scaled by the coverage.
+//   1  subpixel over an opaque target: three coverages, one per channel. The run is drawn three times, each with the
+//      pipeline that writes only one channel ('colorWriteMask'), passing that channel in 'Text.target_mode.w'. Each pass
+//      then blends only its channel, which is what the CPU's per-channel blend does.
+//   2  subpixel over a translucent target: the three coverages are averaged, as the CPU does.
+// A quad's own flag (bit 0 of 'Glyph.atlas.z') says whether its atlas bytes are per channel, three bytes a pixel, or
+// one coverage byte a pixel. Grayscale quads read the same in every mode.
+//
+// The atlas is an r8unorm texture of the engine's atlas size (bytes wide). Quads are integer-placed, so 'textureLoad'
+// reads the exact atlas bytes with no filtering.
+
+struct Text {
+    // The straight (not premultiplied) text colour, 0 to 1.
+    color: vec4<f32>,
+    // The clip: x, y, w, h. The whole target when there is none.
+    clip: vec4<f32>,
+    // The target size: w, h; then the mode (0, 1 or 2) and the channel for mode 1 (0 red, 1 green, 2 blue).
+    target_mode: vec4<f32>,
+}
+
+struct Glyph {
+    // The quad's top-left pixel in the target, and its size in pixels: x, y, w, h (signed).
+    dest: vec4<i32>,
+    // The top-left byte of the quad in the atlas: x, y; then the flags (bit 0: per channel) and a pad word.
+    atlas: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> text: Text;
+@group(0) @binding(1) var<storage, read> glyphs: array<Glyph>;
+@group(0) @binding(2) var atlas: texture_2d<f32>;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) glyph: u32,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let g = glyphs[instance];
+    let dest = vec4<f32>(g.dest);
+    // The part of the quad inside its clip and the target, as a quad.
+    let x0 = max(max(dest.x, text.clip.x), 0.0);
+    let y0 = max(max(dest.y, text.clip.y), 0.0);
+    let x1 = min(min(dest.x + dest.z, text.clip.x + text.clip.z), text.target_mode.x);
+    let y1 = min(min(dest.y + dest.w, text.clip.y + text.clip.w), text.target_mode.y);
+    var corners = array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0));
+    let c = corners[index];
+    let p = vec2<f32>(mix(x0, x1, c.x), mix(y0, y1, c.y));
+    let ndc = vec2<f32>(p.x / text.target_mode.x * 2.0 - 1.0, 1.0 - p.y / text.target_mode.y * 2.0);
+    var out: VertexOut;
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.glyph = instance;
+    return out;
+}
+
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>, @location(0) @interpolate(flat) glyph: u32) -> @location(0) vec4<f32> {
+    let g = glyphs[glyph];
+    // The target pixel, and where it is in the quad.
+    let p = vec2<i32>(floor(frag.xy));
+    let local = p - g.dest.xy;
+    let ax = i32(g.atlas.x);
+    let row = i32(g.atlas.y) + local.y;
+    let subpixel = (g.atlas.z & 1u) != 0u;
+
+    var cov = vec3<f32>(0.0);
+    if (subpixel) {
+        let base = ax + 3 * local.x;
+        cov = vec3<f32>(
+            textureLoad(atlas, vec2<i32>(base, row), 0).r,
+            textureLoad(atlas, vec2<i32>(base + 1, row), 0).r,
+            textureLoad(atlas, vec2<i32>(base + 2, row), 0).r,
+        );
+    } else {
+        cov = vec3<f32>(textureLoad(atlas, vec2<i32>(ax + local.x, row), 0).r);
+    }
+
+    let mode = i32(text.target_mode.z);
+    var a = text.color.a * cov.x;
+    if (mode == 1) {
+        a = text.color.a * cov[i32(text.target_mode.w)];
+    } else if (mode == 2) {
+        a = text.color.a * (cov.x + cov.y + cov.z) / 3.0;
+    }
+    // Premultiplied colour and alpha for "over". In mode 1 the pass's colour write mask keeps only its channel.
+    return vec4<f32>(text.color.rgb * a, a);
+}
+`;
+
 async function createWebGPUPresenter(canvas) {
   if (!navigator.gpu) return null;
   const adapter = await navigator.gpu.requestAdapter().catch(() => null);
@@ -357,6 +559,142 @@ async function createWebGPUPresenter(canvas) {
   // The tiles on the GPU, by number: their texture, the generation uploaded, the size, and their placement.
   const tiles = new Map();
 
+  // The pinned parts, drawn over whatever the pass has drawn so far: the shadows and images the engine leaves to the host,
+  // then the pinned picture (which holds the parts themselves).
+  const drawPinned = (wasm, pass, width, height) => {
+    // The shadows of the pinned parts go over the tiles and under the pinned picture (which holds the parts themselves).
+    const shadowCount = wasm.pincel_web_shadow_count();
+    if (shadowCount) {
+      const floats = new Float32Array(wasm.memory.buffer, wasm.pincel_web_shadow_ptr(), shadowCount * 24).slice();
+      pass.setPipeline(shadowPipeline);
+      for (let i = 0; i < shadowCount; i++) {
+        // The engine's 24 floats are the uniform's first 24: area, shape, radii, blur (padded), colour, clip. Then the canvas size.
+        const u = new Float32Array(28);
+        u.set(floats.subarray(i * 24, i * 24 + 24), 0);
+        u[24] = width;
+        u[25] = height;
+        const slot = shadowSlot(i);
+        upload('shadow', 112, () => device.queue.writeBuffer(slot.buffer, 0, u));
+        pass.setBindGroup(0, slot.bind);
+        pass.draw(4);
+      }
+    }
+    // The pinned images the engine leaves to the host go over the tiles and under the pinned picture, in paint order
+    // with the shadows before them.
+    drawImages(wasm, pass, width, height, {
+      build: () => wasm.pincel_web_image_build(),
+      floats: () => wasm.pincel_web_image_floats_ptr(),
+      info: () => wasm.pincel_web_image_info_ptr(),
+      pixels: (i) => [wasm.pincel_web_image_pixels_ptr(i), wasm.pincel_web_image_pixels_len(i)],
+      slot: imageSlot,
+    });
+    evictImages();
+    // The pinned parts go over the tiles. A page without them has none, and the picture is the tiles alone.
+    if (wasm.pincel_web_fixed_ptr()) {
+      const gen = wasm.pincel_web_fixed_generation();
+      if (!fixed || fixed.width !== width || fixed.height !== height) {
+        upload('destroy', 0, () => fixed?.texture.destroy());
+        const texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const bind = upload('bind-group', 0, () => device.createBindGroup({
+          layout: fixedPipeline.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: fixedPlacement } }],
+        }));
+        fixed = { texture, width, height, gen: -1, bind };
+      }
+      if (fixed.gen !== gen) {
+        const pixels = new Uint8Array(wasm.memory.buffer, wasm.pincel_web_fixed_ptr(), width * height * 4);
+        upload('pinned', pixels.byteLength, () => device.queue.writeTexture({ texture: fixed.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]));
+        fixed.gen = gen;
+      }
+      pass.setPipeline(fixedPipeline);
+      pass.setBindGroup(0, fixed.bind);
+      pass.draw(4);
+    } else if (fixed) {
+      upload('destroy', 0, () => fixed.texture.destroy());
+      fixed = null;
+    }
+  };
+
+  // ---- The records: the page's flow drawn from the engine's records (see Canvas::gpu_records), in paint order ----
+  // One draw per box, image or run of glyphs. Each draw has its own uniform (the writes are queued before the pass runs,
+  // as the shadows' are), and the uniforms are reused from frame to frame.
+  let recordPipes = null;
+  const canvasUniform = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const recordSlots = [];
+  const recordSlot = (i) => {
+    while (recordSlots.length <= i) {
+      recordSlots.push({ buffer: device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }), box: null });
+    }
+    return recordSlots[i];
+  };
+  let glyphBuffer = null, glyphCapacity = 0;
+  let atlas = null; // { texture, width, height, version }
+  const ensureRecordPipes = () => {
+    if (recordPipes) return recordPipes;
+    const visibility = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const boxModule = device.createShaderModule({ code: BOX_WGSL });
+    const textModule = device.createShaderModule({ code: TEXT_WGSL });
+    const boxLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility, buffer: { type: "uniform" } },
+      { binding: 1, visibility, buffer: { type: "uniform" } },
+    ] });
+    const textLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility, buffer: { type: "uniform" } },
+      { binding: 1, visibility, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+    ] });
+    const box = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [boxLayout] }),
+      vertex: { module: boxModule, entryPoint: "vs_main" },
+      fragment: { module: boxModule, entryPoint: "fs_main", targets: [{ format, blend: { color: over, alpha: over } }] },
+      primitive: { topology: "triangle-strip" },
+    });
+    const textPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [textLayout] });
+    const textPipe = (writeMask) => device.createRenderPipeline({
+      layout: textPipeLayout,
+      vertex: { module: textModule, entryPoint: "vs_main" },
+      fragment: { module: textModule, entryPoint: "fs_main", targets: [{ format, writeMask, blend: { color: over, alpha: over } }] },
+      primitive: { topology: "triangle-strip" },
+    });
+    recordPipes = {
+      box,
+      boxLayout,
+      textLayout,
+      text: textPipe(GPUColorWrite.ALL),
+      // Subpixel over an opaque target draws each run once per channel, each pass writing only its channel.
+      channels: [GPUColorWrite.RED, GPUColorWrite.GREEN, GPUColorWrite.BLUE].map((mask) => textPipe(mask)),
+    };
+    return recordPipes;
+  };
+  // The glyph quads, as the engine lays them out: one storage element per quad, copied as they are.
+  const uploadGlyphs = (wasm, ptr, count) => {
+    const bytes = count * GPU_QUAD * 4;
+    if (!glyphBuffer || glyphCapacity < bytes) {
+      upload('destroy', 0, () => glyphBuffer?.destroy());
+      glyphCapacity = Math.max(bytes, 2 * glyphCapacity, 4096);
+      glyphBuffer = device.createBuffer({ size: glyphCapacity, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    }
+    const words = new Uint32Array(wasm.memory.buffer, ptr, count * GPU_QUAD);
+    upload('glyphs', bytes, () => device.queue.writeBuffer(glyphBuffer, 0, words));
+    return glyphBuffer;
+  };
+  // The glyph atlas, one byte a texel, uploaded again only when its version changes. Rows are padded to 256 bytes.
+  const uploadAtlas = (wasm, width, height, version) => {
+    if (atlas && atlas.width === width && atlas.height === height && atlas.version === version) return atlas.texture;
+    upload('destroy', 0, () => atlas?.texture.destroy());
+    const src = new Uint8Array(wasm.memory.buffer, wasm.pincel_web_gpu_atlas_ptr(), width * height);
+    const stride = Math.ceil(width / 256) * 256;
+    let data = src;
+    if (stride !== width) {
+      data = new Uint8Array(stride * height);
+      for (let y = 0; y < height; y++) data.set(src.subarray(y * width, (y + 1) * width), y * stride);
+    }
+    const texture = device.createTexture({ size: [width, height], format: "r8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    upload('atlas', data.byteLength, () => device.queue.writeTexture({ texture }, data, { bytesPerRow: stride, rowsPerImage: height }, [width, height]));
+    atlas = { texture, width, height, version };
+    return texture;
+  };
+
   let texture = null, bind = null, size = "";
   return {
     backend: "webgpu",
@@ -434,57 +772,142 @@ async function createWebGPUPresenter(canvas) {
         pixels: (i) => [wasm.pincel_web_content_image_pixels_ptr(i), wasm.pincel_web_content_image_pixels_len(i)],
         slot: contentSlot,
       });
-      // The shadows of the pinned parts go over the tiles and under the pinned picture (which holds the parts themselves).
-      const shadowCount = wasm.pincel_web_shadow_count();
-      if (shadowCount) {
-        const floats = new Float32Array(wasm.memory.buffer, wasm.pincel_web_shadow_ptr(), shadowCount * 24).slice();
-        pass.setPipeline(shadowPipeline);
-        for (let i = 0; i < shadowCount; i++) {
-          // The engine's 24 floats are the uniform's first 24: area, shape, radii, blur (padded), colour, clip. Then the canvas size.
-          const u = new Float32Array(28);
-          u.set(floats.subarray(i * 24, i * 24 + 24), 0);
-          u[24] = width;
-          u[25] = height;
-          const slot = shadowSlot(i);
-          upload('shadow', 112, () => device.queue.writeBuffer(slot.buffer, 0, u));
-          pass.setBindGroup(0, slot.bind);
-          pass.draw(4);
-        }
+      drawPinned(wasm, pass, width, height);
+      pass.end();
+      if (stamps && readback.mapState === "unmapped") {
+        encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);
+        encoder.copyBufferToBuffer(resolve, 0, readback, 0, 16);
       }
-      // The pinned images the engine leaves to the host go over the tiles and under the pinned picture, in paint order
-      // with the shadows before them.
-      drawImages(wasm, pass, width, height, {
-        build: () => wasm.pincel_web_image_build(),
-        floats: () => wasm.pincel_web_image_floats_ptr(),
-        info: () => wasm.pincel_web_image_info_ptr(),
-        pixels: (i) => [wasm.pincel_web_image_pixels_ptr(i), wasm.pincel_web_image_pixels_len(i)],
-        slot: imageSlot,
+      upload('submit', 0, () => device.queue.submit([encoder.finish()]));
+      timing.cpu = performance.now() - t0;
+      const submitted = performance.now();
+      device.queue.onSubmittedWorkDone().then(() => { timing.done = performance.now() - submitted; });
+      if (stamps && readback.mapState === "unmapped") {
+        readback.mapAsync(GPUMapMode.READ).then(() => {
+          const [start, end] = new BigUint64Array(readback.getMappedRange());
+          readback.unmap();
+          timing.gpu = Number(end - start) / 1e6;
+        }).catch(() => {});
+      }
+      return true;
+    },
+    /**
+     * Draws the page from the engine's GPU records (`pincel_web_gpu_build`): the flow in paint order, then the pinned parts as
+     * the tiles path draws them. Returns false when the canvas is another size, so the caller can draw the page another way.
+     */
+    drawRecords(wasm, width, height) {
+      if (canvas.width !== width || canvas.height !== height) return false;
+      const t0 = performance.now();
+      const pipes = ensureRecordPipes();
+      // Everything the records point into is read after the build, the last call that can grow the wasm memory.
+      const count = wasm.pincel_web_gpu_build();
+      const mode = wasm.pincel_web_gpu_text_mode();
+      const quadCount = wasm.pincel_web_gpu_quad_count();
+      const quadsPtr = wasm.pincel_web_gpu_quads_ptr();
+      const imageCount = wasm.pincel_web_gpu_image_count();
+      const imagesPtr = wasm.pincel_web_gpu_images_ptr();
+      const atlasWidth = wasm.pincel_web_gpu_atlas_width(), atlasHeight = wasm.pincel_web_gpu_atlas_height();
+      const atlasVersion = wasm.pincel_web_gpu_atlas_version();
+      const buffer = wasm.memory.buffer;
+      const recordsPtr = wasm.pincel_web_gpu_words_ptr();
+      const U = count ? new Uint32Array(buffer, recordsPtr, count * GPU_RECORD) : new Uint32Array(0);
+      const I = count ? new Int32Array(buffer, recordsPtr, count * GPU_RECORD) : new Int32Array(0);
+      const F = count ? new Float32Array(buffer, recordsPtr, count * GPU_RECORD) : new Float32Array(0);
+      const IMG = imageCount ? new Uint32Array(buffer, imagesPtr, imageCount * GPU_IMAGE) : null;
+      const glyphs = quadCount ? uploadGlyphs(wasm, quadsPtr, quadCount) : null;
+      const atlasTexture = glyphs && atlasWidth ? uploadAtlas(wasm, atlasWidth, atlasHeight, atlasVersion) : null;
+
+      const encoder = upload('encoder', 0, () => device.createCommandEncoder());
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{ view: upload('acquire', 0, () => context.getCurrentTexture()).createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        timestampWrites: stamps ? { querySet: stamps, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined,
       });
-      evictImages();
-      // The pinned parts go over the tiles. A page without them has none, and the picture is the tiles alone.
-      if (wasm.pincel_web_fixed_ptr()) {
-        const gen = wasm.pincel_web_fixed_generation();
-        if (!fixed || fixed.width !== width || fixed.height !== height) {
-          upload('destroy', 0, () => fixed?.texture.destroy());
-          const texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-          const bind = upload('bind-group', 0, () => device.createBindGroup({
-            layout: fixedPipeline.getBindGroupLayout(0),
-            entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: { buffer: fixedPlacement } }],
-          }));
-          fixed = { texture, width, height, gen: -1, bind };
-        }
-        if (fixed.gen !== gen) {
-          const pixels = new Uint8Array(wasm.memory.buffer, wasm.pincel_web_fixed_ptr(), width * height * 4);
-          upload('pinned', pixels.byteLength, () => device.queue.writeTexture({ texture: fixed.texture }, pixels, { bytesPerRow: width * 4, rowsPerImage: height }, [width, height]));
-          fixed.gen = gen;
-        }
-        pass.setPipeline(fixedPipeline);
-        pass.setBindGroup(0, fixed.bind);
+      upload('record', 16, () => device.queue.writeBuffer(canvasUniform, 0, new Float32Array([width, height, 0, 0])));
+      imageFrame++;
+      let slotIndex = 0;
+      const nextSlot = () => recordSlot(slotIndex++);
+
+      // A box: the engine's rect, border (top, right, bottom, left), radii, background, border colour and clip.
+      const boxDraw = (o) => {
+        const slot = nextSlot();
+        const u = new Float32Array(24);
+        u.set([I[o + 6], I[o + 7], I[o + 8], I[o + 9]], 0);
+        u.set([U[o + 18], U[o + 19], U[o + 20], U[o + 21]], 4);
+        u.set([U[o + 22], U[o + 23], U[o + 24], U[o + 25]], 8);
+        u.set([F[o + 10], F[o + 11], F[o + 12], F[o + 13]], 12);
+        u.set([F[o + 14], F[o + 15], F[o + 16], F[o + 17]], 16);
+        u.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], 20);
+        upload('record', 96, () => device.queue.writeBuffer(slot.buffer, 0, u));
+        slot.box ??= device.createBindGroup({ layout: pipes.boxLayout, entries: [
+          { binding: 0, resource: { buffer: canvasUniform } },
+          { binding: 1, resource: { buffer: slot.buffer } },
+        ] });
+        pass.setPipeline(pipes.box);
+        pass.setBindGroup(0, slot.box);
         pass.draw(4);
-      } else if (fixed) {
-        upload('destroy', 0, () => fixed.texture.destroy());
-        fixed = null;
+      };
+
+      // A run of glyph quads, one instance each, in the colour at float index `colour`. Subpixel over opaque draws it per channel.
+      const textDraw = (first, n, o, colour) => {
+        if (!n || !glyphs || !atlasTexture) return;
+        const channels = mode === 1 ? [0, 1, 2] : [0];
+        for (const channel of channels) {
+          const slot = nextSlot();
+          const u = new Float32Array(12);
+          u.set([F[colour], F[colour + 1], F[colour + 2], F[colour + 3]], 0);
+          u.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], 4);
+          u.set([width, height, mode, channel], 8);
+          upload('record', 48, () => device.queue.writeBuffer(slot.buffer, 0, u));
+          const bind = device.createBindGroup({ layout: pipes.textLayout, entries: [
+            { binding: 0, resource: { buffer: slot.buffer } },
+            { binding: 1, resource: { buffer: glyphs } },
+            { binding: 2, resource: atlasTexture.createView() },
+          ] });
+          pass.setPipeline(mode === 1 ? pipes.channels[channel] : pipes.text);
+          pass.setBindGroup(0, bind);
+          pass.draw(4, n, 0, first);
+        }
+      };
+
+      // An image: the same uniform as the host's other image draws, with the record's values in it.
+      const imageDraw = (o) => {
+        const p = U[o + 16] * GPU_IMAGE;
+        const ptr = IMG[p], len = IMG[p + 1];
+        const key = `${IMG[p + 3]}:${IMG[p + 2]}`;
+        const entry = images.get(key) ?? uploadImage(key, IMG[p + 4], IMG[p + 5], new Uint8Array(buffer, ptr, len));
+        entry.used = imageFrame;
+        const slot = nextSlot();
+        // rect, radii, (opacity, filter, has-clip, unused), clip, then the canvas size.
+        const u = new Float32Array(20);
+        u.set([I[o + 6], I[o + 7], I[o + 8], I[o + 9]], 0);
+        u.set([U[o + 10], U[o + 11], U[o + 12], U[o + 13]], 4);
+        u.set([F[o + 14], U[o + 15], U[o + 1], 0], 8);
+        u.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], 12);
+        u[16] = width;
+        u[17] = height;
+        upload('image', 80, () => device.queue.writeBuffer(slot.buffer, 0, u));
+        const bind = device.createBindGroup({ layout: imagePipeline.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: slot.buffer } },
+          { binding: 1, resource: entry.texture.createView() },
+          { binding: 2, resource: linearSampler },
+          { binding: 3, resource: nearestSampler },
+        ] });
+        pass.setPipeline(imagePipeline);
+        pass.setBindGroup(0, bind);
+        pass.draw(4);
+      };
+
+      for (let r = 0; r < count; r++) {
+        const o = r * GPU_RECORD;
+        const kind = U[o];
+        if (kind === 0) boxDraw(o);
+        else if (kind === 1) {
+          // The shadow first, then the text, as the CPU paints them.
+          textDraw(U[o + 6], U[o + 7], o, o + 14);
+          textDraw(U[o + 8], U[o + 9], o, o + 10);
+        } else if (kind === 2) imageDraw(o);
       }
+      drawPinned(wasm, pass, width, height);
       pass.end();
       if (stamps && readback.mapState === "unmapped") {
         encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);
@@ -614,6 +1037,9 @@ export class Pincel {
     const presenter = await createWebGPUPresenter(canvas).catch(() => null);
     const ui = new Pincel(canvas, instance.exports, options.fit ?? "parent", presenter);
     if (options.vars) ui.initialVars = options.vars;
+    // `gpuRaster` (or the canvas's data-gpu-raster attribute) turns the GPU path on, once the presenter can draw it.
+    const gpuRaster = options.gpuRaster ?? canvas.dataset.gpuRaster;
+    if (gpuRaster !== undefined) ui.setGpuRaster(gpuRaster === true || gpuRaster === "" || gpuRaster === "true");
     const layout = options.layout ?? canvas.dataset.layout;
     if (layout) await ui.load(layout);
     ui.run();
@@ -818,11 +1244,24 @@ export class Pincel {
 
   /** Turns tiling on or off, when the presenter can draw tiles. Turning it off draws the whole page again. */
   setTiling(on) {
-    this.tiled = !!this.gl?.drawTiles && on;
+    // The GPU path is laid out by the tiles' engine state, so it keeps tiling on.
+    this.tilingRequested = on;
+    this.tiled = !!this.gl?.drawTiles && (on || !!this.gpuRaster);
     this.w.pincel_web_set_tiled(this.tiled);
     this.w.pincel_web_set_shadow_pass(this.tiled);
     this.w.pincel_web_set_image_pass(this.tiled);
     this.image = null;
+  }
+
+  /**
+   * Draws the page's flow from the engine's GPU records instead of the CPU's tiles (WebGPU only). Off by default: the tiles are
+   * what the other presenters draw. Turning it off goes back to the tiles.
+   */
+  setGpuRaster(on) {
+    this.gpuRaster = !!this.gl?.drawRecords && !!on;
+    this.w.pincel_web_set_gpu_content(this.gpuRaster);
+    // Back to what tiling was asked for: the GPU path keeps it on only while it is on.
+    this.setTiling(this.tilingRequested ?? false);
   }
 
   // ---- The frame loop ----
@@ -925,6 +1364,10 @@ export class Pincel {
   paint() {
     const w = this.w;
     const width = w.pincel_web_width(), height = w.pincel_web_height();
+    if (this.gpuRaster && w.pincel_web_gpu_active() && this.gl.drawRecords(w, width, height)) {
+      this.image = { width, height };
+      return;
+    }
     if (this.tiled && this.gl.drawTiles(w, width, height)) {
       this.image = { width, height };
       return;

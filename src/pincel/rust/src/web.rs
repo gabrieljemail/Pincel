@@ -563,6 +563,79 @@ pub extern "C" fn pincel_web_content_image_pixels_len(index: u32) -> u32 {
     with(|w| w.canvas.content_image_pixels(index as usize).map_or(0, |p| p.len() as u32), 0)
 }
 
+/// Turns the GPU path on or off (see `Canvas::gpu_content`). A host with a GPU turns it on before the first frame.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_gpu_content(on: bool) {
+    with(|w| w.canvas.set_gpu_content(on), ());
+}
+
+/// Whether the last frame was left to the GPU path (the host then draws `pincel_web_gpu_build`'s records).
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_active() -> bool {
+    with(|w| w.canvas.gpu_active(), false)
+}
+
+/// Rebuilds the GPU records from the last frame and returns how many there are. The pointers below are valid until the
+/// next call. The layouts are in `canvas.rs` (`GPU_RECORD`, `GPU_QUAD`, `GPU_IMAGE`).
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_build() -> u32 {
+    with(|w| w.canvas.gpu_records().records as u32, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_words_ptr() -> *const u32 {
+    with(|w| w.canvas.gpu_store().words.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_quads_ptr() -> *const u32 {
+    with(|w| w.canvas.gpu_store().quads.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_images_ptr() -> *const u32 {
+    with(|w| w.canvas.gpu_store().images.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_image_count() -> u32 {
+    with(|w| (w.canvas.gpu_store().images.len() / crate::canvas::GPU_IMAGE) as u32, 0)
+}
+
+/// 0 for grayscale text, 1 for subpixel over an opaque background, 2 for subpixel averaged over a translucent one.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_text_mode() -> u32 {
+    with(|w| w.canvas.gpu_store().text_mode, 0)
+}
+
+/// The glyph atlas the quads point into: its pixels (one byte each), its width and height in bytes, and its version.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_atlas_ptr() -> *const u8 {
+    with(|w| w.canvas.gpu_store().atlas.map_or(std::ptr::null(), |a| a.data), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_atlas_width() -> u32 {
+    with(|w| w.canvas.gpu_store().atlas.map_or(0, |a| a.width), 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_atlas_height() -> u32 {
+    with(|w| w.canvas.gpu_store().atlas.map_or(0, |a| a.height), 0)
+}
+
+/// The atlas's version: it changes when the glyphs in it do, so the host re-uploads it. Wraps after 2^32 changes.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_atlas_version() -> u32 {
+    with(|w| w.canvas.gpu_store().atlas.map_or(0, |a| a.version as u32), 0)
+}
+
+/// How many glyph quads the records point into (each `GPU_QUAD` words, at `pincel_web_gpu_quads_ptr`).
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_quad_count() -> u32 {
+    with(|w| (w.canvas.gpu_store().quads.len() / crate::canvas::GPU_QUAD) as u32, 0)
+}
+
 /// The first tile the viewport shows at the last frame, and the tile after the last one.
 #[no_mangle]
 pub extern "C" fn pincel_web_tile_first() -> u32 {
