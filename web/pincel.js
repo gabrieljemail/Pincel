@@ -79,8 +79,10 @@ const BOX_WGSL = `// A rounded box, drawn the way Pincel's CPU rasterizer draws 
 // background over it. Clipping is done by the quad, which covers only the part of the box inside its clip.
 
 struct Canvas {
+    // The target size in pixels; the page's scroll (the page's y at the top of the target); the text mode (text only).
     size: vec2<f32>,
-    pad: vec2<f32>,
+    scroll: f32,
+    mode: f32,
 }
 
 struct Box {
@@ -93,7 +95,8 @@ struct Box {
     // Straight (not premultiplied) colours, 0 to 1.
     background: vec4<f32>,
     border_color: vec4<f32>,
-    // x, y, w, h: the clip, which is the whole canvas when there is none.
+    // x, y, w, h: the clip, which is far bigger than the page when there is none. The rect and clip are in page
+    // coordinates, so the target shows them moved up by the canvas's scroll.
     clip: vec4<f32>,
 }
 
@@ -113,8 +116,8 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     let y1 = min(box.rect.y + box.rect.w, box.clip.y + box.clip.w);
     var corners = array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0));
     let c = corners[index];
-    let p = vec2<f32>(mix(x0, x1, c.x), mix(y0, y1, c.y));
-    let ndc = vec2<f32>(p.x / canvas.size.x * 2.0 - 1.0, 1.0 - p.y / canvas.size.y * 2.0);
+    let q = vec2<f32>(mix(x0, x1, c.x), mix(y0, y1, c.y));
+    let ndc = vec2<f32>(q.x / canvas.size.x * 2.0 - 1.0, 1.0 - (q.y - canvas.scroll) / canvas.size.y * 2.0);
     var out: VertexOut;
     out.position = vec4<f32>(ndc, 0.0, 1.0);
     return out;
@@ -150,7 +153,8 @@ fn rounded_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = frag.xy; // The pixel centre (the position is at x + 0.5, y + 0.5).
+    // The page point under this pixel centre (the position is at x + 0.5, y + 0.5).
+    let p = vec2<f32>(frag.x, frag.y + canvas.scroll);
     let w = box.rect.z;
     let h = box.rect.w;
     // The same clamping as the CPU: borders fit the box, and radii fit half its smaller side (whole pixels).
@@ -183,11 +187,12 @@ const TEXT_WGSL = `// Glyph quads from the engine's glyph atlas, drawn the way t
 // 'blit_lcd_glyph' in raster.rs). One text run is one draw: an instance per quad, with the quads in a storage buffer
 // (the engine's 'GPU_QUAD' words per quad, laid out as 'Glyph'). Premultiplied "over" blending.
 //
-// The run's mode comes from 'Text.target_mode.z', set from the engine's subpixel setting:
+// The quads and the clip are in page coordinates: the target shows the page from 'Canvas.scroll' down.
+// The run's mode comes from 'Canvas.mode', set from the engine's subpixel setting:
 //   0  grayscale: the colour's alpha scaled by the coverage.
 //   1  subpixel over an opaque target: three coverages, one per channel. The run is drawn three times, each with the
-//      pipeline that writes only one channel ('colorWriteMask'), passing that channel in 'Text.target_mode.w'. Each pass
-//      then blends only its channel, which is what the CPU's per-channel blend does.
+//      pipeline that writes only one channel ('colorWriteMask') and sets the override 'channel' (0 red, 1 green, 2
+//      blue). Each pass then blends only its channel, which is what the CPU's per-channel blend does.
 //   2  subpixel over a translucent target: the three coverages are averaged, as the CPU does.
 // A quad's own flag (bit 0 of 'Glyph.atlas.z') says whether its atlas bytes are per channel, three bytes a pixel, or
 // one coverage byte a pixel. Grayscale quads read the same in every mode.
@@ -195,17 +200,25 @@ const TEXT_WGSL = `// Glyph quads from the engine's glyph atlas, drawn the way t
 // The atlas is an r8unorm texture of the engine's atlas size (bytes wide). Quads are integer-placed, so 'textureLoad'
 // reads the exact atlas bytes with no filtering.
 
+struct Canvas {
+    // The target size in pixels; the page's scroll (the page's y at the top of the target); the text mode.
+    size: vec2<f32>,
+    scroll: f32,
+    mode: f32,
+}
+
+// The channel of a mode 1 pass, set by the pipeline (0 red, 1 green, 2 blue).
+override channel: u32 = 0u;
+
 struct Text {
     // The straight (not premultiplied) text colour, 0 to 1.
     color: vec4<f32>,
-    // The clip: x, y, w, h. The whole target when there is none.
+    // The clip: x, y, w, h, in page coordinates. Far bigger than the page when there is none.
     clip: vec4<f32>,
-    // The target size: w, h; then the mode (0, 1 or 2) and the channel for mode 1 (0 red, 1 green, 2 blue).
-    target_mode: vec4<f32>,
 }
 
 struct Glyph {
-    // The quad's top-left pixel in the target, and its size in pixels: x, y, w, h (signed).
+    // The quad's top-left pixel in the page, and its size in pixels: x, y, w, h (signed).
     dest: vec4<i32>,
     // The top-left byte of the quad in the atlas: x, y; then the flags (bit 0: per channel) and a pad word.
     atlas: vec4<u32>,
@@ -214,6 +227,7 @@ struct Glyph {
 @group(0) @binding(0) var<uniform> text: Text;
 @group(0) @binding(1) var<storage, read> glyphs: array<Glyph>;
 @group(0) @binding(2) var atlas: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> canvas: Canvas;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -224,15 +238,16 @@ struct VertexOut {
 fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> VertexOut {
     let g = glyphs[instance];
     let dest = vec4<f32>(g.dest);
-    // The part of the quad inside its clip and the target, as a quad.
+    // The target shows the page from 'top' down. The part of the quad inside its clip and the target, in page coordinates.
+    let top = canvas.scroll;
     let x0 = max(max(dest.x, text.clip.x), 0.0);
-    let y0 = max(max(dest.y, text.clip.y), 0.0);
-    let x1 = min(min(dest.x + dest.z, text.clip.x + text.clip.z), text.target_mode.x);
-    let y1 = min(min(dest.y + dest.w, text.clip.y + text.clip.w), text.target_mode.y);
+    let y0 = max(max(dest.y, text.clip.y), top);
+    let x1 = min(min(dest.x + dest.z, text.clip.x + text.clip.z), canvas.size.x);
+    let y1 = min(min(dest.y + dest.w, text.clip.y + text.clip.w), top + canvas.size.y);
     var corners = array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0));
     let c = corners[index];
     let p = vec2<f32>(mix(x0, x1, c.x), mix(y0, y1, c.y));
-    let ndc = vec2<f32>(p.x / text.target_mode.x * 2.0 - 1.0, 1.0 - p.y / text.target_mode.y * 2.0);
+    let ndc = vec2<f32>(p.x / canvas.size.x * 2.0 - 1.0, 1.0 - (p.y - top) / canvas.size.y * 2.0);
     var out: VertexOut;
     out.position = vec4<f32>(ndc, 0.0, 1.0);
     out.glyph = instance;
@@ -242,8 +257,8 @@ fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) instance:
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>, @location(0) @interpolate(flat) glyph: u32) -> @location(0) vec4<f32> {
     let g = glyphs[glyph];
-    // The target pixel, and where it is in the quad.
-    let p = vec2<i32>(floor(frag.xy));
+    // The page pixel under this target pixel, and where it is in the quad.
+    let p = vec2<i32>(floor(frag.xy)) + vec2<i32>(0, i32(canvas.scroll));
     let local = p - g.dest.xy;
     let ax = i32(g.atlas.x);
     let row = i32(g.atlas.y) + local.y;
@@ -261,10 +276,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>, @location(0) @interpolate(flat) g
         cov = vec3<f32>(textureLoad(atlas, vec2<i32>(ax + local.x, row), 0).r);
     }
 
-    let mode = i32(text.target_mode.z);
+    let mode = i32(canvas.mode);
     var a = text.color.a * cov.x;
     if (mode == 1) {
-        a = text.color.a * cov[i32(text.target_mode.w)];
+        a = text.color.a * cov[channel];
     } else if (mode == 2) {
         a = text.color.a * (cov.x + cov.y + cov.z) / 3.0;
     }
@@ -627,23 +642,21 @@ async function createWebGPUPresenter(canvas) {
     }
     return recordSlots[i];
   };
-  // Every box and glyph run of a frame goes into one buffer, in slots of RECORD_STRIDE bytes, written with one call per
-  // frame. Each draw binds its slot with a dynamic offset. The image draws keep their own uniforms (see recordSlot).
-  const RECORD_STRIDE = 256;
+  // The records live on the GPU in slots of RECORD_STRIDE bytes: record r's box, or its shadow run, is slot 2r, and its text
+  // run is slot 2r + 1. They are written only when the engine's generation changes (its content, not its scroll), and each
+  // draw binds its slot with a dynamic offset. The image draws keep their own uniforms (see recordSlot).
+  const RECORD_STRIDE = 256, RECORD_FLOATS = RECORD_STRIDE / 4;
   let recordBuffer = null, recordCapacity = 0, recordCpu = null, recordBox = null, recordText = null, textKey = null;
-  let recordIndex = 0;
-  const ensureRecordBuffer = (n) => {
-    if (recordBuffer && recordCapacity >= n) return;
+  let gpuGeneration = -1;
+  // Each record's vertical extent in page pixels, for culling against the view.
+  let recordY0 = new Float64Array(0), recordY1 = new Float64Array(0);
+  const ensureRecordBuffer = (slots) => {
+    if (recordBuffer && recordCapacity >= slots) return;
     upload('destroy', 0, () => recordBuffer?.destroy());
-    recordCapacity = Math.max(n, 2 * recordCapacity, 64);
+    recordCapacity = Math.max(slots, 2 * recordCapacity, 64);
     recordBuffer = device.createBuffer({ size: recordCapacity * RECORD_STRIDE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    recordCpu = new Float32Array(recordCapacity * RECORD_STRIDE / 4);
+    recordCpu = new Float32Array(recordCapacity * RECORD_FLOATS);
     recordBox = null; recordText = null; textKey = null;
-  };
-  // The next slot of the frame: its byte offset in the buffer, and its floats.
-  const takeRecord = () => {
-    const at = recordIndex++ * RECORD_STRIDE;
-    return { at, view: recordCpu.subarray(at / 4, (at + RECORD_STRIDE) / 4) };
   };
   let glyphBuffer = null, glyphCapacity = 0;
   let atlas = null; // { texture, width, height, version }
@@ -657,9 +670,10 @@ async function createWebGPUPresenter(canvas) {
       { binding: 1, visibility, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 96 } },
     ] });
     const textLayout = device.createBindGroupLayout({ entries: [
-      { binding: 0, visibility, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 48 } },
+      { binding: 0, visibility, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 } },
       { binding: 1, visibility, buffer: { type: "read-only-storage" } },
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 3, visibility, buffer: { type: "uniform" } },
     ] });
     const box = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [boxLayout] }),
@@ -668,10 +682,10 @@ async function createWebGPUPresenter(canvas) {
       primitive: { topology: "triangle-strip" },
     });
     const textPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [textLayout] });
-    const textPipe = (writeMask) => device.createRenderPipeline({
+    const textPipe = (writeMask, channel = 0) => device.createRenderPipeline({
       layout: textPipeLayout,
       vertex: { module: textModule, entryPoint: "vs_main" },
-      fragment: { module: textModule, entryPoint: "fs_main", targets: [{ format, writeMask, blend: { color: over, alpha: over } }] },
+      fragment: { module: textModule, entryPoint: "fs_main", targets: [{ format, writeMask, blend: { color: over, alpha: over } }], constants: { channel } },
       primitive: { topology: "triangle-strip" },
     });
     recordPipes = {
@@ -680,7 +694,7 @@ async function createWebGPUPresenter(canvas) {
       textLayout,
       text: textPipe(GPUColorWrite.ALL),
       // Subpixel over an opaque target draws each run once per channel, each pass writing only its channel.
-      channels: [GPUColorWrite.RED, GPUColorWrite.GREEN, GPUColorWrite.BLUE].map((mask) => textPipe(mask)),
+      channels: [GPUColorWrite.RED, GPUColorWrite.GREEN, GPUColorWrite.BLUE].map((mask, channel) => textPipe(mask, channel)),
     };
     return recordPipes;
   };
@@ -711,6 +725,63 @@ async function createWebGPUPresenter(canvas) {
     upload('atlas', data.byteLength, () => device.queue.writeTexture({ texture }, data, { bytesPerRow: stride, rowsPerImage: height }, [width, height]));
     atlas = { texture, width, height, version };
     return texture;
+  };
+
+  // Writes the records into their slots, the glyph quads, and each record's page extent. Runs when the generation changes.
+  const rebuildRecords = (wasm, count, U, I, F, quadCount, quadsPtr) => {
+    ensureRecordBuffer(2 * count + 2);
+    if (quadCount) uploadGlyphs(wasm, quadsPtr, quadCount);
+    if (recordY0.length < count) {
+      recordY0 = new Float64Array(count);
+      recordY1 = new Float64Array(count);
+    }
+    const Q = quadCount ? new Int32Array(wasm.memory.buffer, quadsPtr, quadCount * GPU_QUAD) : new Int32Array(0);
+    // A run's vertical extent in page pixels, from its quads (y at word 1, h at word 3).
+    const extent = (first, n) => {
+      let lo = Infinity, hi = -Infinity;
+      for (let q = first * GPU_QUAD; q < (first + n) * GPU_QUAD; q += GPU_QUAD) {
+        lo = Math.min(lo, Q[q + 1]);
+        hi = Math.max(hi, Q[q + 1] + Q[q + 3]);
+      }
+      return [lo, hi];
+    };
+    for (let r = 0; r < count; r++) {
+      const o = r * GPU_RECORD, kind = U[o];
+      const box = 2 * r * RECORD_FLOATS, label = (2 * r + 1) * RECORD_FLOATS;
+      if (kind === 0) {
+        // Box layout: rect, border, radii, background, border colour, clip (see the record notes in canvas.rs).
+        recordCpu.set([I[o + 6], I[o + 7], I[o + 8], I[o + 9]], box);
+        recordCpu.set([U[o + 18], U[o + 19], U[o + 20], U[o + 21]], box + 4);
+        recordCpu.set([U[o + 22], U[o + 23], U[o + 24], U[o + 25]], box + 8);
+        recordCpu.set([F[o + 10], F[o + 11], F[o + 12], F[o + 13]], box + 12);
+        recordCpu.set([F[o + 14], F[o + 15], F[o + 16], F[o + 17]], box + 16);
+        recordCpu.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], box + 20);
+        recordY0[r] = I[o + 7];
+        recordY1[r] = I[o + 7] + I[o + 9];
+      } else if (kind === 1) {
+        const clip = [I[o + 2], I[o + 3], I[o + 4], I[o + 5]];
+        const shadow = U[o + 7] ? extent(U[o + 6], U[o + 7]) : null;
+        const text = U[o + 9] ? extent(U[o + 8], U[o + 9]) : null;
+        // Slot 2r holds the shadow run's colour and clip, slot 2r + 1 the text's.
+        if (shadow) {
+          recordCpu.set([F[o + 14], F[o + 15], F[o + 16], F[o + 17]], box);
+          recordCpu.set(clip, box + 4);
+        }
+        if (text) {
+          recordCpu.set([F[o + 10], F[o + 11], F[o + 12], F[o + 13]], label);
+          recordCpu.set(clip, label + 4);
+        }
+        recordY0[r] = Math.min(shadow ? shadow[0] : Infinity, text ? text[0] : Infinity);
+        recordY1[r] = Math.max(shadow ? shadow[1] : -Infinity, text ? text[1] : -Infinity);
+      } else if (kind === 2) {
+        recordY0[r] = I[o + 7];
+        recordY1[r] = I[o + 7] + I[o + 9];
+      } else {
+        recordY0[r] = 0;
+        recordY1[r] = 0;
+      }
+    }
+    upload('records', 2 * count * RECORD_STRIDE, () => device.queue.writeBuffer(recordBuffer, 0, recordCpu, 0, 2 * count * RECORD_FLOATS));
   };
 
   let texture = null, bind = null, size = "";
@@ -819,6 +890,8 @@ async function createWebGPUPresenter(canvas) {
       const pipes = ensureRecordPipes();
       // Everything the records point into is read after the build, the last call that can grow the wasm memory.
       const count = wasm.pincel_web_gpu_build();
+      const generation = wasm.pincel_web_gpu_generation();
+      const scroll = wasm.pincel_web_gpu_scroll();
       const mode = wasm.pincel_web_gpu_text_mode();
       const quadCount = wasm.pincel_web_gpu_quad_count();
       const quadsPtr = wasm.pincel_web_gpu_quads_ptr();
@@ -832,65 +905,62 @@ async function createWebGPUPresenter(canvas) {
       const I = count ? new Int32Array(buffer, recordsPtr, count * GPU_RECORD) : new Int32Array(0);
       const F = count ? new Float32Array(buffer, recordsPtr, count * GPU_RECORD) : new Float32Array(0);
       const IMG = imageCount ? new Uint32Array(buffer, imagesPtr, imageCount * GPU_IMAGE) : null;
-      const glyphs = quadCount ? uploadGlyphs(wasm, quadsPtr, quadCount) : null;
+      // The records are in page coordinates, so a scroll changes none of them: they are rewritten only when the content does.
+      if (generation !== gpuGeneration || !recordBuffer) {
+        rebuildRecords(wasm, count, U, I, F, quadCount, quadsPtr);
+        gpuGeneration = generation;
+      }
+      const glyphs = quadCount ? glyphBuffer : null;
       const atlasTexture = glyphs && atlasWidth ? uploadAtlas(wasm, atlasWidth, atlasHeight, atlasVersion) : null;
+      // The page's background, when it has one, is the clear colour: its record is kind 3 and draws nothing.
+      const clear = count && U[0] === 3 ? { r: F[10] * F[13], g: F[11] * F[13], b: F[12] * F[13], a: F[13] } : { r: 0, g: 0, b: 0, a: 0 };
 
       const encoder = upload('encoder', 0, () => device.createCommandEncoder());
       const pass = encoder.beginRenderPass({
-        colorAttachments: [{ view: upload('acquire', 0, () => context.getCurrentTexture()).createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        colorAttachments: [{ view: upload('acquire', 0, () => context.getCurrentTexture()).createView(), loadOp: "clear", storeOp: "store", clearValue: clear }],
         timestampWrites: stamps ? { querySet: stamps, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } : undefined,
       });
-      upload('record', 16, () => device.queue.writeBuffer(canvasUniform, 0, new Float32Array([width, height, 0, 0])));
+      // The canvas: the target size, the scroll (the page's y at its top) and the text mode. The only thing a scroll writes.
+      upload('record', 16, () => device.queue.writeBuffer(canvasUniform, 0, new Float32Array([width, height, scroll, mode])));
       imageFrame++;
-      ensureRecordBuffer(count * 6 + 1);
-      recordIndex = 0;
       let slotIndex = 0;
       const nextSlot = () => recordSlot(slotIndex++);
+      // Only the records whose page extent overlaps the view are drawn.
+      const top = scroll, bottom = scroll + height;
+      const visible = (r) => recordY1[r] > top && recordY0[r] < bottom;
 
-      // A box: the engine's rect, border (top, right, bottom, left), radii, background, border colour and clip.
-      const boxDraw = (o) => {
-        const rec = takeRecord();
-        const u = rec.view;
-        u.set([I[o + 6], I[o + 7], I[o + 8], I[o + 9]], 0);
-        u.set([U[o + 18], U[o + 19], U[o + 20], U[o + 21]], 4);
-        u.set([U[o + 22], U[o + 23], U[o + 24], U[o + 25]], 8);
-        u.set([F[o + 10], F[o + 11], F[o + 12], F[o + 13]], 12);
-        u.set([F[o + 14], F[o + 15], F[o + 16], F[o + 17]], 16);
-        u.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], 20);
+      // A box, from its slot.
+      const boxDraw = (r) => {
         recordBox ??= device.createBindGroup({ layout: pipes.boxLayout, entries: [
           { binding: 0, resource: { buffer: canvasUniform } },
           { binding: 1, resource: { buffer: recordBuffer, size: 96 } },
         ] });
         pass.setPipeline(pipes.box);
-        pass.setBindGroup(0, recordBox, [rec.at]);
+        pass.setBindGroup(0, recordBox, [2 * r * RECORD_STRIDE]);
         pass.draw(4);
       };
 
-      // A run of glyph quads, one instance each, in the colour at float index `colour`. Subpixel over opaque draws it per channel.
-      const textDraw = (first, n, o, colour) => {
+      // A run of glyph quads, one instance each, from its slot. Subpixel over opaque draws it once per channel.
+      const textRun = (first, n, slot) => {
         if (!n || !glyphs || !atlasTexture) return;
-        const channels = mode === 1 ? [0, 1, 2] : [0];
-        for (const channel of channels) {
-          const rec = takeRecord();
-          const u = rec.view;
-          u.set([F[colour], F[colour + 1], F[colour + 2], F[colour + 3]], 0);
-          u.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], 4);
-          u.set([width, height, mode, channel], 8);
-          if (!recordText || textKey[0] !== glyphs || textKey[1] !== atlasTexture) {
-            recordText = device.createBindGroup({ layout: pipes.textLayout, entries: [
-              { binding: 0, resource: { buffer: recordBuffer, size: 48 } },
-              { binding: 1, resource: { buffer: glyphs } },
-              { binding: 2, resource: atlasTexture.createView() },
-            ] });
-            textKey = [glyphs, atlasTexture];
-          }
+        if (!recordText || textKey[0] !== glyphs || textKey[1] !== atlasTexture) {
+          recordText = device.createBindGroup({ layout: pipes.textLayout, entries: [
+            { binding: 0, resource: { buffer: recordBuffer, size: 32 } },
+            { binding: 1, resource: { buffer: glyphs } },
+            { binding: 2, resource: atlasTexture.createView() },
+            { binding: 3, resource: { buffer: canvasUniform } },
+          ] });
+          textKey = [glyphs, atlasTexture];
+        }
+        for (const channel of mode === 1 ? [0, 1, 2] : [0]) {
           pass.setPipeline(mode === 1 ? pipes.channels[channel] : pipes.text);
-          pass.setBindGroup(0, recordText, [rec.at]);
+          pass.setBindGroup(0, recordText, [slot * RECORD_STRIDE]);
           pass.draw(4, n, 0, first);
         }
       };
 
-      // An image: the same uniform as the host's other image draws, with the record's values in it.
+      // An image: the same uniform as the host's other image draws, with the record's values in it. Its rect and clip are
+      // in page coordinates, so they are moved up by the scroll here.
       const imageDraw = (o) => {
         const p = U[o + 16] * GPU_IMAGE;
         const ptr = IMG[p], len = IMG[p + 1];
@@ -900,10 +970,10 @@ async function createWebGPUPresenter(canvas) {
         const slot = nextSlot();
         // rect, radii, (opacity, filter, has-clip, unused), clip, then the canvas size.
         const u = new Float32Array(20);
-        u.set([I[o + 6], I[o + 7], I[o + 8], I[o + 9]], 0);
+        u.set([I[o + 6], I[o + 7] - scroll, I[o + 8], I[o + 9]], 0);
         u.set([U[o + 10], U[o + 11], U[o + 12], U[o + 13]], 4);
         u.set([F[o + 14], U[o + 15], U[o + 1], 0], 8);
-        u.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], 12);
+        u.set([I[o + 2], I[o + 3] - scroll, I[o + 4], I[o + 5]], 12);
         u[16] = width;
         u[17] = height;
         upload('image', 80, () => device.queue.writeBuffer(slot.buffer, 0, u));
@@ -919,18 +989,14 @@ async function createWebGPUPresenter(canvas) {
       };
 
       for (let r = 0; r < count; r++) {
-        const o = r * GPU_RECORD;
-        const kind = U[o];
-        if (kind === 0) boxDraw(o);
+        const o = r * GPU_RECORD, kind = U[o];
+        if (kind === 3 || !visible(r)) continue;
+        if (kind === 0) boxDraw(r);
         else if (kind === 1) {
           // The shadow first, then the text, as the CPU paints them.
-          textDraw(U[o + 6], U[o + 7], o, o + 14);
-          textDraw(U[o + 8], U[o + 9], o, o + 10);
+          textRun(U[o + 6], U[o + 7], 2 * r);
+          textRun(U[o + 8], U[o + 9], 2 * r + 1);
         } else if (kind === 2) imageDraw(o);
-      }
-      if (recordIndex) {
-        const bytes = recordIndex * RECORD_STRIDE;
-        upload('records', bytes, () => device.queue.writeBuffer(recordBuffer, 0, recordCpu, 0, bytes / 4));
       }
       drawPinned(wasm, pass, width, height);
       pass.end();

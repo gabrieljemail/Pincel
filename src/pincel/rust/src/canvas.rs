@@ -70,8 +70,14 @@ struct TileKey {
 /// | 18-21| border top, right, bottom, left (u32) | -                | -                                |
 /// | 22-25| radii tl, tr, br, bl (u32) | -                           | -                                |
 ///
+/// Kind 3 is the page's background, first when there is one: its colour is at words 10-13 and it draws nothing, since the
+/// loader clears the target to it. Rects, clips and glyph quads are in page coordinates: the target shows the page from
+/// [`Canvas::gpu_scroll`] down, so a scroll changes no record. A record with no clip has the clip [`NO_CLIP`].
+///
 /// Colours are straight (not premultiplied), 0 to 1, and each channel is `byte / 255` except alpha.
 pub const GPU_RECORD: usize = 32;
+/// The clip of a record with none: far bigger than any page, so it never clips and never depends on the scroll.
+const NO_CLIP: Rect = Rect { x: -1_000_000, y: -1_000_000, w: 2_000_000, h: 2_000_000 };
 /// Words in one glyph quad: x, y, w, h, the atlas x and y, the flags, and a spare.
 pub const GPU_QUAD: usize = 8;
 /// Words in one image: the pixels' address in wasm memory, their length, the id's two words, width and height.
@@ -243,6 +249,8 @@ pub struct Canvas {
     pub gpu_content: bool,
     /// Whether the GPU path is in use for the last draw (see `gpu_content`).
     gpu_active: bool,
+    /// Counts the changes to the GPU records (see [`Canvas::gpu_generation`]).
+    gpu_gen: u32,
     /// How many of the command frame's commands are in the flow (the rest are pinned).
     flow_count: usize,
     /// The records of the last [`Canvas::gpu_records`].
@@ -359,6 +367,7 @@ impl Canvas {
             tiled: false,
             gpu_content: false,
             gpu_active: false,
+            gpu_gen: 0,
             flow_count: 0,
             gpu: GpuRecords::default(),
             visible: 0..0,
@@ -681,15 +690,16 @@ impl Canvas {
     /// The command frame: commands, their glyph quads, and the atlas those quads point into. All borrowed data is
     /// valid until the next draw or command draw.
     pub fn draw_command_frame(&mut self) -> (&[DrawCmdFfi], &[DrawCmdGlyphQuad], DrawCmdFontAtlas) {
-        self.build_command_frame();
+        self.build_command_frame(true);
         (&self.ffi_cmds, &self.ffi_glyphs, self.ffi_atlas)
     }
 
     /// Fills the command frame (see [`Canvas::draw_command_frame`]) without borrowing it.
-    fn build_command_frame(&mut self) {
+    /// `cull` drops the text outside the view. The GPU records are in page coordinates, so they are built without it.
+    fn build_command_frame(&mut self, cull: bool) {
         self.prepare_draw();
         let scroll = self.paint_scroll();
-        let view_height = self.height as i32;
+        let view_height = cull.then_some(self.height as i32);
         self.ffi_cmds.clear();
         self.ffi_glyphs.clear();
         let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
@@ -754,14 +764,15 @@ impl Canvas {
         };
         let background = self.background;
         let (words, quads, images, atlas) = {
-            self.build_command_frame();
+            self.build_command_frame(false);
+            let scroll = self.paint_scroll();
             let (cmds, glyphs, atlas) = (&self.ffi_cmds[..], &self.ffi_glyphs[..], self.ffi_atlas);
             let flow = &cmds[..self.flow_count.min(cmds.len())];
             let mut words: Vec<u32> = Vec::new();
             let mut images: Vec<u32> = Vec::new();
             let mut quads: Vec<u32> = Vec::with_capacity(glyphs.len() * GPU_QUAD);
             for q in glyphs {
-                quads.extend([q.x as u32, q.y as u32, q.w as u32, q.h as u32, q.atlas_x, q.atlas_y, q.flags, 0]);
+                quads.extend([q.x as u32, (q.y + scroll) as u32, q.w as u32, q.h as u32, q.atlas_x, q.atlas_y, q.flags, 0]);
             }
             let mut push = |kind: u32, has_clip: bool, clip: Rect, body: &[u32]| {
                 let mut r = [0u32; GPU_RECORD];
@@ -772,19 +783,27 @@ impl Canvas {
                 words.extend_from_slice(&r);
             };
             let color = |c: crate::style::Color| [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a].map(f32::to_bits);
-            let rect = |r: Rect| [r.x as u32, r.y as u32, r.w as u32, r.h as u32];
-            let seen = |bounds: Rect| {
-                let r = bounds.intersect(viewport);
-                r.w > 0 && r.h > 0
+            // Page coordinates: the scroll of this draw is added back to every y.
+            let page = move |r: Rect| Rect { y: r.y + scroll, ..r };
+            let rect = |r: Rect| {
+                let r = page(r);
+                [r.x as u32, r.y as u32, r.w as u32, r.h as u32]
             };
-            // The page's background is the first record, over the whole viewport, so the GPU clears to it.
+            let seen = |bounds: Rect| bounds.w > 0 && bounds.h > 0;
+            // The page's background is the first record (kind 3): the loader clears the target to its colour.
             if background.a > 0.0 {
-                // Box layout: rect, background, border colour, border, radii (see the record notes below).
-                let body: Vec<u32> = rect(viewport).into_iter().chain(color(background)).chain([0; 12]).collect();
-                push(0, false, viewport, &body);
+                let body: Vec<u32> = [viewport.x as u32, viewport.y as u32, viewport.w as u32, viewport.h as u32]
+                    .into_iter()
+                    .chain(color(background))
+                    .chain([0; 12])
+                    .collect();
+                push(3, false, NO_CLIP, &body);
             }
             for cmd in flow {
-                let has_clip_and_clip = |clip: Option<Rect>| (clip.is_some(), clip.unwrap_or(viewport));
+                let has_clip_and_clip = |clip: Option<Rect>| match clip {
+                    Some(c) => (true, page(c)),
+                    None => (false, NO_CLIP),
+                };
                 match cmd.kind {
                     0 => {
                         let b = unsafe { cmd.payload.box_cmd };
@@ -839,6 +858,9 @@ impl Canvas {
             }
             (words, quads, images, atlas)
         };
+        if words != self.gpu.words || quads != self.gpu.quads || images != self.gpu.images {
+            self.gpu_gen = self.gpu_gen.wrapping_add(1);
+        }
         self.gpu = GpuRecords {
             records: words.len() / GPU_RECORD,
             words,
@@ -1058,6 +1080,17 @@ impl Canvas {
     /// Whether the last draw left the page to the GPU path (see [`Canvas::gpu_records`]).
     pub fn gpu_active(&self) -> bool {
         self.gpu_active
+    }
+
+    /// The page's scroll in physical pixels. The records are in page coordinates, so the target shows them moved up by this.
+    pub fn gpu_scroll(&self) -> i32 {
+        self.paint_scroll()
+    }
+
+    /// Counts the changes to the GPU records. It changes when the page's content does (a layout, or an animation), and not
+    /// when it only scrolls, so a host keeps its records and moves them by [`Canvas::gpu_scroll`].
+    pub fn gpu_generation(&self) -> u32 {
+        self.gpu_gen
     }
 
     pub fn set_image_pass(&mut self, on: bool) {
@@ -1633,13 +1666,13 @@ fn text_glyph_ranges(
     font: FontKey,
     px: f32,
     shadow: Option<TextShadow>,
-    view_height: i32,
+    view_height: Option<i32>,
 ) -> (usize, usize, usize, usize) {
     let metrics = fonts.line_metrics_px(font, px);
     let reach = shadow.map_or(0, |s| s.offset_y.abs());
     let top = y - reach;
     let height = metrics.height + 2 * reach;
-    if top >= view_height || top + height <= 0 {
+    if view_height.is_some_and(|view_height| top >= view_height || top + height <= 0) {
         return (0, 0, 0, 0);
     }
 
@@ -4932,7 +4965,7 @@ mod gpu_record_tests {
         assert!(c.visible().is_empty(), "no CPU tiles are rendered for it");
         let g = c.gpu_records();
         let kinds: Vec<u32> = g.words.chunks(GPU_RECORD).map(|r| r[0]).collect();
-        assert_eq!(kinds, vec![0, 0, 1], "background, the red box, the text");
+        assert_eq!(kinds, vec![3, 0, 1], "background, the red box, the text");
         assert_eq!(g.words.len(), g.records * GPU_RECORD);
         // The background covers the viewport, as an opaque white box.
         let bg = &g.words[..GPU_RECORD];
@@ -4957,6 +4990,33 @@ mod gpu_record_tests {
     fn a_pinned_part_is_not_in_the_records() {
         let mut c = gpu_canvas(r##"<Canvas><Stack id="pin" position="fixed" dock="top left" width="50" height="50" background="#0000ff"/><Text>hello</Text></Canvas>"##);
         let kinds: Vec<u32> = c.gpu_records().words.chunks(GPU_RECORD).map(|r| r[0]).collect();
-        assert_eq!(kinds, vec![0, 1], "only the background and the flow text");
+        assert_eq!(kinds, vec![3, 1], "only the background and the flow text");
+    }
+
+    #[test]
+    fn scrolling_changes_no_record_and_keeps_the_generation() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack width="300" height="400" background="#ff0000"><Text>hello</Text></Stack></Canvas>"##);
+        let before = c.gpu_records().words.clone();
+        let generation = c.gpu_generation();
+        assert_eq!(c.gpu_scroll(), 0);
+        c.scroll_y = 50.0;
+        c.draw();
+        assert_eq!(c.gpu_scroll(), 50, "the page is scrolled, so the target shows it from 50 down");
+        let g = c.gpu_records();
+        assert_eq!(g.words, before, "the records are in page coordinates, so the scroll changes none of them");
+        assert_eq!(c.gpu_generation(), generation, "a scroll is not a change to the records");
+    }
+
+    #[test]
+    fn a_layout_change_is_a_new_generation() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack width="300" height="60" background="#ff0000"/></Canvas>"##);
+        c.gpu_records();
+        let first = c.gpu_generation();
+        c.gpu_records();
+        assert_eq!(c.gpu_generation(), first, "building again with nothing changed is not a change");
+        c.load_xml(r##"<Canvas><Stack width="300" height="60" background="#00ff00"/></Canvas>"##, Path::new(".")).unwrap();
+        c.draw();
+        c.gpu_records();
+        assert_ne!(c.gpu_generation(), first, "a different page is a new generation");
     }
 }

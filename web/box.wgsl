@@ -3,8 +3,10 @@
 // background over it. Clipping is done by the quad, which covers only the part of the box inside its clip.
 
 struct Canvas {
+    // The target size in pixels; the page's scroll (the page's y at the top of the target); the text mode (text only).
     size: vec2<f32>,
-    pad: vec2<f32>,
+    scroll: f32,
+    mode: f32,
 }
 
 struct Box {
@@ -17,7 +19,8 @@ struct Box {
     // Straight (not premultiplied) colours, 0 to 1.
     background: vec4<f32>,
     border_color: vec4<f32>,
-    // x, y, w, h: the clip, which is the whole canvas when there is none.
+    // x, y, w, h: the clip, which is far bigger than the page when there is none. The rect and clip are in page
+    // coordinates, so the target shows them moved up by the canvas's scroll.
     clip: vec4<f32>,
 }
 
@@ -37,8 +40,8 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     let y1 = min(box.rect.y + box.rect.w, box.clip.y + box.clip.w);
     var corners = array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0));
     let c = corners[index];
-    let p = vec2<f32>(mix(x0, x1, c.x), mix(y0, y1, c.y));
-    let ndc = vec2<f32>(p.x / canvas.size.x * 2.0 - 1.0, 1.0 - p.y / canvas.size.y * 2.0);
+    let q = vec2<f32>(mix(x0, x1, c.x), mix(y0, y1, c.y));
+    let ndc = vec2<f32>(q.x / canvas.size.x * 2.0 - 1.0, 1.0 - (q.y - canvas.scroll) / canvas.size.y * 2.0);
     var out: VertexOut;
     out.position = vec4<f32>(ndc, 0.0, 1.0);
     return out;
@@ -74,7 +77,8 @@ fn rounded_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = frag.xy; // The pixel centre (the position is at x + 0.5, y + 0.5).
+    // The page point under this pixel centre (the position is at x + 0.5, y + 0.5).
+    let p = vec2<f32>(frag.x, frag.y + canvas.scroll);
     let w = box.rect.z;
     let h = box.rect.w;
     // The same clamping as the CPU: borders fit the box, and radii fit half its smaller side (whole pixels).

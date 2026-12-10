@@ -608,6 +608,18 @@ pub extern "C" fn pincel_web_gpu_text_mode() -> u32 {
     with(|w| w.canvas.gpu_store().text_mode, 0)
 }
 
+/// The page's scroll in physical pixels: the records are in page coordinates, so the target shows them moved up by this.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_scroll() -> i32 {
+    with(|w| w.canvas.gpu_scroll(), 0)
+}
+
+/// Counts the changes to the GPU records. A host redraws its copy of them only when this changes.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_generation() -> u32 {
+    with(|w| w.canvas.gpu_generation(), 0)
+}
+
 /// The glyph atlas the quads point into: its pixels (one byte each), its width and height in bytes, and its version.
 #[no_mangle]
 pub extern "C" fn pincel_web_gpu_atlas_ptr() -> *const u8 {

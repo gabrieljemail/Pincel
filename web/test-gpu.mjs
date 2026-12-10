@@ -62,6 +62,7 @@ const [p, n] = put(`<Canvas background="#102030">
     <Text foreground="#ffffff">Hello, Pincel</Text>
   </Stack>
   <Button id="go" width="120" height="40" background="#ff0000"><Text>Go</Text></Button>
+  <Stack width="200" height="500" background="#203040"/>
 </Canvas>`);
 const text = (p, n) => new TextDecoder().decode(new Uint8Array(w.memory.buffer, p, n));
 assert.ok(w.pincel_web_load(p, n), "the layout loads: " + text(w.pincel_web_error(), w.pincel_web_error_len()));
@@ -91,6 +92,19 @@ const subpixel = draw("records, subpixel over opaque", () => presenter.drawRecor
 assert.equal(subpixel.result, true);
 assert.ok(subpixel.draws > records.draws, `subpixel draws more passes (${subpixel.draws} > ${records.draws})`);
 out.push(subpixel);
+
+// A scroll moves the view down the page, and writes no record: the records are in page coordinates.
+const recordWrites = () => uploadStats.records?.n ?? 0;
+const writesBefore = recordWrites();
+w.pincel_web_mouse(200, 150, 0);
+w.pincel_web_wheel(0, -40);
+// The scroll glides, so the frames run on for a while.
+for (let t = 0.3; t < 2; t += 0.1) w.pincel_web_frame(t);
+assert.ok(w.pincel_web_gpu_scroll() > 0, "the page scrolled");
+const scrolled = draw("records, scrolled", () => presenter.drawRecords(w, 400, 300));
+assert.equal(scrolled.result, true);
+assert.equal(recordWrites() - writesBefore, 0, "no record is written for a scroll");
+out.push(scrolled);
 
 // The tiles path still runs with the GPU path off.
 w.pincel_web_set_gpu_content(false);
