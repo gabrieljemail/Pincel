@@ -1,16 +1,18 @@
 # Pincel from CodeHS (via jsDelivr)
 
-> **Status: not yet verified.** The steps below are a plan. CodeHS's editor sandbox has not been confirmed to run scripts
-> from a CDN, and the jsDelivr route has not been tested end to end. Test the one-line import first (step 3).
+> **Status:** the jsDelivr route is verified in headless Chromium (module import, wasm fetch, layout, click handler).
+> Not yet verified: ChromeOS (the school's Chromebooks) and CodeHS's sandbox, which may block external scripts.
+> Test step 3 in CodeHS first.
 
-## 1. Put the browser build in the repo
+## 1. The browser build is in the repo
 
-Commit the two files that `pincel.js` needs, both from `web/`:
+Two files in `web/` are served to students:
 
 - `web/pincel.js`: the loader.
-- `web/pincel.wasm`: the engine, built with `scripts/build_web.ps1` (about 4.7 MB).
+- `web/pincel.wasm`: the engine (about 4.8 MB). Rebuild it with `scripts/build_web.ps1` after changing the engine, and
+  commit it with the change.
 
-`pincel.js` finds `pincel.wasm` next to itself, so keep them in the same folder.
+`pincel.js` finds `pincel.wasm` next to itself, so the two must stay in the same folder.
 
 ## 2. Tag a release
 
@@ -52,7 +54,7 @@ import { Pincel } from "https://cdn.jsdelivr.net/gh/USER/REPO@v0.1.0/web/pincel.
 const layout = `
 <Canvas background="#262626" foreground="#f7f7f7">
   <Stack orientation="vertical">
-    <Text fontSize="24">Score: $score</Text>
+    <Text fontSize="24" text="Score: $score"/>
     <Button id="play" on:click="emit(play)">Play</Button>
   </Stack>
 </Canvas>`;
@@ -84,11 +86,13 @@ Common calls:
 | `ui.load(urlOrXml)` | Replaces the UI; keeps the old one if the new layout has errors |
 | `ui.stop()` | Stops the loop and removes the listeners |
 
-Pass the layout as XML text, not a URL, when you can. Layouts and images fetched by URL are resolved relative to the
+Pass the layout as XML text, not a URL, when you can. Text between tags doesn't take `$variables`; put them in an attribute
+(`text="..."`), as the sample does. Layouts and images fetched by URL are resolved relative to the
 layout's address, which needs extra files hosted alongside.
 
 ## Notes
 
 - Use `.../gh/USER/REPO@TAG/...` in every URL. Changing a tag does not update code that already pins an older one.
 - Images from another site need CORS headers. Images inside the same release folder are fine.
-- The engine draws on the CPU into a 2D canvas, so no WebGPU or WebGL is needed.
+- The loader uses WebGPU when the browser has it, else WebGL2, else a 2D canvas. Students need none of these to write
+  code, but a 2D fallback is slower.
