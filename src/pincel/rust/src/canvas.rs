@@ -228,6 +228,10 @@ pub struct Canvas {
     /// The faded elements of the last layout, and the fraction of each command's alpha that its fades account for, so an
     /// opacity change can be applied without laying out again.
     fades: Vec<crate::layout::Fade>,
+    /// The elements that move by themselves, with where their commands were drawn (see `Shift`).
+    shifts: Vec<crate::layout::Shift>,
+    /// The plain text elements, with the colour their text was drawn in (see `Paint`).
+    text_paints: Vec<crate::layout::Paint>,
     out_factors: Vec<f32>,
     fixed_factors: Vec<f32>,
     /// The main box of each element that drew one at the last layout.
@@ -356,6 +360,8 @@ impl Canvas {
             image_info: Vec::new(),
             image_refs: Vec::new(),
             fades: Vec::new(),
+            shifts: Vec::new(),
+            text_paints: Vec::new(),
             out_factors: Vec::new(),
             fixed_factors: Vec::new(),
             boxes: Vec::new(),
@@ -1377,7 +1383,7 @@ impl Canvas {
     /// wasn't faded or drew no box at the last layout, a fade that was zero (it has no alpha left to scale), or a box that would
     /// stop being drawn.
     fn patch(&mut self, changes: &Changes) -> bool {
-        if changes.opacity.is_empty() && changes.colours.is_empty() && changes.scales.is_empty() {
+        if changes.opacity.is_empty() && changes.colours.is_empty() && changes.scales.is_empty() && changes.shifts.is_empty() && changes.paints.is_empty() {
             return true;
         }
         // Checks first, so a patch that can't be done changes nothing.
@@ -1422,6 +1428,60 @@ impl Canvas {
             }
             scales.push((index, if (k - 1.0).abs() > 1e-3 { k } else { 1.0 }));
         }
+        // A move is patched into the commands its element drew. Not one inside a scaled element: that scale is patched by
+        // putting back what it drew, which would undo the move, so such a move takes a layout.
+        let overlaps = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| a.start < b.end && b.start < a.end;
+        let mut moves = Vec::new();
+        for &(uid, x, y) in &changes.shifts {
+            let mut matches = self.shifts.iter().enumerate().filter(|(_, s)| s.uid == uid);
+            let Some((index, shift)) = matches.next() else { return false };
+            if matches.next().is_some() {
+                return false;
+            }
+            let scaled_inside = self.transforms.iter().flat_map(|t| t.parts.iter()).any(|p| {
+                let mine = if p.fixed { &shift.fixed } else { &shift.out };
+                mine.iter().any(|r| overlaps(r, &p.range))
+            });
+            if scaled_inside {
+                return false;
+            }
+            let (dx, dy) = (x - shift.applied.0, y - shift.applied.1);
+            if (dx, dy) != (0, 0) {
+                moves.push((index, dx, dy, (x, y)));
+            }
+        }
+        // A colour is patched into the commands a plain text element drew, in the colour it drew them in, and not into any
+        // other command (a decoration, say): those make a layout necessary.
+        let mut paint_moves = Vec::new();
+        for &(uid, color) in &changes.paints {
+            let mut matches = self.text_paints.iter().enumerate().filter(|(_, p)| p.uid == uid);
+            let Some((index, record)) = matches.next() else { return false };
+            if matches.next().is_some() {
+                return false;
+            }
+            let same = |c: &Color| c.r == record.applied.r && c.g == record.applied.g && c.b == record.applied.b;
+            // Text in the colour it was drawn in, or the element's own box (its background is not its text's colour).
+            let plain_text = |list: &[DrawCmd], ranges: &[std::ops::Range<usize>], fixed: bool| {
+                ranges.iter().all(|r| {
+                    r.clone().all(|i| match &list[i] {
+                        DrawCmd::Text { color, .. } => same(color),
+                        DrawCmd::Box { .. } => self.boxes.iter().any(|b| b.uid == uid && b.index == i && b.fixed == fixed),
+                        _ => false,
+                    })
+                })
+            };
+            if !plain_text(&self.cmds, &record.out, false) || !plain_text(&self.fixed_cmds, &record.fixed, true) {
+                return false;
+            }
+            let scaled_inside = self.transforms.iter().flat_map(|t| t.parts.iter()).any(|p| {
+                let mine = if p.fixed { &record.fixed } else { &record.out };
+                mine.iter().any(|r| r.start < p.range.end && p.range.start < r.end)
+            });
+            if scaled_inside {
+                return false;
+            }
+            paint_moves.push((index, color));
+        }
         let out = fade_factors(self.cmds.len(), &self.fades, &opacity, false);
         let fixed = fade_factors(self.fixed_cmds.len(), &self.fades, &opacity, true);
         let stuck = |old: &[f32], new: &[f32]| old.iter().zip(new).any(|(o, n)| *o < 1e-3 && o != n);
@@ -1455,6 +1515,62 @@ impl Canvas {
         }
         self.out_factors = out;
         self.fixed_factors = fixed;
+        // Moves: each element's commands and rectangles shift by the change in its offset, and the scaled copies follow.
+        for (index, dx, dy, to) in moves {
+            let (out_ranges, fixed_ranges, outer) = {
+                let s = &self.shifts[index];
+                (s.out.clone(), s.fixed.clone(), s.outer_clip)
+            };
+            for range in out_ranges {
+                for i in range {
+                    self.cmds[i].moved(dx, dy, outer);
+                    if uses_scaled {
+                        self.scaled_cmds[i] = self.cmds[i].scaled(scale);
+                    }
+                }
+            }
+            for range in fixed_ranges {
+                for i in range {
+                    self.fixed_cmds[i].moved(dx, dy, outer);
+                    if uses_scaled {
+                        self.scaled_fixed_cmds[i] = self.fixed_cmds[i].scaled(scale);
+                    }
+                }
+            }
+            let uid = self.shifts[index].uid;
+            if let Some(el) = self.root.find_uid_mut(uid) {
+                crate::layout::move_rects(el, dx, dy);
+            }
+            self.shifts[index].applied = to;
+        }
+        // Colours: the text takes the new colour at the fade it is now at, and its scaled copy follows.
+        for (index, color) in paint_moves {
+            let (out_ranges, fixed_ranges) = {
+                let p = &self.text_paints[index];
+                (p.out.clone(), p.fixed.clone())
+            };
+            for range in out_ranges {
+                for i in range {
+                    if let DrawCmd::Text { color: c, .. } = &mut self.cmds[i] {
+                        *c = Color { r: color.r, g: color.g, b: color.b, a: color.a * self.out_factors[i] };
+                    }
+                    if uses_scaled {
+                        self.scaled_cmds[i] = self.cmds[i].scaled(scale);
+                    }
+                }
+            }
+            for range in fixed_ranges {
+                for i in range {
+                    if let DrawCmd::Text { color: c, .. } = &mut self.fixed_cmds[i] {
+                        *c = Color { r: color.r, g: color.g, b: color.b, a: color.a * self.fixed_factors[i] };
+                    }
+                    if uses_scaled {
+                        self.scaled_fixed_cmds[i] = self.fixed_cmds[i].scaled(scale);
+                    }
+                }
+            }
+            self.text_paints[index].applied = color;
+        }
         // Boxes take their new colour at the fade they are now at, and their scaled copy follows.
         for (&(_, background, border), record) in changes.colours.iter().zip(&boxes) {
             let (list, scaled, factors) = if record.fixed {
@@ -1543,6 +1659,8 @@ impl Canvas {
         let fades = std::mem::take(&mut view.fades);
         self.boxes = std::mem::take(&mut view.boxes);
         self.transforms = std::mem::take(&mut view.transforms);
+        self.shifts = std::mem::take(&mut view.shifts);
+        self.text_paints = std::mem::take(&mut view.paints);
         crate::layout::mark_nested(&mut self.transforms);
         exit_layout_styles(&mut self.root);
         let opacity: Vec<f32> = fades.iter().map(|f| f.opacity).collect();
@@ -1753,13 +1871,30 @@ pub(crate) struct Changes {
     opacity: Vec<(u32, f32)>,
     colours: Vec<(u32, Color, Color)>,
     scales: Vec<(u32, f32)>,
+    /// Elements that moved, with their new offset in whole pixels.
+    shifts: Vec<(u32, i32, i32)>,
+    /// Elements whose own text colour changed, with the new colour.
+    paints: Vec<(u32, Color)>,
 }
 
 /// Returns whether anything changed, whether anything is still moving, and whether something besides opacity and box
 /// colours changed. The changes that can be patched are added to `changes`.
 fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool, changes: &mut Changes) -> (bool, bool, bool) {
     let (before_opacity, before_background, before_border, before_scale) = (el.opacity(), el.background(), el.border_color(), el.scale());
+    let before_translate = el.translate();
+    let before_foreground = el.own_foreground();
     let (mut changed, mut moving, mut other) = el.advance(now, inherited, shown_above);
+    let after_translate = el.translate();
+    if el.own_foreground() != before_foreground {
+        match el.own_foreground() {
+            Some(color) => changes.paints.push((el.uid, color)),
+            // Without its own colour, text takes its parent's, which only a layout can resolve.
+            None => other = true,
+        }
+    }
+    if after_translate.0.round() != before_translate.0.round() || after_translate.1.round() != before_translate.1.round() {
+        changes.shifts.push((el.uid, after_translate.0.round() as i32, after_translate.1.round() as i32));
+    }
     if el.opacity() != before_opacity {
         changes.opacity.push((el.uid, el.opacity()));
     }
@@ -4095,6 +4230,149 @@ mod tests {
             dirty::invalidate();
             c.draw();
         }
+    }
+
+    /// Patched colours and moves, inside a faded parent, must match a full layout at every moment.
+    #[test]
+    fn patched_colours_match_a_full_layout_inside_a_fade() {
+        let xml = r##"<Canvas>
+<Animation name="pulse" duration="1s" iterations="infinite"><Keyframe at="from" foreground="#ff0000"/><Keyframe at="to" foreground="#0000ff"/></Animation>
+<Animation name="glide" duration="1.4s" easing="ease-in-out" iterations="infinite"><Keyframe at="from" translateX="0"/><Keyframe at="to" translateX="120"/></Animation>
+<Stack width="300" height="200" gap="8">
+<Stack opacity="0.5" gap="4"><Text animation="pulse">pulsing</Text><Stack width="40" height="10" background="#222" transition="0.3s ease-out" id="bar"/></Stack>
+<Stack width="160" height="10" background="#eee"><Stack width="30" height="10" background="#c00" animation="glide"/></Stack>
+</Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let mut t = 0.0;
+        for step in 0..150 {
+            t += 1.0 / 60.0;
+            if step == 40 {
+                c.root.find_mut("bar").unwrap().style.background = Color { r: 0, g: 200, b: 0, a: 1.0 };
+            }
+            c.set_time(t);
+            c.draw();
+            let patched = c.commands().to_vec();
+            dirty::invalidate();
+            c.draw();
+            assert_eq!(c.commands(), patched.as_slice(), "at {t:.3}s the patched commands differ from a full layout");
+        }
+    }
+
+    /// A hidden element and everything in it draws nothing.
+    #[test]
+    fn a_hidden_subtree_draws_nothing() {
+        let kids: String = (0..200).map(|i| format!("<Text>row {i}</Text>")).collect();
+        let shown = format!(r##"<Canvas><Stack width="300" height="400">{kids}</Stack></Canvas>"##);
+        let hidden = format!(r##"<Canvas><Stack width="300" height="400"><Stack visible="false" width="300" height="400">{kids}</Stack></Stack></Canvas>"##);
+        let count = |xml: &str| {
+            let mut c = Canvas::new();
+            c.width = 300;
+            c.height = 400;
+            c.load_xml(xml, Path::new(".")).unwrap();
+            c.set_time(0.0);
+            c.draw();
+            c.commands().len()
+        };
+        assert!(count(&shown) > 0);
+        assert_eq!(count(&hidden), 0);
+    }
+
+    /// Colour changes to boxes and to plain text are patched, not laid out again.
+    #[test]
+    fn colour_changes_need_no_layout() {
+        let cases = [
+            ("box background keyframe", r##"<Canvas><Animation name="c" duration="1s" iterations="infinite"><Keyframe at="from" background="#ff0000"/><Keyframe at="to" background="#0000ff"/></Animation><Stack width="100" height="40" background="#222" animation="c"/></Canvas>"##),
+            ("text colour keyframe", r##"<Canvas><Animation name="c" duration="1s" iterations="infinite"><Keyframe at="from" foreground="#ff0000"/><Keyframe at="to" foreground="#0000ff"/></Animation><Text animation="c">hello</Text></Canvas>"##),
+            ("box background transition", r##"<Canvas><Stack id="b" width="100" height="40" background="#222" transition="0.5s ease-out"/></Canvas>"##),
+            ("text colour transition", r##"<Canvas><Text id="t" transition="0.5s ease-out" foreground="#222">hello</Text></Canvas>"##),
+        ];
+        for (name, xml) in cases {
+            let mut c = Canvas::new();
+            c.width = 300;
+            c.height = 200;
+            c.load_xml(xml, Path::new(".")).unwrap();
+            c.set_time(0.0);
+            c.draw();
+            if name.contains("transition") {
+                let (id, value) = if name.starts_with("box") { ("b", "#ff0000") } else { ("t", "#ff0000") };
+                let _ = value;
+                c.root.find_mut(id).unwrap().style.background = Color { r: 255, g: 0, b: 0, a: 1.0 };
+                c.root.find_mut(id).unwrap().style.foreground = Some(Color { r: 255, g: 0, b: 0, a: 1.0 });
+            }
+            let first = c.layouts;
+            let mut t = 0.0;
+            for _ in 0..60 {
+                t += 1.0 / 60.0;
+                c.set_time(t);
+                c.draw();
+            }
+            // A transition starts with one layout; a keyframe loop needs none.
+            let allowed = if name.contains("transition") { 1 } else { 0 };
+            assert!(c.layouts - first <= allowed, "{name}: {} layouts", c.layouts - first);
+        }
+    }
+
+    /// A move patched into the commands must match what a full layout draws at the same moment.
+    #[test]
+    fn a_patched_move_matches_a_full_layout() {
+        let xml = r##"<Canvas>
+<Animation name="slide" duration="1.4s" easing="ease-in-out" iterations="infinite">
+<Keyframe at="from" translateX="-60"/><Keyframe at="to" translateX="260"/></Animation>
+<Stack width="300" height="200" gap="8">
+<Stack height="4" width="260" background="#222" overflow="hidden"><Stack height="4" width="60" background="#4488ff" animation="slide"/></Stack>
+<Text>hello</Text><Stack width="40" height="10" background="#ff0000" transition="0.2s ease-out" translateX="0"/></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let mut t = 0.0;
+        let mut checked = 0;
+        for _ in 0..120 {
+            t += 1.0 / 60.0;
+            c.set_time(t);
+            c.draw();
+            let patched = c.commands().to_vec();
+            dirty::invalidate();
+            c.draw();
+            assert_eq!(c.commands(), patched.as_slice(), "at {t:.3}s the patched commands differ from a full layout");
+            checked += 1;
+        }
+        assert!(checked > 100);
+    }
+
+    /// An indeterminate progress bar (a translateX keyframe loop) needs no layout of the page. (a translateX keyframe loop) causes over
+    /// simulated seconds. Expected: zero after the first layout, since translate is paint-only.
+    #[test]
+    fn an_indeterminate_bar_needs_no_layout() {
+        let xml = r##"<Canvas>
+<Animation name="luna-indeterminate" duration="1.4s" easing="ease-in-out" iterations="infinite">
+<Keyframe at="from" translateX="-60"/><Keyframe at="to" translateX="260"/></Animation>
+<Stack width="300" height="200" gap="8">
+<Stack height="4" width="260" background="#222" overflow="hidden"><Stack height="4" width="60" background="#4488ff" animation="luna-indeterminate"/></Stack>
+<Text>hello</Text></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let first = c.layouts;
+        let mut t = 0.0;
+        for _ in 0..180 {
+            t += 1.0 / 60.0;
+            c.set_time(t);
+            
+            c.draw();
+        }
+        assert_eq!(c.layouts, first, "an indeterminate bar moves by its offset alone, so it needs no layout");
+        assert!(c.is_animating());
     }
 
     #[test]
