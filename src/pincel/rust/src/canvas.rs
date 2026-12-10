@@ -4583,3 +4583,126 @@ mod in_flow_image_tests {
         assert!(!red_at(&c, tile, 32, row), "the box is drawn over it, not the image");
     }
 }
+
+#[cfg(test)]
+mod glyph_replay_tests {
+    use super::*;
+
+    /// One glyph sample over a pixel, as the CPU blends it (`blend_color`): the premultiplied colour with the coverage
+    /// as its alpha, over what is there.
+    fn over_cpu(dst: &mut [u8], color: Color, coverage: f32) {
+        let a = color.a.clamp(0.0, 1.0) * coverage.clamp(0.0, 1.0);
+        if a > 0.0 {
+            let src = [(f32::from(color.r) * a).round(), (f32::from(color.g) * a).round(), (f32::from(color.b) * a).round(), (a * 255.0).round()];
+            let inv = 1.0 - a;
+            for ch in 0..4 {
+                dst[ch] = if inv == 0.0 { src[ch] as u8 } else { (src[ch] + f32::from(dst[ch]) * inv).round().min(255.0) as u8 };
+            }
+        }
+    }
+
+    /// One subpixel sample: per-channel coverage over an opaque pixel, averaged over a translucent one, as `blend_lcd`.
+    fn over_lcd(dst: &mut [u8], color: Color, coverage: [f32; 3]) {
+        if dst[3] != 255 {
+            over_cpu(dst, color, coverage.iter().sum::<f32>() / 3.0);
+            return;
+        }
+        let alpha = color.a.clamp(0.0, 1.0);
+        for (ch, src) in [color.r, color.g, color.b].into_iter().enumerate() {
+            let a = alpha * coverage[ch].clamp(0.0, 1.0);
+            dst[ch] = (f32::from(src) * a + f32::from(dst[ch]) * (1.0 - a)).round().min(255.0) as u8;
+        }
+    }
+
+    /// Draws a page of text with the canvas, then draws the same text from what the engine exports for a GPU (the glyph
+    /// quads, the atlas, each command's colour and clip), with the CPU's blending rule per sample. The two must agree,
+    /// which is the contract a GPU text pass relies on.
+    fn replay_matches(xml: &str, subpixel: bool) {
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 120;
+        c.background = Color { r: 255, g: 255, b: 255, a: 1.0 };
+        c.subpixel_text = subpixel;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+
+        let (w, h) = (c.width as i32, c.height as i32);
+        let mut expected = vec![255u8; (w * h * 4) as usize];
+        let mut text_cmds = 0;
+        {
+            let (cmds, glyphs, atlas) = c.draw_command_frame();
+            let atlas_data = unsafe { std::slice::from_raw_parts(atlas.data, (atlas.width * atlas.height) as usize) };
+            for cmd in cmds.iter().filter(|cmd| cmd.kind == 1) {
+                let t = unsafe { cmd.payload.text_cmd };
+                text_cmds += 1;
+                let area = if t.has_clip != 0 { t.clip.intersect(Rect { x: 0, y: 0, w, h }) } else { Rect { x: 0, y: 0, w, h } };
+                let mut draw = |range: std::ops::Range<usize>, color: Color| {
+                    for q in &glyphs[range] {
+                        let lcd = q.flags & DRAW_GLYPH_SUBPIXEL != 0;
+                        for row in 0..q.h {
+                            for col in 0..q.w {
+                                let (px, py) = (q.x + col, q.y + row);
+                                if px < area.x || py < area.y || px >= area.x + area.w || py >= area.y + area.h {
+                                    continue;
+                                }
+                                let at = |i: usize| atlas_data[i];
+                                let base = (q.atlas_y as usize + row as usize) * atlas.width as usize;
+                                let o = ((py * w + px) * 4) as usize;
+                                let dst = &mut expected[o..o + 4];
+                                if lcd {
+                                    let i = base + q.atlas_x as usize + col as usize * 3;
+                                    let cov = [at(i), at(i + 1), at(i + 2)].map(|v| f32::from(v) / 255.0);
+                                    if cov != [0.0; 3] {
+                                        over_lcd(dst, color, cov);
+                                    }
+                                } else {
+                                    let cov = at(base + q.atlas_x as usize + col as usize);
+                                    if cov != 0 {
+                                        over_cpu(dst, color, f32::from(cov) / 255.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                if t.has_shadow != 0 {
+                    let shadow = Color { a: t.shadow.color.a * t.color.a, ..t.shadow.color };
+                    draw(t.shadow_glyph_start..t.shadow_glyph_start + t.shadow_glyph_count, shadow);
+                }
+                draw(t.glyph_start..t.glyph_start + t.glyph_count, t.color);
+            }
+        }
+        assert!(text_cmds > 0, "the page has text");
+        let got = c.draw().data.clone();
+        for (i, (g, e)) in got.chunks(4).zip(expected.chunks(4)).enumerate() {
+            for ch in 0..4 {
+                assert!(
+                    (i32::from(g[ch]) - i32::from(e[ch])).abs() <= 1,
+                    "pixel ({}, {}) channel {ch}: canvas {g:?}, replay {e:?} (subpixel {subpixel})",
+                    i as i32 % w,
+                    i as i32 / w
+                );
+            }
+        }
+    }
+
+    const TEXT: &str = r##"<Canvas><Text id="a">Hello, Pincel 123</Text><Text id="b" fontSize="11">small text</Text></Canvas>"##;
+
+    #[test]
+    fn grayscale_glyph_quads_reproduce_the_canvas() {
+        replay_matches(TEXT, false);
+    }
+
+    #[test]
+    fn subpixel_glyph_quads_reproduce_the_canvas_over_an_opaque_page() {
+        replay_matches(TEXT, true);
+    }
+
+    #[test]
+    fn clipped_text_is_cut_at_its_clip() {
+        // The text runs past the 60 px clip, so the replay must cut it there as the canvas does.
+        let xml = r##"<Canvas><Stack overflow="hidden" width="60" height="40"><Text>a long line of text that goes past the clip</Text></Stack></Canvas>"##;
+        replay_matches(xml, false);
+        replay_matches(xml, true);
+    }
+}
