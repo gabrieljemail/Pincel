@@ -1173,7 +1173,9 @@ export class Pincel {
    * they include in turn) and the images it shows, each named as the engine will ask for it (a path relative to the layout).
    */
   async gather(xml, base, dir, seen, failed) {
-    const found = [...xml.matchAll(/<([A-Za-z]+)\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/g)];
+    // Comments can show a tag as an example (a stylesheet's header does); those are not files to fetch.
+    const live = xml.replace(/<!--[\s\S]*?-->/g, "");
+    const found = [...live.matchAll(/<([A-Za-z]+)\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/g)];
     await Promise.all(found.map(async (m) => {
       const tag = m[1].toLowerCase(), src = (m[2] ?? m[3]).trim();
       if (!isPlain(src)) return;
