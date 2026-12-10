@@ -190,6 +190,12 @@ pub extern "C" fn pincel_web_modifiers(modifiers: u8) {
     with(|w| w.modifiers = modifiers, ());
 }
 
+/// Forgets the presses that began on elements: a touch that became a drag releases without clicking.
+#[no_mangle]
+pub extern "C" fn pincel_web_cancel_press() {
+    with(|w| w.canvas.cancel_press(), ());
+}
+
 /// Runs one frame at `seconds` (a clock that only goes forward): input, animations, layout and drawing. Returns flags:
 /// 1 the picture changed (copy the pixels), 2 something is still animating (keep calling), 4 the keyboard belongs to the
 /// canvas (a text field has focus), 8 the mouse is over something that takes it.

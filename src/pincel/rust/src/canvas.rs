@@ -1267,6 +1267,12 @@ impl Canvas {
         true
     }
 
+    /// Forgets the presses that began on elements, so the release that follows doesn't click what it lands on. A host
+    /// uses this when a touch turns into a drag: the finger's release is then a cancel, not a click.
+    pub fn cancel_press(&mut self) {
+        self.press_targets = [None; 3];
+    }
+
     /// Makes the elements' rects match `scroll_y`, which they do by moving the ones from the last layout.
     fn apply_scroll(&mut self) {
         let target = self.scroll_y.round() as i32;
@@ -4368,5 +4374,55 @@ mod image_pass_tests {
         let mut c = canvas(xml);
         c.set_image_pass(true);
         assert_eq!(c.image_pass_list(), 0, "overlapped, so not moved");
+    }
+}
+
+#[cfg(test)]
+mod scrolled_tap_tests {
+    use super::*;
+    use crate::input::BUTTON_LEFT;
+    use crate::testing::{move_mouse, press, release};
+
+    // A page that scrolls: a 300 px spacer, then a 100 px button, then filler to make the page taller than the canvas.
+    const PAGE: &str = r##"<Canvas><Stack width="300" height="300"/><Stack id="btn" width="300" height="100" background="#ff0000"/><Stack width="300" height="800"/></Canvas>"##;
+
+    fn canvas_at(scroll: f32) -> Canvas {
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 300;
+        c.load_xml(PAGE, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c.scroll_y = scroll;
+        c.draw();
+        c
+    }
+
+    #[test]
+    fn a_tap_on_a_scrolled_button_clicks_it() {
+        let mut c = canvas_at(100.0);
+        let btn = c.root.find("btn").unwrap().uid;
+        let btn_y = c.root.find("btn").unwrap().rect.y as f32;
+        move_mouse(&mut c, 150.0, btn_y + 50.0);
+        press(&mut c, BUTTON_LEFT);
+        release(&mut c, BUTTON_LEFT);
+        let clicked = c.root.find("btn").unwrap().interaction.clicked;
+        assert!(clicked, "tap at scroll 100 did not click button uid {btn}");
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_a_button_does_not_click_it() {
+        // The finger lands on the button, then moves up 20 px. The web layer cancels the press when the drag begins and
+        // scrolls the content with the finger, so the button stays under it. The release must not click it.
+        let mut c = canvas_at(100.0);
+        let btn_y = c.root.find("btn").unwrap().rect.y as f32;
+        move_mouse(&mut c, 150.0, btn_y + 50.0);
+        press(&mut c, BUTTON_LEFT);
+        // The drag's first move: the press is cancelled, the content follows the finger, and the button is released.
+        c.cancel_press();
+        c.input.set_mouse(150.0, btn_y + 30.0, 0, 0.0, -20.0 / 48.0);
+        c.draw();
+        let clicked = c.root.find("btn").unwrap().interaction.clicked;
+        assert!(!clicked, "a drag that started on the button clicked it");
     }
 }
