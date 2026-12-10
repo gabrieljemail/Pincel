@@ -163,3 +163,40 @@ fn hovered_and_pressed_state_styles_at_2x() {
     press(&mut pressed, BUTTON_LEFT);
     golden().check("states_pressed_2x", pressed.draw());
 }
+
+/// The phone's density (2.625×) with the things the WebGPU port must reproduce: a box shadow with a blur and rounded
+/// corners, a translucent scrim over the page, and text with subpixel antialiasing on. Each piece is a parity reference
+/// for the GPU rasterizer.
+#[test]
+fn shadow_scrim_and_subpixel_text_at_phone_density() {
+    let mut canvas = canvas_at(2.625);
+    canvas.text.foreground = hex(0xf7, 0xf7, 0xf7);
+    canvas.subpixel_text = true;
+    canvas.root.style.padding.base = 12;
+    canvas.root.style.gap = 10;
+
+    let title = canvas.root.add_child(Element::text("Subpixel text"));
+    title.style.font_size = Some(16);
+
+    let card = canvas.root.add_child(Element::stack(Orientation::Vertical));
+    card.style.size.x = Some(200);
+    card.style.size.y = Some(80);
+    card.style.background = hex(0xff, 0xff, 0xff);
+    card.style.corner_radius = 12;
+    card.style.box_shadow = Some(pincel_core::style::BoxShadow {
+        offset_x: 0,
+        offset_y: 4,
+        blur: 12,
+        spread: 0,
+        color: Color { r: 0, g: 0, b: 0, a: 0.5 },
+    });
+
+    let scrim = canvas.root.add_child(Element::stack(Orientation::Vertical));
+    scrim.style.size.x = Some(60);
+    scrim.style.size.y = Some(30);
+    scrim.style.background = Color { r: 0, g: 0, b: 0, a: 0.6 };
+    scrim.style.corner_radius = 6;
+
+    golden().check("shadow_scrim_subpixel_2625x", canvas.draw());
+}
+
