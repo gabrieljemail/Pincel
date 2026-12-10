@@ -556,6 +556,41 @@ impl RoundRect {
     }
 }
 
+/// The coverage of one pixel of a box, for the two colours it draws: the border colour and the background. This is the
+/// per-pixel rule `draw_box` follows at the corners, written out so the GPU box shader (`web/box.wgsl`) can follow it
+/// too: the border is painted first, at `border` coverage, and the background over it, at `background` coverage. A test
+/// checks it against `draw_box`. Gradients and clips are not in it: the caller applies the clip, and gradients aren't
+/// drawn on the GPU yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxCoverage {
+    pub border: f32,
+    pub background: f32,
+}
+
+/// See [`BoxCoverage`]. `(x, y)` is the pixel's centre in the same space as `rect`.
+pub fn box_coverage(rect: Rect, border: [i32; 4], radii: [i32; 4], x: f32, y: f32) -> BoxCoverage {
+    // The same clamping as `draw_box`: borders fit the box, radii fit half its smaller side.
+    let [top, right, bottom, left] = border.map(|b| b.max(0));
+    let top = top.min(rect.h);
+    let bottom = bottom.min(rect.h - top);
+    let left = left.min(rect.w);
+    let right = right.min(rect.w - left);
+    let widest = top.max(right).max(bottom).max(left);
+    // The radii are fitted to the box before the inner radii are taken from them, as in `draw_box`.
+    let half = rect.w.min(rect.h) / 2;
+    let radii = radii.map(|r| r.clamp(0, half));
+    let outer = RoundRect::new(rect, radii);
+    let inner_rect = Rect { x: rect.x + left, y: rect.y + top, w: rect.w - left - right, h: rect.h - top - bottom };
+    let inside = if inner_rect.w > 0 && inner_rect.h > 0 {
+        RoundRect::new(inner_rect, radii.map(|r| (r - widest).max(0))).coverage(x, y)
+    } else {
+        0.0
+    };
+    let outside = outer.coverage(x, y);
+    let inside = inside.min(outside);
+    BoxCoverage { border: outside - inside, background: inside }
+}
+
 /// One texel as premultiplied `[r, g, b, a]`, each 0.0 to 255.0. Coordinates are clamped to the image.
 fn texel(image: &Image, x: i32, y: i32) -> [f32; 4] {
     let x = x.clamp(0, image.width as i32 - 1) as usize;
@@ -704,6 +739,43 @@ mod tests {
         let mut t = white(1, 1);
         t.fill_rect(Rect { x: 0, y: 0, w: 1, h: 1 }, Color { r: 0, g: 0, b: 0, a: 0.5 });
         assert_eq!(pixel(&t, 0, 0), [128, 128, 128, 255]);
+    }
+
+    /// Draws a box, then checks every pixel of it against `box_coverage` composited over white, which is the rule the GPU
+    /// box shader follows. Uniform, asymmetric and per-corner cases.
+    #[test]
+    fn box_coverage_matches_what_draw_box_paints() {
+        let cases = [
+            (Rect { x: 4, y: 4, w: 32, h: 32 }, [0; 4], [10; 4]),
+            (Rect { x: 4, y: 4, w: 32, h: 32 }, [3; 4], [10; 4]),
+            (Rect { x: 3, y: 5, w: 34, h: 28 }, [2, 4, 6, 1], [8, 4, 12, 0]),
+            (Rect { x: 2, y: 2, w: 36, h: 30 }, [5, 1, 2, 7], [16, 3, 9, 20]),
+            (Rect { x: 4, y: 4, w: 9, h: 12 }, [1, 1, 1, 1], [40, 40, 40, 40]),
+        ];
+        for (rect, border, radii) in cases {
+            let mut t = white(40, 40);
+            run(&mut t, &[DrawCmd::Box { rect, background: RED, border, border_color: BLUE, radii, gradient: None, clip: None }]);
+            for y in 0..40 {
+                for x in 0..40 {
+                    let c = box_coverage(rect, border, radii, x as f32 + 0.5, y as f32 + 0.5);
+                    // Over white: the border colour first, then the background, as the CPU does.
+                    // Blue (0, 0, 255) over white, then red (255, 0, 0) over that.
+                    let after_border = [255.0 * (1.0 - c.border), 255.0 * (1.0 - c.border), 255.0];
+                    let expected = [
+                        255.0 * c.background + after_border[0] * (1.0 - c.background),
+                        after_border[1] * (1.0 - c.background),
+                        after_border[2] * (1.0 - c.background),
+                    ];
+                    let got = pixel(&t, x, y);
+                    for ch in 0..3 {
+                        assert!(
+                            (f32::from(got[ch]) - expected[ch]).abs() <= 2.0,
+                            "box {rect:?} border {border:?} radii {radii:?} at ({x},{y}) channel {ch}: draw_box {got:?}, reference {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn rounded(rect: Rect, radius: i32, border: i32) -> DrawCmd {
