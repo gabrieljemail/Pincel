@@ -471,6 +471,25 @@ pub extern "C" fn pincel_web_set_tiled(tiled: bool) {
     with(|w| w.canvas.tiled = tiled, ());
 }
 
+/// Whether the host draws the pinned shadows itself (from `pincel_web_shadow_ptr`), so they are left out of the pinned
+/// picture. A tiled host turns this on.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_shadow_pass(on: bool) {
+    with(|w| w.canvas.set_shadow_pass(on), ());
+}
+
+/// The shadow pass's list, 24 floats a shadow (see `Canvas::shadow_pass_list`). Valid until the next call.
+#[no_mangle]
+pub extern "C" fn pincel_web_shadow_ptr() -> *const f32 {
+    with(|w| w.canvas.shadow_pass_list().as_ptr(), std::ptr::null())
+}
+
+/// How many shadows are in the shadow pass's list.
+#[no_mangle]
+pub extern "C" fn pincel_web_shadow_count() -> u32 {
+    with(|w| (w.canvas.shadow_pass_list().len() / 24) as u32, 0)
+}
+
 /// The first tile the viewport shows at the last frame, and the tile after the last one.
 #[no_mangle]
 pub extern "C" fn pincel_web_tile_first() -> u32 {

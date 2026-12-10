@@ -11,7 +11,7 @@ use crate::layout::{layout, outer_size, View};
 use crate::markup::{self, Diagnostic, LoadError, Page};
 use crate::raster::{cmd_bounds, Texture};
 use crate::registry;
-use crate::style::{Color, Cursor, Overflow, PointerEvents, Position, TextShadow, TextStyle};
+use crate::style::{BoxShadow, Color, Cursor, Overflow, PointerEvents, Position, TextShadow, TextStyle};
 
 /// The mouse buttons that are tracked, in the order of `press_targets`.
 const BUTTONS: [u8; 3] = [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE];
@@ -38,6 +38,7 @@ struct FixedKey {
     height: u32,
     fonts: u64,
     subpixel: bool,
+    shadow_pass: bool,
 }
 
 /// Why a full layout ran: the first one, a new size or scale, an element animating its layout (position, size or a
@@ -158,6 +159,11 @@ pub struct Canvas {
     fixed_painted: Vec<DrawCmd>,
     fixed_key: Option<FixedKey>,
     fixed_gen: u64,
+    /// Whether the host draws the fixed shadows itself (see [`Canvas::shadow_pass_list`]), so they are left out of the
+    /// pinned picture.
+    shadow_pass: bool,
+    /// The shadow pass's list, rebuilt by [`Canvas::shadow_pass_list`].
+    shadow_floats: Vec<f32>,
     /// The faded elements of the last layout, and the fraction of each command's alpha that its fades account for, so an
     /// opacity change can be applied without laying out again.
     fades: Vec<crate::layout::Fade>,
@@ -267,6 +273,8 @@ impl Canvas {
             fixed_painted: Vec::new(),
             fixed_key: None,
             fixed_gen: 0,
+            shadow_pass: false,
+            shadow_floats: Vec::new(),
             fades: Vec::new(),
             out_factors: Vec::new(),
             fixed_factors: Vec::new(),
@@ -765,17 +773,45 @@ impl Canvas {
             self.fixed_painted.clear();
             return None;
         }
-        let key = FixedKey { width: self.width, height: self.height, fonts: crate::font::library_revision(), subpixel: self.subpixel_text };
+        let key = FixedKey { width: self.width, height: self.height, fonts: crate::font::library_revision(), subpixel: self.subpixel_text, shadow_pass: self.shadow_pass };
         if self.fixed_key != Some(key) || self.fixed_painted != *fixed {
             self.fixed_tex.reset(self.width, self.height, Color { r: 0, g: 0, b: 0, a: 0.0 });
             self.fonts.subpixel = self.subpixel_text;
-            self.fixed_tex.execute(fixed, 0, &mut self.fonts);
+            if self.shadow_pass {
+                let kept: Vec<DrawCmd> = fixed.iter().filter(|c| !matches!(c, DrawCmd::Shadow { .. })).cloned().collect();
+                self.fixed_tex.execute(&kept, 0, &mut self.fonts);
+            } else {
+                self.fixed_tex.execute(fixed, 0, &mut self.fonts);
+            }
             self.fixed_tex.scissor = None;
             self.fixed_painted.clone_from(fixed);
             self.fixed_key = Some(key);
             self.fixed_gen += 1;
         }
         Some(&self.fixed_tex)
+    }
+
+    /// Turns the shadow pass on or off. When on, the shadows of the pinned parts are not drawn into the pinned picture:
+    /// the host draws them from [`Canvas::shadow_pass_list`], between the tiles and the pinned picture.
+    pub fn set_shadow_pass(&mut self, on: bool) {
+        self.shadow_pass = on;
+    }
+
+    /// The shadows of the pinned parts, for a host to draw itself, 24 floats each: the area they can reach (`x y w h`),
+    /// the shape they are the blur of (`x y w h`), its corner radii `tl tr br bl` (already grown by the spread), the blur,
+    /// three unused floats, the colour as `r g b a` (`r g b` in 0 to 255, `a` in 0 to 1), and the clip (`x y w h`, the
+    /// area itself when there is none). Empty unless the shadow pass is on. Valid until the next call.
+    pub fn shadow_pass_list(&mut self) -> &[f32] {
+        self.shadow_floats.clear();
+        if self.shadow_pass {
+            let fixed = if self.uses_scaled { &self.scaled_fixed_cmds } else { &self.fixed_cmds };
+            for cmd in fixed {
+                if let DrawCmd::Shadow { rect, shadow, radii, clip } = cmd {
+                    push_shadow_floats(&mut self.shadow_floats, *rect, *shadow, *radii, *clip);
+                }
+            }
+        }
+        &self.shadow_floats
     }
 
     /// Changes every time the pinned picture is drawn again, so a host uploads it only then.
@@ -3720,6 +3756,28 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_shadow_moves_to_the_shadow_pass_and_leaves_the_pinned_picture() {
+        // A pinned panel with a shadow: with the shadow pass on, the host gets the shadow in its list and the pinned
+        // picture has none of it, so the two draw it once between them.
+        let xml = r##"<Canvas><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff" boxShadow="0 4 12 0 #000000"/></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        assert!(c.shadow_pass_list().is_empty(), "off by default");
+        let with_shadow = c.fixed_layer().expect("the panel has a layer").data.clone();
+
+        c.set_shadow_pass(true);
+        let list = c.shadow_pass_list().to_vec();
+        assert_eq!(list.len(), 24, "one shadow, 24 floats");
+        assert!(list[3] > 0.0 && list[7] > 0.0, "the area is a real rect: {list:?}");
+        let without = c.fixed_layer().expect("the panel still has a layer").data.clone();
+        assert_ne!(with_shadow, without, "the pinned picture no longer has the shadow");
+    }
+
+    #[test]
     fn a_pinned_element_fades_by_patching_too() {
         // A pinned element with a pinned child, inside a normal one: the fades of pinned commands have to land in the
         // right list. No animation runs here, so only the fades change.
@@ -4011,3 +4069,31 @@ mod tests {
 
 }
 
+
+/// Packs one shadow for the host's shadow pass (see [`Canvas::shadow_pass_list`]). Its geometry is what
+/// `raster::Texture::draw_shadow` computes, so the two draw the same shadow.
+fn push_shadow_floats(out: &mut Vec<f32>, rect: Rect, shadow: BoxShadow, radii: [i32; 4], clip: Option<Rect>) {
+    let spread = i32::from(shadow.spread);
+    let blur = i32::from(shadow.blur);
+    let shape = Rect {
+        x: rect.x + shadow.offset_x - spread,
+        y: rect.y + shadow.offset_y - spread,
+        w: rect.w + 2 * spread,
+        h: rect.h + 2 * spread,
+    };
+    if shape.w <= 0 || shape.h <= 0 || !shadow.is_visible() {
+        return;
+    }
+    let area = Rect { x: shape.x - blur, y: shape.y - blur, w: shape.w + 2 * blur, h: shape.h + 2 * blur };
+    let limit = shape.w.min(shape.h) as f32 / 2.0;
+    let r = radii.map(|r| ((r + spread).max(0) as f32).min(limit));
+    let clip = clip.unwrap_or(area);
+    let c = shadow.color;
+    let rect_floats = |r: Rect| [r.x as f32, r.y as f32, r.w as f32, r.h as f32];
+    out.extend(rect_floats(area));
+    out.extend(rect_floats(shape));
+    out.extend(r);
+    out.extend([blur as f32, 0.0, 0.0, 0.0]);
+    out.extend([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a]);
+    out.extend(rect_floats(clip));
+}
