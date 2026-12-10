@@ -5,9 +5,9 @@
 //! `PINCEL_BLESS=1 cargo test --test golden` and commit the changed PNGs.
 
 use pincel_core::canvas::Canvas;
-use pincel_core::element::{Element, Orientation};
+use pincel_core::element::{Element, Image, Orientation};
 use pincel_core::font;
-use pincel_core::style::{Color, FontFamily};
+use pincel_core::style::{Color, FontFamily, ImageFilter, Overflow};
 use pincel_core::testing::Golden;
 
 fn golden() -> Golden {
@@ -198,5 +198,81 @@ fn shadow_scrim_and_subpixel_text_at_phone_density() {
     scrim.style.corner_radius = 6;
 
     golden().check("shadow_scrim_subpixel_2625x", canvas.draw());
+}
+
+/// A `w`×`h` image whose pixels are `f(x, y)`, with an id that makes it a new image to a texture cache.
+fn pattern(w: u32, h: u32, id: u64, f: impl Fn(u32, u32) -> [u8; 4]) -> Image {
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            data.extend_from_slice(&f(x, y));
+        }
+    }
+    Image { width: w, height: h, data, id }
+}
+
+/// Two colors in squares of `cell` pixels, the second one a half-transparent blue, so a filter's effect shows.
+fn checker(cell: u32) -> impl Fn(u32, u32) -> [u8; 4] {
+    move |x, y| if (x / cell + y / cell) % 2 == 0 { [0xf0, 0x5a, 0x28, 0xff] } else { [0x28, 0x7a, 0xf0, 0x80] }
+}
+
+/// A small image at a given size and filter, in an otherwise empty page. Each scene uses its own image id.
+fn image_scene(scale: f32, image: Image, width: u16, height: u16, filter: ImageFilter) -> Canvas {
+    let mut canvas = canvas_at(scale);
+    let mut el = Element::image(image);
+    el.style.size.x = Some(width);
+    el.style.size.y = Some(height);
+    el.style.image_filter = filter;
+    canvas.root.add_child(el);
+    canvas
+}
+
+#[test]
+fn image_smooth_enlarged() {
+    // A 4×4 checker drawn at 160×160: the smooth filter blends the cell edges.
+    let image = pattern(4, 4, 9001, checker(2));
+    golden().check("image_smooth_enlarged", image_scene(1.0, image, 160, 160, ImageFilter::Smooth).draw());
+}
+
+#[test]
+fn image_smooth_shrunk() {
+    // A 64×64 checker of single pixels drawn at 24×24: the smooth filter averages it.
+    let image = pattern(64, 64, 9002, checker(1));
+    golden().check("image_smooth_shrunk", image_scene(1.0, image, 24, 24, ImageFilter::Smooth).draw());
+}
+
+#[test]
+fn image_pixel_enlarged_at_phone_density() {
+    // Pixel art enlarged with the nearest filter: the cells stay hard-edged at 2.625×.
+    let image = pattern(4, 4, 9003, checker(2));
+    golden().check("image_pixel_enlarged_2625x", image_scene(2.625, image, 40, 40, ImageFilter::Nearest).draw());
+}
+
+#[test]
+fn image_rounded_with_opacity() {
+    // Corner radius and half opacity together, over the page background.
+    let image = pattern(4, 4, 9004, checker(2));
+    let mut canvas = image_scene(1.0, image, 120, 80, ImageFilter::Smooth);
+    let el = canvas.root.children.last_mut().expect("the image");
+    el.style.corner_radius = 16;
+    el.style.opacity = 0.5;
+    golden().check("image_rounded_opacity", canvas.draw());
+}
+
+#[test]
+fn image_inside_a_clip() {
+    // A 160×160 image in a 60×60 parent: only the parent's square is drawn.
+    let image = pattern(4, 4, 9005, checker(2));
+    let mut canvas = canvas_at(1.0);
+    let parent = canvas.root.add_child(Element::stack(Orientation::Vertical));
+    parent.style.size.x = Some(60);
+    parent.style.size.y = Some(60);
+    parent.style.background = hex(0x3a, 0x3a, 0x3a);
+    parent.style.overflow = Overflow::Hidden;
+    let mut el = Element::image(image);
+    el.style.size.x = Some(160);
+    el.style.size.y = Some(160);
+    parent.add_child(el);
+    golden().check("image_inside_clip", canvas.draw());
 }
 
