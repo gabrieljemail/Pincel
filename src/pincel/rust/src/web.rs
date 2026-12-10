@@ -490,6 +490,42 @@ pub extern "C" fn pincel_web_shadow_count() -> u32 {
     with(|w| (w.canvas.shadow_pass_list().len() / 24) as u32, 0)
 }
 
+/// Whether the host draws the pinned images itself (from the image pass's list), so they are left out of the pinned picture.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_image_pass(on: bool) {
+    with(|w| w.canvas.set_image_pass(on), ());
+}
+
+/// Rebuilds the image pass's list and returns how many images it has. The pointers below are valid until the next call.
+#[no_mangle]
+pub extern "C" fn pincel_web_image_build() -> u32 {
+    with(|w| w.canvas.image_pass_list() as u32, 0)
+}
+
+/// The image pass's floats, 16 an image (see `Canvas::image_pass_list`).
+#[no_mangle]
+pub extern "C" fn pincel_web_image_floats_ptr() -> *const f32 {
+    with(|w| w.canvas.image_pass_floats().as_ptr(), std::ptr::null())
+}
+
+/// The image pass's `[id lo, id hi, width, height]`, 4 values an image.
+#[no_mangle]
+pub extern "C" fn pincel_web_image_info_ptr() -> *const u32 {
+    with(|w| w.canvas.image_pass_info().as_ptr(), std::ptr::null())
+}
+
+/// The pixels of image `index` in the image pass's list (straight-alpha RGBA8), or null past the end.
+#[no_mangle]
+pub extern "C" fn pincel_web_image_pixels_ptr(index: u32) -> *const u8 {
+    with(|w| w.canvas.image_pass_pixels(index as usize).map_or(std::ptr::null(), |p| p.as_ptr()), std::ptr::null())
+}
+
+/// The number of bytes of the pixels of image `index`.
+#[no_mangle]
+pub extern "C" fn pincel_web_image_pixels_len(index: u32) -> u32 {
+    with(|w| w.canvas.image_pass_pixels(index as usize).map_or(0, |p| p.len() as u32), 0)
+}
+
 /// The first tile the viewport shows at the last frame, and the tile after the last one.
 #[no_mangle]
 pub extern "C" fn pincel_web_tile_first() -> u32 {

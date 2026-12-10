@@ -39,6 +39,7 @@ struct FixedKey {
     fonts: u64,
     subpixel: bool,
     shadow_pass: bool,
+    image_pass: bool,
 }
 
 /// Why a full layout ran: the first one, a new size or scale, an element animating its layout (position, size or a
@@ -164,6 +165,13 @@ pub struct Canvas {
     shadow_pass: bool,
     /// The shadow pass's list, rebuilt by [`Canvas::shadow_pass_list`].
     shadow_floats: Vec<f32>,
+    /// Whether the host draws the pinned images itself (see `image_pass_list`).
+    image_pass: bool,
+    /// The image pass's list, rebuilt by `image_pass_list`: 16 floats an image, 4 info values an image, and the images
+    /// themselves, which keep their pixels alive until the next rebuild.
+    image_floats: Vec<f32>,
+    image_info: Vec<u32>,
+    image_refs: Vec<std::sync::Arc<crate::element::Image>>,
     /// The faded elements of the last layout, and the fraction of each command's alpha that its fades account for, so an
     /// opacity change can be applied without laying out again.
     fades: Vec<crate::layout::Fade>,
@@ -275,6 +283,10 @@ impl Canvas {
             fixed_gen: 0,
             shadow_pass: false,
             shadow_floats: Vec::new(),
+            image_pass: false,
+            image_floats: Vec::new(),
+            image_info: Vec::new(),
+            image_refs: Vec::new(),
             fades: Vec::new(),
             out_factors: Vec::new(),
             fixed_factors: Vec::new(),
@@ -773,12 +785,26 @@ impl Canvas {
             self.fixed_painted.clear();
             return None;
         }
-        let key = FixedKey { width: self.width, height: self.height, fonts: crate::font::library_revision(), subpixel: self.subpixel_text, shadow_pass: self.shadow_pass };
+        let key = FixedKey {
+            width: self.width,
+            height: self.height,
+            fonts: crate::font::library_revision(),
+            subpixel: self.subpixel_text,
+            shadow_pass: self.shadow_pass,
+            image_pass: self.image_pass,
+        };
         if self.fixed_key != Some(key) || self.fixed_painted != *fixed {
             self.fixed_tex.reset(self.width, self.height, Color { r: 0, g: 0, b: 0, a: 0.0 });
             self.fonts.subpixel = self.subpixel_text;
-            if self.shadow_pass {
-                let kept: Vec<DrawCmd> = fixed.iter().filter(|c| !matches!(c, DrawCmd::Shadow { .. })).cloned().collect();
+            if self.shadow_pass || self.image_pass {
+                // The shadows and the images the host draws itself are left out; the rest is the pinned picture.
+                let moved = if self.image_pass { movable_images(fixed, &mut self.fonts) } else { vec![false; fixed.len()] };
+                let kept: Vec<DrawCmd> = fixed
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, c)| !(self.shadow_pass && matches!(c, DrawCmd::Shadow { .. })) && !moved[*i])
+                    .map(|(_, c)| c.clone())
+                    .collect();
                 self.fixed_tex.execute(&kept, 0, &mut self.fonts);
             } else {
                 self.fixed_tex.execute(fixed, 0, &mut self.fonts);
@@ -813,6 +839,55 @@ impl Canvas {
             }
         }
         &self.shadow_floats
+    }
+
+    /// Turns the image pass on or off. When on, the pinned images that nothing else overlaps are not drawn into the
+    /// pinned picture: the host draws them from [`Canvas::image_pass_list`], between the tiles and the pinned picture.
+    pub fn set_image_pass(&mut self, on: bool) {
+        self.image_pass = on;
+    }
+
+    /// Rebuilds the image pass's list and returns how many images it has. Each image is 16 floats: its rect (`x y w h`),
+    /// its corner radii `tl tr br bl`, its opacity (0 to 1), its filter (0 smooth, 1 nearest), whether it has a clip (1
+    /// or 0), one unused float, and the clip (`x y w h`, the rect itself when there is none). Its pixels are read with
+    /// [`Canvas::image_pass_pixels`]. Valid until the next call.
+    /// A pinned image is moved only when no other pinned part overlaps it, so drawing it over the tiles and under the
+    /// pinned picture keeps the paint order; an image under another pinned part stays in the pinned picture.
+    pub fn image_pass_list(&mut self) -> usize {
+        self.image_floats.clear();
+        self.image_info.clear();
+        self.image_refs.clear();
+        if self.image_pass {
+            let fixed = if self.uses_scaled { &self.scaled_fixed_cmds } else { &self.fixed_cmds };
+            let moved = movable_images(fixed, &mut self.fonts);
+            for (cmd, _) in fixed.iter().zip(&moved).filter(|(_, m)| **m) {
+                let DrawCmd::Image { rect, image, radii, opacity, filter, clip } = cmd else { continue };
+                let c = clip.unwrap_or(*rect);
+                self.image_floats.extend([rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32]);
+                self.image_floats.extend(radii.map(|r| r as f32));
+                self.image_floats.extend([*opacity, *filter as u8 as f32, clip.is_some() as u8 as f32, 0.0]);
+                self.image_floats.extend([c.x as f32, c.y as f32, c.w as f32, c.h as f32]);
+                let id = image.id;
+                self.image_info.extend([id as u32, (id >> 32) as u32, image.width, image.height]);
+                self.image_refs.push(image.clone());
+            }
+        }
+        self.image_refs.len()
+    }
+
+    /// The image pass's list: 16 floats an image (see [`Canvas::image_pass_list`]).
+    pub fn image_pass_floats(&self) -> &[f32] {
+        &self.image_floats
+    }
+
+    /// The image pass's `[id lo, id hi, width, height]`, 4 values an image.
+    pub fn image_pass_info(&self) -> &[u32] {
+        &self.image_info
+    }
+
+    /// The pixels of image `index` in the image pass's list: straight-alpha RGBA8, row 0 at the top.
+    pub fn image_pass_pixels(&self, index: usize) -> Option<&[u8]> {
+        self.image_refs.get(index).map(|image| image.data.as_slice())
     }
 
     /// Changes every time the pinned picture is drawn again, so a host uploads it only then.
@@ -4097,6 +4172,25 @@ mod tests {
 
 /// Packs one shadow for the host's shadow pass (see [`Canvas::shadow_pass_list`]). Its geometry is what
 /// `raster::Texture::draw_shadow` computes, so the two draw the same shadow.
+/// Which pinned commands the image pass draws itself: the images that no other pinned part overlaps. A pinned shadow
+/// painted before an image is fine, because the shadow pass is drawn before the images; any other overlap keeps the
+/// image in the pinned picture, which is drawn after them.
+fn movable_images(fixed: &[DrawCmd], fonts: &mut Fonts) -> Vec<bool> {
+    let bounds: Vec<Rect> = fixed.iter().map(|c| cmd_bounds(c, 0, fonts)).collect();
+    let overlaps = |a: Rect, b: Rect| {
+        let r = a.intersect(b);
+        r.w > 0 && r.h > 0
+    };
+    fixed
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            matches!(cmd, DrawCmd::Image { .. })
+                && (0..fixed.len()).all(|j| j == i || !overlaps(bounds[i], bounds[j]) || (j < i && matches!(fixed[j], DrawCmd::Shadow { .. })))
+        })
+        .collect()
+}
+
 fn push_shadow_floats(out: &mut Vec<f32>, rect: Rect, shadow: BoxShadow, radii: [i32; 4], clip: Option<Rect>) {
     let spread = i32::from(shadow.spread);
     let blur = i32::from(shadow.blur);
@@ -4121,4 +4215,68 @@ fn push_shadow_floats(out: &mut Vec<f32>, rect: Rect, shadow: BoxShadow, radii: 
     out.extend([blur as f32, 0.0, 0.0, 0.0]);
     out.extend([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a]);
     out.extend(rect_floats(clip));
+}
+
+#[cfg(test)]
+mod image_pass_tests {
+    use super::*;
+    use crate::element::{clear_registered_images, register_image, Image};
+
+    fn logo() -> Image {
+        // 4×4 straight-alpha pixels, id 77 (so the id split into lo and hi words is checked too).
+        Image { width: 4, height: 4, data: vec![255; 4 * 4 * 4], id: (3u64 << 32) | 77 }
+    }
+
+    fn canvas(xml: &str) -> Canvas {
+        clear_registered_images();
+        register_image("logo", logo());
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c
+    }
+
+    const LOGO_ALONE: &str = r##"<Canvas><Stack id="pin" position="fixed" dock="bottom right" width="64" height="64" margin="0 10 10 0"><Image id="logo" src="logo" width="64" height="64"/></Stack></Canvas>"##;
+
+    #[test]
+    fn a_pinned_image_nothing_overlaps_moves_to_the_image_pass() {
+        let mut c = canvas(LOGO_ALONE);
+        let with_image = c.fixed_layer().expect("the picture").data.clone();
+        assert_eq!(c.image_pass_list(), 0, "off by default");
+        c.set_image_pass(true);
+        assert_eq!(c.image_pass_list(), 1, "one image moves");
+        let without = c.fixed_layer().expect("the picture is still there").data.clone();
+        assert_ne!(with_image, without, "the pinned picture lost the image");
+        assert_eq!(c.image_pass_pixels(0).expect("its pixels").len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn the_image_pass_record_is_16_floats_and_the_info_is_the_id_and_size() {
+        // rect, radii, opacity, filter, has-clip, unused, clip; info is id lo, id hi, width, height.
+        let mut c = canvas(LOGO_ALONE);
+        c.set_image_pass(true);
+        assert_eq!(c.image_pass_list(), 1);
+        let f = c.image_pass_floats().to_vec();
+        assert_eq!(f.len(), 16);
+        assert_eq!(&f[2..4], &[64.0, 64.0], "the rect is the image's size");
+        assert_eq!(f[4..8], [0.0; 4], "square corners");
+        assert_eq!(f[8], 1.0, "opacity is 1");
+        assert_eq!(f[9], 0.0, "smooth is filter 0");
+        assert_eq!(f[10], 0.0, "no clip");
+        assert_eq!(f[12..16], f[0..4], "the clip is the rect when there is none");
+        assert_eq!(c.image_pass_info(), &[77, 3, 4, 4]);
+    }
+
+    #[test]
+    fn a_pinned_image_under_another_pinned_part_stays_in_the_pinned_picture() {
+        // A pinned box painted after the image covers part of it: the image has to stay in the pinned picture, or the box
+        // would be drawn under it.
+        let xml = r##"<Canvas><Stack id="pin" position="fixed" dock="bottom right" width="64" height="64" margin="0 10 10 0"><Image id="logo" src="logo" width="64" height="64"/><Stack id="cover" position="fixed" dock="bottom right" width="32" height="32" margin="0 10 10 0" background="#ffffff"/></Stack></Canvas>"##;
+        let mut c = canvas(xml);
+        c.set_image_pass(true);
+        assert_eq!(c.image_pass_list(), 0, "overlapped, so not moved");
+    }
 }

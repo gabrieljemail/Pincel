@@ -32,7 +32,7 @@ Status: decided. The WebGPU rasterizer is written in Pincel. Volcano Client is r
 3. Read the Vulkan image path in Volcano (`PincelRasterizer.cpp`, `PincelRasterizerVulkan.hpp`) as the reference for the
    WebGPU design: the id-keyed cache, the upload path, the two samplers, and how radii, opacity and clip reach the shader.
    Volcano's descriptor cap is a Magma constraint and does not carry over; the WebGPU cache uses the byte budget.
-4. WebGPU presenter (in `web/pincel.js`): one `rgba8unorm` texture per id, the byte-budget eviction rule, an image pass
+4. WebGPU presenter (in `web/pincel.js`; pinned images only so far, the in-flow images are the next step): one `rgba8unorm` texture per id, the byte-budget eviction rule, an image pass
    between the shadow pass and the pinned picture. Compared against the phase 2 PNGs on the phone.
 5. Web loader: decode with `createImageBitmap`, read RGBA8, call `pincel_web_image`.
 
@@ -40,5 +40,5 @@ Status: decided. The WebGPU rasterizer is written in Pincel. Volcano Client is r
 
 - Budget: uploading past the budget evicts only textures not used this frame.
 - Budget: textures used this frame are never evicted, even over budget.
-- Stale ids: an id that disappears is freed the next frame it is absent.
+- Stale ids: an id that is no longer drawn is freed only when the budget needs the room, least recently used first.
 - Growth: a frame with more images than the previous one does not read freed pixels.
