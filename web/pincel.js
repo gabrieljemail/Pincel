@@ -1206,7 +1206,10 @@ export class Pincel {
    */
   async load(layoutOrUrl) {
     const isXml = layoutOrUrl.trimStart().startsWith("<");
-    const url = isXml ? new URL(".", document.baseURI) : new URL(layoutOrUrl, document.baseURI);
+    // Inline XML has no address of its own. On a page without one (about:blank, a srcdoc frame) there is no folder to
+    // resolve files against, so they fail individually below instead of stopping the load.
+    const folder = (u) => { try { return new URL(".", u); } catch { return null; } };
+    const url = isXml ? folder(document.baseURI) : new URL(layoutOrUrl, document.baseURI);
     const xml = isXml ? layoutOrUrl : await (await fetch(url)).text();
     const base = isXml ? url : new URL(".", url);
     const failed = [];
