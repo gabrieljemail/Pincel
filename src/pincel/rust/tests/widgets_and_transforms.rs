@@ -204,11 +204,12 @@ fn hover_can_add_a_shadow_a_gradient_and_change_text_alignment() {
     assert!(c.commands().iter().all(|cmd| !matches!(cmd, DrawCmd::Box { gradient: Some(_), .. })));
 
     move_mouse(&mut c, 50.0, 20.0);
-    assert!(boxes(&c).len() > plain, "shadow layers appeared");
+    assert!(c.commands().iter().any(|cmd| matches!(cmd, DrawCmd::Shadow { .. })), "the shadow appeared");
     assert!(c.commands().iter().any(|cmd| matches!(cmd, DrawCmd::Box { gradient: Some(_), .. })), "and the gradient");
 
     move_mouse(&mut c, 250.0, 250.0);
-    assert_eq!(boxes(&c).len(), plain, "both go away with the cursor");
+    assert!(!c.commands().iter().any(|cmd| matches!(cmd, DrawCmd::Shadow { .. })), "the shadow goes away with the cursor");
+    assert_eq!(boxes(&c).len(), plain, "and the gradient with it");
 
     let mut text = Element::text("x");
     text.style.size.x = Some(100);
