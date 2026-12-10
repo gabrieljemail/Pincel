@@ -1,6 +1,6 @@
 # Image port: decisions
 
-Status: decided, not implemented in any host. Volcano Client is not edited by this plan; it is ported by its owner.
+Status: decided. The WebGPU rasterizer is written in Pincel. Volcano Client is read only, as the reference for the Vulkan image path; it is not edited.
 
 ## Decisions
 
@@ -29,13 +29,14 @@ Status: decided, not implemented in any host. Volcano Client is not edited by th
 1. Contract: exists (`DrawData.hpp`: `ImageTextureView`, `DrawCommand` with `kind == Image`). No change.
 2. Engine reference: golden scenes for images (smooth enlarged and shrunk, pixel-art enlarged, rounded with
    opacity, inside a clip). Add to `tests/golden.rs` with blessed PNGs.
-3. Volcano GPU rasterizer (Vulkan and D3D11): byte-budget cache per decision 2–4, shader sampling with the filter,
-   radii, opacity and clip. Owned by the Volcano side.
-4. WebGPU presenter: one `rgba8unorm` texture per id, the same eviction rule, an image pass between the shadow pass
-   and the pinned picture. Compared against the phase 2 PNGs on the phone.
+3. Read the Vulkan image path in Volcano (`PincelRasterizer.cpp`, `PincelRasterizerVulkan.hpp`) as the reference for the
+   WebGPU design: the id-keyed cache, the upload path, the two samplers, and how radii, opacity and clip reach the shader.
+   Volcano's descriptor cap is a Magma constraint and does not carry over; the WebGPU cache uses the byte budget.
+4. WebGPU presenter (in `web/pincel.js`): one `rgba8unorm` texture per id, the byte-budget eviction rule, an image pass
+   between the shadow pass and the pinned picture. Compared against the phase 2 PNGs on the phone.
 5. Web loader: decode with `createImageBitmap`, read RGBA8, call `pincel_web_image`.
 
-## Tests required for a host
+## Tests required for the WebGPU host
 
 - Budget: uploading past the budget evicts only textures not used this frame.
 - Budget: textures used this frame are never evicted, even over budget.
