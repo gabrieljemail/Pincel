@@ -154,6 +154,14 @@ pub struct Canvas {
     tile_key: Option<TileKey>,
     /// The drawing commands the tiles were drawn from. A change to them drops only the tiles the changed commands reach.
     tile_cmds: Vec<DrawCmd>,
+    /// Which commands the tiles leave out, because the host draws them over the tiles (in-flow images, with the image pass
+    /// on). Computed with `tile_cmds`, and any change to it redraws the tiles it reaches.
+    tile_skip: Vec<bool>,
+    /// The in-flow images the host draws over the tiles, at the scroll of the last draw: 16 floats, 4 info values and
+    /// the pixels, like the pinned image pass.
+    content_floats: Vec<f32>,
+    content_info: Vec<u32>,
+    content_refs: Vec<std::sync::Arc<crate::element::Image>>,
     /// The pinned parts, drawn over the tiles on a transparent picture of their own. They don't scroll, so a scroll
     /// never draws them again; they are drawn again only when they or the canvas's size, fonts or subpixel setting change.
     fixed_tex: Texture,
@@ -277,6 +285,10 @@ impl Canvas {
             laid_out_revision: None,
             tile_key: None,
             tile_cmds: Vec::new(),
+            tile_skip: Vec::new(),
+            content_floats: Vec::new(),
+            content_info: Vec::new(),
+            content_refs: Vec::new(),
             fixed_tex: Texture { width: 0, height: 0, data: Vec::new(), scissor: None },
             fixed_painted: Vec::new(),
             fixed_key: None,
@@ -696,14 +708,17 @@ impl Canvas {
             self.tile_gen.clear();
             self.tile_key = Some(TileKey { width: self.width, height: self.height, background: self.background, fonts: crate::font::library_revision() });
             self.tile_cmds.clone_from(cmds);
+            self.tile_skip = content_skip(cmds, self.image_pass, &mut self.fonts);
         } else if self.tile_cmds != *cmds {
+            let skip = content_skip(cmds, self.image_pass, &mut self.fonts);
             // A colour that fades, or a hover that changes a fill, changes a few commands, not the page. Only the tiles
             // those commands reach are drawn again; the rest are kept. A command that moved or was inserted changes
             // everything after it, which is what its old and new bounds cover too.
             let mut changed = Vec::new();
             for i in 0..cmds.len().max(self.tile_cmds.len()) {
                 let (now, before) = (cmds.get(i), self.tile_cmds.get(i));
-                if now == before {
+                // A command that starts or stops being drawn by the host changes its tiles too, even when it is the same.
+                if now == before && skip.get(i) == self.tile_skip.get(i) {
                     continue;
                 }
                 for cmd in now.into_iter().chain(before) {
@@ -719,6 +734,7 @@ impl Canvas {
                 }
             }
             self.tile_cmds.clone_from(cmds);
+            self.tile_skip = skip;
         }
         let content = if self.uses_scaled { (self.content_height as f32 * self.effective_scale()).ceil() as u32 } else { self.content_height.max(0) as u32 };
         let top = self.painted_scroll.max(0) as u32;
@@ -844,7 +860,10 @@ impl Canvas {
     /// Turns the image pass on or off. When on, the pinned images that nothing else overlaps are not drawn into the
     /// pinned picture: the host draws them from [`Canvas::image_pass_list`], between the tiles and the pinned picture.
     pub fn set_image_pass(&mut self, on: bool) {
-        self.image_pass = on;
+        if self.image_pass != on {
+            self.image_pass = on;
+            self.tile_key = None; // The tiles leave out different commands now, so they are rendered again.
+        }
     }
 
     /// Rebuilds the image pass's list and returns how many images it has. Each image is 16 floats: its rect (`x y w h`),
@@ -905,8 +924,59 @@ impl Canvas {
         tile.reset(self.width, tile_h, self.background);
         self.fonts.subpixel = self.subpixel_text;
         let top = (index as i64 * i64::from(tile_h)).min(i64::from(i32::MAX)) as i32;
-        tile.execute(cmds, -top, &mut self.fonts);
+        // Runs of the commands the tile keeps, in paint order; a skipped command is drawn by the host instead.
+        let mut start = 0;
+        for (i, _) in cmds.iter().enumerate() {
+            if self.tile_skip.get(i).copied().unwrap_or(false) {
+                tile.execute(&cmds[start..i], -top, &mut self.fonts);
+                start = i + 1;
+            }
+        }
+        tile.execute(&cmds[start..], -top, &mut self.fonts);
         tile
+    }
+
+    /// Rebuilds the list of in-flow images the host draws over the tiles, at the scroll of the last draw: 16 floats an
+    /// image, as the pinned image pass has them (see [`Canvas::image_pass_list`]), with the rect's y moved up by the scroll.
+    /// Its pixels are read with [`Canvas::content_image_pixels`]. Valid until the next call.
+    pub fn content_image_list(&mut self) -> usize {
+        self.content_floats.clear();
+        self.content_info.clear();
+        self.content_refs.clear();
+        if self.image_pass {
+            let cmds = if self.uses_scaled { &self.scaled_cmds } else { &self.cmds };
+            let scroll = self.painted_scroll as f32;
+            for (i, cmd) in cmds.iter().enumerate() {
+                if !self.tile_skip.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let DrawCmd::Image { rect, image, radii, opacity, filter, clip } = cmd else { continue };
+                let c = clip.unwrap_or(*rect);
+                self.content_floats.extend([rect.x as f32, rect.y as f32 - scroll, rect.w as f32, rect.h as f32]);
+                self.content_floats.extend(radii.map(|r| r as f32));
+                self.content_floats.extend([*opacity, *filter as u8 as f32, clip.is_some() as u8 as f32, 0.0]);
+                self.content_floats.extend([c.x as f32, c.y as f32 - scroll, c.w as f32, c.h as f32]);
+                let id = image.id;
+                self.content_info.extend([id as u32, (id >> 32) as u32, image.width, image.height]);
+                self.content_refs.push(image.clone());
+            }
+        }
+        self.content_refs.len()
+    }
+
+    /// The in-flow image list's floats: 16 an image (see [`Canvas::content_image_list`]).
+    pub fn content_image_floats(&self) -> &[f32] {
+        &self.content_floats
+    }
+
+    /// The in-flow image list's `[id lo, id hi, width, height]`, 4 values an image.
+    pub fn content_image_info(&self) -> &[u32] {
+        &self.content_info
+    }
+
+    /// The pixels of in-flow image `index`: straight-alpha RGBA8, row 0 at the top.
+    pub fn content_image_pixels(&self, index: usize) -> Option<&[u8]> {
+        self.content_refs.get(index).map(|image| image.data.as_slice())
     }
 
     /// Draws as [`Canvas::draw`] does, and says whether the picture changed.
@@ -4271,6 +4341,26 @@ mod tests {
 /// Which pinned commands the image pass draws itself: the images that no other pinned part overlaps. A pinned shadow
 /// painted before an image is fine, because the shadow pass is drawn before the images; any other overlap keeps the
 /// image in the pinned picture, which is drawn after them.
+/// Which commands the tiles leave out, because the host draws them over the tiles: an in-flow image, when no command after
+/// it in paint order overlaps it, so drawing it over the tiles keeps the paint order. All false when the image pass is off.
+fn content_skip(cmds: &[DrawCmd], on: bool, fonts: &mut Fonts) -> Vec<bool> {
+    let mut skip = vec![false; cmds.len()];
+    if !on {
+        return skip;
+    }
+    let bounds: Vec<Rect> = cmds.iter().map(|c| cmd_bounds(c, 0, fonts)).collect();
+    for (i, cmd) in cmds.iter().enumerate() {
+        if !matches!(cmd, DrawCmd::Image { .. }) {
+            continue;
+        }
+        skip[i] = bounds[i + 1..].iter().all(|later| {
+            let r = bounds[i].intersect(*later);
+            r.w <= 0 || r.h <= 0
+        });
+    }
+    skip
+}
+
 fn movable_images(fixed: &[DrawCmd], fonts: &mut Fonts) -> Vec<bool> {
     let bounds: Vec<Rect> = fixed.iter().map(|c| cmd_bounds(c, 0, fonts)).collect();
     let overlaps = |a: Rect, b: Rect| {
@@ -4424,5 +4514,72 @@ mod scrolled_tap_tests {
         c.draw();
         let clicked = c.root.find("btn").unwrap().interaction.clicked;
         assert!(!clicked, "a drag that started on the button clicked it");
+    }
+}
+
+#[cfg(test)]
+mod in_flow_image_tests {
+    use super::*;
+    use crate::element::{clear_registered_images, register_image, Image};
+
+    fn red() -> Image {
+        Image { width: 4, height: 4, data: [255u8, 0, 0, 255].repeat(16), id: 91 }
+    }
+
+    fn tiled(xml: &str, scroll: f32) -> Canvas {
+        clear_registered_images();
+        register_image("red", red());
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.tiled = true;
+        c.set_image_pass(true);
+        c.set_time(0.0);
+        c.draw();
+        c.scroll_y = scroll;
+        c.draw();
+        c
+    }
+
+    // A spacer, then the image at y 300, then filler so the page scrolls.
+    const IMAGE_IN_FLOW: &str = r##"<Canvas><Stack width="300" height="300"/><Image id="pic" src="red" width="64" height="64"/><Stack width="300" height="800"/></Canvas>"##;
+
+    fn red_at(c: &Canvas, index: u32, x: usize, y: usize) -> bool {
+        let t = c.tile(index).expect("the tile is rendered");
+        let o = (y * t.width as usize + x) * 4;
+        t.data[o] > 200 && t.data[o + 1] < 40 && t.data[o + 3] > 200
+    }
+
+    #[test]
+    fn an_in_flow_image_nothing_overlaps_is_left_out_of_the_tile_and_listed_for_the_host() {
+        let mut c = tiled(IMAGE_IN_FLOW, 0.0);
+        let image_y = c.root.find("pic").expect("the image").rect.y;
+        assert_eq!(c.content_image_list(), 1, "one image moves to the host");
+        assert_eq!(c.content_image_floats()[1], image_y as f32, "at scroll 0 it is where it is laid out");
+        let tile = (image_y / TILE_HEIGHT as i32) as u32;
+        let row = (image_y % TILE_HEIGHT as i32) as usize + 32;
+        assert!(!red_at(&c, tile, 32, row), "the tile does not paint the image");
+    }
+
+    #[test]
+    fn the_host_list_moves_with_the_scroll_and_the_tile_stays_put() {
+        let mut c = tiled(IMAGE_IN_FLOW, 40.0);
+        let image_y = c.root.find("pic").expect("the image").rect.y;
+        assert_eq!(c.content_image_list(), 1);
+        assert_eq!(c.content_image_floats()[1], image_y as f32, "where the scrolled layout has it, 40 px higher than at 0");
+        assert_eq!(c.content_image_info(), &[91, 0, 4, 4], "the id, and the size of its pixels");
+        assert_eq!(c.content_image_pixels(0).expect("pixels").len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn an_image_under_a_later_box_stays_in_the_tile_so_the_paint_order_holds() {
+        let xml = r##"<Canvas><Stack width="300" height="300"/><Stack width="300" height="64"><Image id="pic" src="red" width="64" height="64"/><Stack id="over" dock="top left" width="64" height="64" background="#0000ff"/></Stack><Stack width="300" height="800"/></Canvas>"##;
+        let mut c = tiled(xml, 0.0);
+        let image_y = c.root.find("pic").expect("the image").rect.y;
+        assert_eq!(c.content_image_list(), 0, "a later box covers it, so it stays in the tile");
+        let tile = (image_y / TILE_HEIGHT as i32) as u32;
+        let row = (image_y % TILE_HEIGHT as i32) as usize + 32;
+        assert!(!red_at(&c, tile, 32, row), "the box is drawn over it, not the image");
     }
 }
