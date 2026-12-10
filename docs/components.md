@@ -1015,6 +1015,134 @@ Dialogs, a confirm dialog that must be answered, bottom and side sheets, and a m
 ```
 
 
+### Stress tests
+
+Isolated cases for the performance work. Each one changes a single thing, so its metrics can be compared with the others.
+
+**Dialog, with animation** — The standard dialog: the pop-in animation and the shadow.
+
+```xml
+<Stack>
+	<Button classes="btn filled" on:click="open(#st-anim)">
+		<Text>Open</Text>
+	</Button>
+	<Modal id="st-anim" background="#00000066">
+		<Stack classes="dialog">
+			<Text classes="h5">Dialog with animation</Text>
+			<Text classes="body muted">Pop-in and shadow both on.</Text>
+			<Row classes="dialog-actions">
+				<Button classes="btn text" on:click="close(#st-anim)">
+					<Text>Close</Text>
+				</Button>
+			</Row>
+		</Stack>
+	</Modal>
+</Stack>
+```
+
+**Dialog, no animation** — The same dialog without the pop-in. Compare with the one above.
+
+```xml
+<Stack>
+	<Button classes="btn filled" on:click="open(#st-noanim)">
+		<Text>Open</Text>
+	</Button>
+	<Modal id="st-noanim" background="#00000066">
+		<Stack width="312" padding="24" gap="16" cornerRadius="28" background="$surfaceHigh" foreground="$onSurface" shadow="0 12 30 0 $shadow">
+			<Text classes="h5">Dialog, no animation</Text>
+			<Text classes="body muted">Pop-in off, shadow on.</Text>
+			<Row classes="dialog-actions">
+				<Button classes="btn text" on:click="close(#st-noanim)">
+					<Text>Close</Text>
+				</Button>
+			</Row>
+		</Stack>
+	</Modal>
+</Stack>
+```
+
+**Dialog, no shadow** — The same dialog without the shadow.
+
+```xml
+<Stack>
+	<Button classes="btn filled" on:click="open(#st-noshadow)">
+		<Text>Open</Text>
+	</Button>
+	<Modal id="st-noshadow" background="#00000066">
+		<Stack width="312" padding="24" gap="16" cornerRadius="28" background="$surfaceHigh" foreground="$onSurface">
+			<Text classes="h5">Dialog, no shadow</Text>
+			<Text classes="body muted">Pop-in off, shadow off.</Text>
+			<Row classes="dialog-actions">
+				<Button classes="btn text" on:click="close(#st-noshadow)">
+					<Text>Close</Text>
+				</Button>
+			</Row>
+		</Stack>
+	</Modal>
+</Stack>
+```
+
+**Scrim only** — The modal's scrim with no dialog inside. Click it to close.
+
+```xml
+<Stack>
+	<Button classes="btn filled" on:click="open(#st-scrim)">
+		<Text>Open</Text>
+	</Button>
+	<Modal id="st-scrim" background="#00000066">
+		<Text classes="small">Scrim only</Text>
+	</Modal>
+</Stack>
+```
+
+**Dialog, long content** — A dialog with many lines of text, to test how the card's content costs.
+
+```xml
+<Stack>
+	<Button classes="btn filled" on:click="open(#st-long)">
+		<Text>Open</Text>
+	</Button>
+	<Modal id="st-long" background="#00000066">
+		<Stack classes="dialog">
+			<Text classes="h5">Long content</Text>
+			<Text classes="body muted">Line 1 of many.</Text>
+			<Text classes="body muted">Line 2 of many.</Text>
+			<Text classes="body muted">Line 3 of many.</Text>
+			<Text classes="body muted">Line 4 of many.</Text>
+			<Text classes="body muted">Line 5 of many.</Text>
+			<Text classes="body muted">Line 6 of many.</Text>
+			<Text classes="body muted">Line 7 of many.</Text>
+			<Text classes="body muted">Line 8 of many.</Text>
+			<Text classes="body muted">Line 9 of many.</Text>
+			<Text classes="body muted">Line 10 of many.</Text>
+			<Text classes="body muted">Line 11 of many.</Text>
+			<Text classes="body muted">Line 12 of many.</Text>
+			<Row classes="dialog-actions">
+				<Button classes="btn text" on:click="close(#st-long)">
+					<Text>Close</Text>
+				</Button>
+			</Row>
+		</Stack>
+	</Modal>
+</Stack>
+```
+
+**Full-screen pinned layer** — A fixed layer covering the whole screen, with no modal. Shows the cost of a full-canvas pinned picture.
+
+```xml
+<Stack>
+	<Button classes="btn filled" on:click="show(#st-pin)">
+		<Text>Show</Text>
+	</Button>
+	<Stack id="st-pin" visible="false" position="fixed" inset:top="0" inset:left="0" inset:right="0" inset:bottom="0" background="#00000066" alignItems:x="center" alignItems:y="center">
+		<Button classes="btn filled" on:click="hide(#st-pin)">
+			<Text>Hide</Text>
+		</Button>
+	</Stack>
+</Stack>
+```
+
+
 ### Typography, elevation and shape
 
 Headings, body and label text, five elevation levels and the corner radii.
