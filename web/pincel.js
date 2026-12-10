@@ -627,6 +627,24 @@ async function createWebGPUPresenter(canvas) {
     }
     return recordSlots[i];
   };
+  // Every box and glyph run of a frame goes into one buffer, in slots of RECORD_STRIDE bytes, written with one call per
+  // frame. Each draw binds its slot with a dynamic offset. The image draws keep their own uniforms (see recordSlot).
+  const RECORD_STRIDE = 256;
+  let recordBuffer = null, recordCapacity = 0, recordCpu = null, recordBox = null, recordText = null, textKey = null;
+  let recordIndex = 0;
+  const ensureRecordBuffer = (n) => {
+    if (recordBuffer && recordCapacity >= n) return;
+    upload('destroy', 0, () => recordBuffer?.destroy());
+    recordCapacity = Math.max(n, 2 * recordCapacity, 64);
+    recordBuffer = device.createBuffer({ size: recordCapacity * RECORD_STRIDE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    recordCpu = new Float32Array(recordCapacity * RECORD_STRIDE / 4);
+    recordBox = null; recordText = null; textKey = null;
+  };
+  // The next slot of the frame: its byte offset in the buffer, and its floats.
+  const takeRecord = () => {
+    const at = recordIndex++ * RECORD_STRIDE;
+    return { at, view: recordCpu.subarray(at / 4, (at + RECORD_STRIDE) / 4) };
+  };
   let glyphBuffer = null, glyphCapacity = 0;
   let atlas = null; // { texture, width, height, version }
   const ensureRecordPipes = () => {
@@ -636,10 +654,10 @@ async function createWebGPUPresenter(canvas) {
     const textModule = device.createShaderModule({ code: TEXT_WGSL });
     const boxLayout = device.createBindGroupLayout({ entries: [
       { binding: 0, visibility, buffer: { type: "uniform" } },
-      { binding: 1, visibility, buffer: { type: "uniform" } },
+      { binding: 1, visibility, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 96 } },
     ] });
     const textLayout = device.createBindGroupLayout({ entries: [
-      { binding: 0, visibility, buffer: { type: "uniform" } },
+      { binding: 0, visibility, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 48 } },
       { binding: 1, visibility, buffer: { type: "read-only-storage" } },
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
     ] });
@@ -824,26 +842,27 @@ async function createWebGPUPresenter(canvas) {
       });
       upload('record', 16, () => device.queue.writeBuffer(canvasUniform, 0, new Float32Array([width, height, 0, 0])));
       imageFrame++;
+      ensureRecordBuffer(count * 6 + 1);
+      recordIndex = 0;
       let slotIndex = 0;
       const nextSlot = () => recordSlot(slotIndex++);
 
       // A box: the engine's rect, border (top, right, bottom, left), radii, background, border colour and clip.
       const boxDraw = (o) => {
-        const slot = nextSlot();
-        const u = new Float32Array(24);
+        const rec = takeRecord();
+        const u = rec.view;
         u.set([I[o + 6], I[o + 7], I[o + 8], I[o + 9]], 0);
         u.set([U[o + 18], U[o + 19], U[o + 20], U[o + 21]], 4);
         u.set([U[o + 22], U[o + 23], U[o + 24], U[o + 25]], 8);
         u.set([F[o + 10], F[o + 11], F[o + 12], F[o + 13]], 12);
         u.set([F[o + 14], F[o + 15], F[o + 16], F[o + 17]], 16);
         u.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], 20);
-        upload('record', 96, () => device.queue.writeBuffer(slot.buffer, 0, u));
-        slot.box ??= device.createBindGroup({ layout: pipes.boxLayout, entries: [
+        recordBox ??= device.createBindGroup({ layout: pipes.boxLayout, entries: [
           { binding: 0, resource: { buffer: canvasUniform } },
-          { binding: 1, resource: { buffer: slot.buffer } },
+          { binding: 1, resource: { buffer: recordBuffer, size: 96 } },
         ] });
         pass.setPipeline(pipes.box);
-        pass.setBindGroup(0, slot.box);
+        pass.setBindGroup(0, recordBox, [rec.at]);
         pass.draw(4);
       };
 
@@ -852,19 +871,21 @@ async function createWebGPUPresenter(canvas) {
         if (!n || !glyphs || !atlasTexture) return;
         const channels = mode === 1 ? [0, 1, 2] : [0];
         for (const channel of channels) {
-          const slot = nextSlot();
-          const u = new Float32Array(12);
+          const rec = takeRecord();
+          const u = rec.view;
           u.set([F[colour], F[colour + 1], F[colour + 2], F[colour + 3]], 0);
           u.set([I[o + 2], I[o + 3], I[o + 4], I[o + 5]], 4);
           u.set([width, height, mode, channel], 8);
-          upload('record', 48, () => device.queue.writeBuffer(slot.buffer, 0, u));
-          const bind = device.createBindGroup({ layout: pipes.textLayout, entries: [
-            { binding: 0, resource: { buffer: slot.buffer } },
-            { binding: 1, resource: { buffer: glyphs } },
-            { binding: 2, resource: atlasTexture.createView() },
-          ] });
+          if (!recordText || textKey[0] !== glyphs || textKey[1] !== atlasTexture) {
+            recordText = device.createBindGroup({ layout: pipes.textLayout, entries: [
+              { binding: 0, resource: { buffer: recordBuffer, size: 48 } },
+              { binding: 1, resource: { buffer: glyphs } },
+              { binding: 2, resource: atlasTexture.createView() },
+            ] });
+            textKey = [glyphs, atlasTexture];
+          }
           pass.setPipeline(mode === 1 ? pipes.channels[channel] : pipes.text);
-          pass.setBindGroup(0, bind);
+          pass.setBindGroup(0, recordText, [rec.at]);
           pass.draw(4, n, 0, first);
         }
       };
@@ -906,6 +927,10 @@ async function createWebGPUPresenter(canvas) {
           textDraw(U[o + 6], U[o + 7], o, o + 14);
           textDraw(U[o + 8], U[o + 9], o, o + 10);
         } else if (kind === 2) imageDraw(o);
+      }
+      if (recordIndex) {
+        const bytes = recordIndex * RECORD_STRIDE;
+        upload('records', bytes, () => device.queue.writeBuffer(recordBuffer, 0, recordCpu, 0, bytes / 4));
       }
       drawPinned(wasm, pass, width, height);
       pass.end();
@@ -1365,15 +1390,18 @@ export class Pincel {
     const w = this.w;
     const width = w.pincel_web_width(), height = w.pincel_web_height();
     if (this.gpuRaster && w.pincel_web_gpu_active() && this.gl.drawRecords(w, width, height)) {
+      upload('frame-records', 0, () => 0);
       this.image = { width, height };
       return;
     }
     if (this.tiled && this.gl.drawTiles(w, width, height)) {
+      upload('frame-tiles', 0, () => 0);
       this.image = { width, height };
       return;
     }
     if (this.gl) {
       const pixels = new Uint8Array(w.memory.buffer, w.pincel_web_pixels(), width * height * 4);
+      upload('frame-pixels', 0, () => 0);
       this.gl.draw(width, height, pixels);
       this.image = { width, height };
       return;
