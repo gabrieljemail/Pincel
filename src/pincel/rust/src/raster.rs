@@ -167,6 +167,24 @@ impl Texture {
         let radii = radii.map(|r| ((r + spread).max(0) as f32).min(limit));
         let sigma = blur as f32 / 2.0;
         let color = shadow.color;
+        // Coverage depends only on the distance to the edge, so it is tabulated once over the blur band (±3σ, where
+        // erfc has fallen to about 0.1%) and read by linear interpolation, instead of an erfc per pixel.
+        const STEPS: usize = 96;
+        let mut table = [0.0f32; STEPS + 1];
+        let band = 3.0 * sigma;
+        for (i, t) in table.iter_mut().enumerate() {
+            let d = -band + 2.0 * band * i as f32 / STEPS as f32;
+            *t = if sigma > 0.0 { 0.5 * crate::layout::erfc(d / (sigma * std::f32::consts::SQRT_2)) } else { 0.0 };
+        }
+        let coverage_at = |distance: f32| -> f32 {
+            if sigma <= 0.0 {
+                return if distance <= 0.0 { 1.0 } else { 0.0 };
+            }
+            let f = ((distance + band) / (2.0 * band)).clamp(0.0, 1.0) * STEPS as f32;
+            let i = (f as usize).min(STEPS - 1);
+            let t = f - i as f32;
+            table[i] + (table[i + 1] - table[i]) * t
+        };
         for y in y0..y1 {
             let py = y as f32 + 0.5 - cy;
             for x in x0..x1 {
@@ -182,13 +200,7 @@ impl Texture {
                 let qy = py.abs() - (half_h - r);
                 let outside = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt();
                 let distance = outside + qx.max(qy).min(0.0) - r;
-                let coverage = if sigma > 0.0 {
-                    0.5 * crate::layout::erfc(distance / (sigma * std::f32::consts::SQRT_2))
-                } else if distance <= 0.0 {
-                    1.0
-                } else {
-                    0.0
-                };
+                let coverage = coverage_at(distance);
                 if coverage > 0.002 {
                     let at = (y as usize * self.width as usize + x as usize) * 4;
                     blend_color(&mut self.data[at..at + 4], color, coverage.min(1.0));
@@ -909,6 +921,29 @@ mod tests {
         let mut dst = [255, 255, 255, 255];
         blend_lcd(&mut dst, Color { r: 0, g: 0, b: 0, a: 1.0 }, [1.0, 0.5, 0.0]);
         assert_eq!(dst, [0, 128, 255, 255]);
+    }
+
+    #[test]
+    fn the_shadow_table_matches_the_exact_gaussian_edge() {
+        // The table is linear in between its steps; over the blur band it must stay within 1% of the exact erfc.
+        let sigma = 4.0f32;
+        let band = 3.0 * sigma;
+        let exact = |d: f32| 0.5 * crate::layout::erfc(d / (sigma * std::f32::consts::SQRT_2));
+        const STEPS: usize = 96;
+        let mut table = [0.0f32; STEPS + 1];
+        for (i, t) in table.iter_mut().enumerate() {
+            *t = exact(-band + 2.0 * band * i as f32 / STEPS as f32);
+        }
+        let mut worst = 0.0f32;
+        for k in 0..=400 {
+            let d = -band + 2.0 * band * k as f32 / 400.0;
+            let f = ((d + band) / (2.0 * band)).clamp(0.0, 1.0) * STEPS as f32;
+            let i = (f as usize).min(STEPS - 1);
+            let t = f - i as f32;
+            let approx = table[i] + (table[i + 1] - table[i]) * t;
+            worst = worst.max((approx - exact(d)).abs());
+        }
+        assert!(worst < 0.01, "worst table error {worst}");
     }
 
     #[test]
