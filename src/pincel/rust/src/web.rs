@@ -139,6 +139,7 @@ pub extern "C" fn pincel_web_mouse(x: f32, y: f32, buttons: u8) {
     with(
         |w| {
             w.mouse = (x, y);
+            w.canvas.input.note_buttons(buttons);
             w.buttons = buttons;
         },
         (),

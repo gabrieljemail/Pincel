@@ -259,19 +259,34 @@ impl Keyboard {
 pub struct Input {
     pub mouse: Mouse,
     pub keyboard: Keyboard,
+    /// The buttons as last reported through `note_buttons`.
+    reported: u8,
+    /// Presses and releases reported since the last frame. A press and a release can both land between two frames
+    /// (a fast click), and the frame has to see both, not just the buttons that are down when it runs.
+    pending_pressed: u8,
+    pending_released: u8,
 }
 
 impl Input {
-    /// Replaces the mouse state. `pressed` and `released` are worked out from what was down last time,
-    /// so this is meant to be called once per frame.
+    /// Records a button change as the host reports it, between frames. The edges are kept until the next
+    /// `set_mouse`, so a click that starts and ends before a frame still counts.
+    pub fn note_buttons(&mut self, buttons: u8) {
+        let changed = buttons ^ self.reported;
+        self.pending_pressed |= changed & buttons;
+        self.pending_released |= changed & self.reported;
+        self.reported = buttons;
+    }
+
+    /// Replaces the mouse state. `pressed` and `released` are worked out from what was down last time, plus any
+    /// edges noted since, so this is meant to be called once per frame.
     pub fn set_mouse(&mut self, x: f32, y: f32, buttons: u8, scroll_x: f32, scroll_y: f32) {
         let previous = self.mouse.buttons;
         self.mouse = Mouse {
             x,
             y,
             buttons,
-            pressed: buttons & !previous,
-            released: previous & !buttons,
+            pressed: (buttons & !previous) | std::mem::take(&mut self.pending_pressed),
+            released: (previous & !buttons) | std::mem::take(&mut self.pending_released),
             scroll_x,
             scroll_y,
         };
@@ -327,6 +342,26 @@ pub struct UpdateCtx<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_between_two_frames_still_counts() {
+        let mut input = Input::default();
+        input.set_mouse(1.0, 1.0, 0, 0.0, 0.0);
+        input.note_buttons(BUTTON_LEFT);
+        input.note_buttons(0);
+        input.set_mouse(1.0, 1.0, 0, 0.0, 0.0);
+        assert_eq!(
+            (input.mouse.pressed, input.mouse.released),
+            (BUTTON_LEFT, BUTTON_LEFT),
+            "the press and the release both reach the frame"
+        );
+        input.set_mouse(1.0, 1.0, 0, 0.0, 0.0);
+        assert_eq!(
+            (input.mouse.pressed, input.mouse.released),
+            (0, 0),
+            "the edges are used once"
+        );
+    }
 
     #[test]
     fn mouse_edges_come_from_the_previous_frame() {
