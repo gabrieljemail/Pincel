@@ -275,9 +275,21 @@
 		<Component name="Tabs" note="Click a tab: it shows its panel, its line, and hides the others.">
 			<Stack width="360">
 				<Row classes="tabs">
-					<Button classes="tab" on:click="show(#tabs-line1); hide(#tabs-line2); hide(#tabs-line3); show(#tabs-p1); hide(#tabs-p2); hide(#tabs-p3)"><Text classes="body">Flights</Text><Stack id="tabs-line1" height="2" width="fill" background="$primary"/></Button>
-					<Button classes="tab" on:click="hide(#tabs-line1); show(#tabs-line2); hide(#tabs-line3); hide(#tabs-p1); show(#tabs-p2); hide(#tabs-p3)"><Text classes="body">Hotels</Text><Stack id="tabs-line2" height="2" width="fill" background="$primary" visible="false"/></Button>
-					<Button classes="tab" on:click="hide(#tabs-line1); hide(#tabs-line2); show(#tabs-line3); hide(#tabs-p1); hide(#tabs-p2); show(#tabs-p3)"><Text classes="body">Cars</Text><Stack id="tabs-line3" height="2" width="fill" background="$primary" visible="false"/></Button>
+					<Button classes="tab" on:click="show(#tabs-line1); hide(#tabs-line2); hide(#tabs-line3); show(#tabs-on1); hide(#tabs-off1); hide(#tabs-on2); show(#tabs-off2); hide(#tabs-on3); show(#tabs-off3); show(#tabs-p1); hide(#tabs-p2); hide(#tabs-p3)">
+						<Text id="tabs-on1" classes="body" foreground="$primary" fontWeight="semibold" margin="0 20">Flights</Text>
+						<Text id="tabs-off1" classes="body" foreground="$onSurfaceVariant" margin="0 20" visible="false">Flights</Text>
+						<Stack id="tabs-line1" height="3" width="fill" background="$primary"/>
+					</Button>
+					<Button classes="tab" on:click="hide(#tabs-line1); show(#tabs-line2); hide(#tabs-line3); hide(#tabs-on1); show(#tabs-off1); show(#tabs-on2); hide(#tabs-off2); hide(#tabs-on3); show(#tabs-off3); hide(#tabs-p1); show(#tabs-p2); hide(#tabs-p3)">
+						<Text id="tabs-on2" classes="body" foreground="$primary" fontWeight="semibold" margin="0 20" visible="false">Hotels</Text>
+						<Text id="tabs-off2" classes="body" foreground="$onSurfaceVariant" margin="0 20">Hotels</Text>
+						<Stack id="tabs-line2" height="3" width="fill" background="$primary" visible="false"/>
+					</Button>
+					<Button classes="tab" on:click="hide(#tabs-line1); hide(#tabs-line2); show(#tabs-line3); hide(#tabs-on1); show(#tabs-off1); hide(#tabs-on2); show(#tabs-off2); show(#tabs-on3); hide(#tabs-off3); hide(#tabs-p1); hide(#tabs-p2); show(#tabs-p3)">
+						<Text id="tabs-on3" classes="body" foreground="$primary" fontWeight="semibold" margin="0 20" visible="false">Cars</Text>
+						<Text id="tabs-off3" classes="body" foreground="$onSurfaceVariant" margin="0 20">Cars</Text>
+						<Stack id="tabs-line3" height="3" width="fill" background="$primary" visible="false"/>
+					</Button>
 				</Row>
 				<Stack padding="16 4">
 					<Text id="tabs-p1" classes="body">Flights panel.</Text>
