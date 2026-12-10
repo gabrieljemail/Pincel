@@ -799,8 +799,9 @@ impl Canvas {
 
     /// The shadows of the pinned parts, for a host to draw itself, 24 floats each: the area they can reach (`x y w h`),
     /// the shape they are the blur of (`x y w h`), its corner radii `tl tr br bl` (already grown by the spread), the blur,
-    /// three unused floats, the colour as `r g b a` (`r g b` in 0 to 255, `a` in 0 to 1), and the clip (`x y w h`, the
-    /// area itself when there is none). Empty unless the shadow pass is on. Valid until the next call.
+    /// three unused floats, the colour as `r g b a` (every component 0 to 1), and the clip (`x y w h`, the area itself
+    /// when there is none). The layout is pinned in `src/pincel/cpp/include/Pincel/shadow_pass.h`. Empty unless the
+    /// shadow pass is on. Valid until the next call.
     pub fn shadow_pass_list(&mut self) -> &[f32] {
         self.shadow_floats.clear();
         if self.shadow_pass {
@@ -3775,6 +3776,30 @@ mod tests {
         assert!(list[3] > 0.0 && list[7] > 0.0, "the area is a real rect: {list:?}");
         let without = c.fixed_layer().expect("the panel still has a layer").data.clone();
         assert_ne!(with_shadow, without, "the pinned picture no longer has the shadow");
+    }
+
+    #[test]
+    fn shadow_record_layout_is_pinned() {
+        // The record layout the C++ header documents (src/pincel/cpp/include/Pincel/shadow_pass.h): 24 floats, with the
+        // blur at 12, the colour at 16..20 (0 to 1) and the clip at 20..24. A parked change here is a breaking one.
+        let xml = r##"<Canvas><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff" boxShadow="0 4 12 0 #000000"/></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c.set_shadow_pass(true);
+        let r = c.shadow_pass_list().to_vec();
+        assert_eq!(r.len(), 24);
+        let (area, shape, clip) = (&r[0..4], &r[4..8], &r[20..24]);
+        assert_eq!(&shape[2..4], &[120.0, 60.0], "the shape is the box");
+        assert_eq!(area, &[shape[0] - 12.0, shape[1] - 12.0, 144.0, 84.0], "the area is the shape grown by the blur");
+        assert_eq!(clip, area, "no clip: the area is the clip");
+        assert_eq!(&r[8..12], &[0.0, 0.0, 0.0, 0.0], "square corners");
+        assert_eq!(r[12], 12.0, "blur at 12");
+        assert_eq!(&r[13..16], &[0.0, 0.0, 0.0], "unused floats are zero");
+        assert_eq!(&r[16..20], &[0.0, 0.0, 0.0, 1.0], "colour in 0 to 1, alpha included");
     }
 
     #[test]
