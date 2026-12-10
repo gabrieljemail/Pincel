@@ -114,6 +114,22 @@ const tiles = draw("tiles", () => presenter.drawTiles(w, 400, 300));
 assert.equal(tiles.result, true, "the tiles draw");
 out.push(tiles);
 
+// A dialog is pinned: its card is drawn as records after the flow, and the pinned picture is not uploaded.
+const [mp, mn] = put(`<Canvas background="#102030">
+  <Stack width="300" height="200" background="#203040"><Text>flow</Text></Stack>
+  <Stack id="dialog" position="fixed" dock="top left" width="160" height="90" background="#305070" shadow="0 4 10 0 #000000"><Text>Modal</Text></Stack>
+</Canvas>`);
+assert.ok(w.pincel_web_load(mp, mn), "the dialog page loads: " + text(w.pincel_web_error(), w.pincel_web_error_len()));
+w.pincel_web_set_gpu_content(true);
+w.pincel_web_frame(0.5);
+assert.ok(w.pincel_web_gpu_active(), "the dialog page is on the records");
+const pinnedUploadsBefore = uploadStats.pinned?.n ?? 0;
+const dialog = draw("records, dialog", () => presenter.drawRecords(w, 400, 300));
+assert.equal(dialog.result, true);
+assert.ok(w.pincel_web_gpu_pinned_start() < w.pincel_web_gpu_build(), "the dialog's records come after the flow's");
+assert.equal((uploadStats.pinned?.n ?? 0) - pinnedUploadsBefore, 0, "the dialog uploads no pinned picture");
+out.push(dialog);
+
 for (const o of out) console.log(`${o.label}: draws ${o.draws}, pipelines ${o.pipelines}, writes ${o.writes}`);
 console.log("upload kinds:", Object.keys(uploadStats).join(", "));
 console.log("gpu record path: ok");

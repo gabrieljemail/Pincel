@@ -576,7 +576,8 @@ async function createWebGPUPresenter(canvas) {
 
   // The pinned parts, drawn over whatever the pass has drawn so far: the shadows and images the engine leaves to the host,
   // then the pinned picture (which holds the parts themselves).
-  const drawPinned = (wasm, pass, width, height) => {
+  // With `picture` false the pinned parts are drawn as records (see drawRecords), so only their shadows and images are here.
+  const drawPinned = (wasm, pass, width, height, picture = true) => {
     // The shadows of the pinned parts go over the tiles and under the pinned picture (which holds the parts themselves).
     const shadowCount = wasm.pincel_web_shadow_count();
     if (shadowCount) {
@@ -604,6 +605,7 @@ async function createWebGPUPresenter(canvas) {
       slot: imageSlot,
     });
     evictImages();
+    if (!picture) return;
     // The pinned parts go over the tiles. A page without them has none, and the picture is the tiles alone.
     if (wasm.pincel_web_fixed_ptr()) {
       const gen = wasm.pincel_web_fixed_generation();
@@ -635,6 +637,8 @@ async function createWebGPUPresenter(canvas) {
   // as the shadows' are), and the uniforms are reused from frame to frame.
   let recordPipes = null;
   const canvasUniform = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  // The pinned records are in viewport coordinates, so their uniform has no scroll.
+  const canvasUniformPinned = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const recordSlots = [];
   const recordSlot = (i) => {
     while (recordSlots.length <= i) {
@@ -646,7 +650,10 @@ async function createWebGPUPresenter(canvas) {
   // run is slot 2r + 1. They are written only when the engine's generation changes (its content, not its scroll), and each
   // draw binds its slot with a dynamic offset. The image draws keep their own uniforms (see recordSlot).
   const RECORD_STRIDE = 256, RECORD_FLOATS = RECORD_STRIDE / 4;
-  let recordBuffer = null, recordCapacity = 0, recordCpu = null, recordBox = null, recordText = null, textKey = null;
+  let recordBuffer = null, recordCapacity = 0, recordCpu = null;
+  // The bind groups for each uniform: the flow (scrolled) and the pinned (not). Each is rebuilt when the buffers change.
+  const flowBinds = { uniform: canvasUniform, box: null, text: null, key: null };
+  const pinnedBinds = { uniform: canvasUniformPinned, box: null, text: null, key: null };
   let gpuGeneration = -1;
   // Each record's vertical extent in page pixels, for culling against the view.
   let recordY0 = new Float64Array(0), recordY1 = new Float64Array(0);
@@ -656,7 +663,7 @@ async function createWebGPUPresenter(canvas) {
     recordCapacity = Math.max(slots, 2 * recordCapacity, 64);
     recordBuffer = device.createBuffer({ size: recordCapacity * RECORD_STRIDE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     recordCpu = new Float32Array(recordCapacity * RECORD_FLOATS);
-    recordBox = null; recordText = null; textKey = null;
+    for (const b of [flowBinds, pinnedBinds]) { b.box = null; b.text = null; b.key = null; }
   };
   let glyphBuffer = null, glyphCapacity = 0;
   let atlas = null; // { texture, width, height, version }
@@ -926,35 +933,34 @@ async function createWebGPUPresenter(canvas) {
       let slotIndex = 0;
       const nextSlot = () => recordSlot(slotIndex++);
       // Only the records whose page extent overlaps the view are drawn.
-      const top = scroll, bottom = scroll + height;
-      const visible = (r) => recordY1[r] > top && recordY0[r] < bottom;
+      const inView = (r, top, bottom) => recordY1[r] > top && recordY0[r] < bottom;
 
       // A box, from its slot.
-      const boxDraw = (r) => {
-        recordBox ??= device.createBindGroup({ layout: pipes.boxLayout, entries: [
-          { binding: 0, resource: { buffer: canvasUniform } },
+      const boxDraw = (r, binds) => {
+        binds.box ??= device.createBindGroup({ layout: pipes.boxLayout, entries: [
+          { binding: 0, resource: { buffer: binds.uniform } },
           { binding: 1, resource: { buffer: recordBuffer, size: 96 } },
         ] });
         pass.setPipeline(pipes.box);
-        pass.setBindGroup(0, recordBox, [2 * r * RECORD_STRIDE]);
+        pass.setBindGroup(0, binds.box, [2 * r * RECORD_STRIDE]);
         pass.draw(4);
       };
 
       // A run of glyph quads, one instance each, from its slot. Subpixel over opaque draws it once per channel.
-      const textRun = (first, n, slot) => {
+      const textRun = (first, n, slot, binds) => {
         if (!n || !glyphs || !atlasTexture) return;
-        if (!recordText || textKey[0] !== glyphs || textKey[1] !== atlasTexture) {
-          recordText = device.createBindGroup({ layout: pipes.textLayout, entries: [
+        if (!binds.text || binds.key[0] !== glyphs || binds.key[1] !== atlasTexture) {
+          binds.text = device.createBindGroup({ layout: pipes.textLayout, entries: [
             { binding: 0, resource: { buffer: recordBuffer, size: 32 } },
             { binding: 1, resource: { buffer: glyphs } },
             { binding: 2, resource: atlasTexture.createView() },
-            { binding: 3, resource: { buffer: canvasUniform } },
+            { binding: 3, resource: { buffer: binds.uniform } },
           ] });
-          textKey = [glyphs, atlasTexture];
+          binds.key = [glyphs, atlasTexture];
         }
         for (const channel of mode === 1 ? [0, 1, 2] : [0]) {
           pass.setPipeline(mode === 1 ? pipes.channels[channel] : pipes.text);
-          pass.setBindGroup(0, recordText, [slot * RECORD_STRIDE]);
+          pass.setBindGroup(0, binds.text, [slot * RECORD_STRIDE]);
           pass.draw(4, n, 0, first);
         }
       };
@@ -988,17 +994,30 @@ async function createWebGPUPresenter(canvas) {
         pass.draw(4);
       };
 
-      for (let r = 0; r < count; r++) {
+      // The flow comes first, in paint order, then the pinned shadows and images, then the pinned boxes and text on top.
+      const pinnedStart = wasm.pincel_web_gpu_pinned_start();
+      const flowEnd = Math.min(count, pinnedStart);
+      for (let r = 0; r < flowEnd; r++) {
         const o = r * GPU_RECORD, kind = U[o];
-        if (kind === 3 || !visible(r)) continue;
-        if (kind === 0) boxDraw(r);
+        if (kind === 3 || !inView(r, scroll, scroll + height)) continue;
+        if (kind === 0) boxDraw(r, flowBinds);
         else if (kind === 1) {
           // The shadow first, then the text, as the CPU paints them.
-          textRun(U[o + 6], U[o + 7], 2 * r);
-          textRun(U[o + 8], U[o + 9], 2 * r + 1);
+          textRun(U[o + 6], U[o + 7], 2 * r, flowBinds);
+          textRun(U[o + 8], U[o + 9], 2 * r + 1, flowBinds);
         } else if (kind === 2) imageDraw(o);
       }
-      drawPinned(wasm, pass, width, height);
+      drawPinned(wasm, pass, width, height, false);
+      upload('record', 16, () => device.queue.writeBuffer(canvasUniformPinned, 0, new Float32Array([width, height, 0, mode])));
+      for (let r = pinnedStart; r < count; r++) {
+        const o = r * GPU_RECORD, kind = U[o];
+        if (kind === 3 || !inView(r, 0, height)) continue;
+        if (kind === 0) boxDraw(r, pinnedBinds);
+        else if (kind === 1) {
+          textRun(U[o + 6], U[o + 7], 2 * r, pinnedBinds);
+          textRun(U[o + 8], U[o + 9], 2 * r + 1, pinnedBinds);
+        }
+      }
       pass.end();
       if (stamps && readback.mapState === "unmapped") {
         encoder.resolveQuerySet(stamps, 0, 2, resolve, 0);

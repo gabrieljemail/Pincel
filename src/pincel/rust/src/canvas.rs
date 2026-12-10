@@ -99,6 +99,9 @@ pub struct GpuRecords {
     pub text_mode: u32,
     /// How many records there are.
     pub records: usize,
+    /// The first record of the pinned commands (boxes and text): they are drawn after the page's, without its scroll.
+    /// Pinned images and shadows are drawn by the host (see `drawPinned`), so they have no records.
+    pub pinned_start: usize,
 }
 
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
@@ -257,6 +260,10 @@ pub struct Canvas {
     gpu_gen: u32,
     /// How many of the command frame's commands are in the flow (the rest are pinned).
     flow_count: usize,
+    /// How many glyph quads belong to flow commands (the pinned ones come after, and do not scroll).
+    flow_glyphs: usize,
+    /// The command-frame indices of the box layers that pinned shadows were expanded into (drawn by the shadow pass).
+    pinned_shadow_layers: Vec<usize>,
     /// The records of the last [`Canvas::gpu_records`].
     gpu: GpuRecords,
     /// The tiles the viewport shows at the last draw (empty when tiling doesn't apply).
@@ -375,6 +382,8 @@ impl Canvas {
             gpu_active: false,
             gpu_gen: 0,
             flow_count: 0,
+            flow_glyphs: 0,
+            pinned_shadow_layers: Vec::new(),
             gpu: GpuRecords::default(),
             visible: 0..0,
             laid_out_width: 0,
@@ -708,18 +717,23 @@ impl Canvas {
         let view_height = cull.then_some(self.height as i32);
         self.ffi_cmds.clear();
         self.ffi_glyphs.clear();
+        self.pinned_shadow_layers.clear();
         let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
         let flow_len = cmds.len();
         let mut flow_end = None;
         for (index, (command, dy)) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))).enumerate() {
             if index == flow_len && flow_end.is_none() {
                 flow_end = Some(self.ffi_cmds.len());
+                self.flow_glyphs = self.ffi_glyphs.len();
             }
             // The C ABI draws boxes only, so a shadow goes out as its stack of boxes (see `layout::shadow_layers`).
             if let DrawCmd::Shadow { rect, shadow, radii, clip } = command {
                 let rect = Rect { y: rect.y + dy, ..*rect };
                 let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
                 for layer in crate::layout::shadow_layers(shadow, rect, *radii, clip) {
+                    if index >= flow_len {
+                        self.pinned_shadow_layers.push(self.ffi_cmds.len());
+                    }
                     self.ffi_cmds.push(DrawCmdFfi::from_command(&layer, 0));
                 }
                 continue;
@@ -746,6 +760,9 @@ impl Canvas {
             self.ffi_cmds.push(ffi);
         }
         self.flow_count = flow_end.unwrap_or(self.ffi_cmds.len());
+        if flow_end.is_none() {
+            self.flow_glyphs = self.ffi_glyphs.len();
+        }
         self.ffi_atlas = self.font_atlas_snapshot();
     }
 
@@ -769,17 +786,23 @@ impl Canvas {
             2
         };
         let background = self.background;
-        let (words, quads, images, atlas) = {
+        let (words, quads, images, atlas, pinned_start) = {
             self.build_command_frame(false);
             let scroll = self.paint_scroll();
             let (cmds, glyphs, atlas) = (&self.ffi_cmds[..], &self.ffi_glyphs[..], self.ffi_atlas);
             let flow = &cmds[..self.flow_count.min(cmds.len())];
+            let pinned = &cmds[flow.len()..];
+            let flow_glyphs = self.flow_glyphs;
+            let pinned_shadows = &self.pinned_shadow_layers;
             let mut words: Vec<u32> = Vec::new();
             let mut images: Vec<u32> = Vec::new();
             let mut quads: Vec<u32> = Vec::with_capacity(glyphs.len() * GPU_QUAD);
-            for q in glyphs {
-                quads.extend([q.x as u32, (q.y + scroll) as u32, q.w as u32, q.h as u32, q.atlas_x, q.atlas_y, q.flags, 0]);
+            // Flow glyphs are in page coordinates; pinned ones are in place (they do not scroll).
+            for (i, q) in glyphs.iter().enumerate() {
+                let y = if i < flow_glyphs { q.y + scroll } else { q.y };
+                quads.extend([q.x as u32, y as u32, q.w as u32, q.h as u32, q.atlas_x, q.atlas_y, q.flags, 0]);
             }
+            let emitted = std::cell::Cell::new(0usize);
             let mut push = |kind: u32, has_clip: bool, clip: Rect, body: &[u32]| {
                 let mut r = [0u32; GPU_RECORD];
                 r[0] = kind;
@@ -787,14 +810,9 @@ impl Canvas {
                 r[2..6].copy_from_slice(&[clip.x as u32, clip.y as u32, clip.w as u32, clip.h as u32]);
                 r[6..6 + body.len()].copy_from_slice(body);
                 words.extend_from_slice(&r);
+                emitted.set(emitted.get() + 1);
             };
             let color = |c: crate::style::Color| [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a].map(f32::to_bits);
-            // Page coordinates: the scroll of this draw is added back to every y.
-            let page = move |r: Rect| Rect { y: r.y + scroll, ..r };
-            let rect = |r: Rect| {
-                let r = page(r);
-                [r.x as u32, r.y as u32, r.w as u32, r.h as u32]
-            };
             let seen = |bounds: Rect| bounds.w > 0 && bounds.h > 0;
             // The page's background is the first record (kind 3): the loader clears the target to its colour.
             if background.a > 0.0 {
@@ -805,12 +823,28 @@ impl Canvas {
                     .collect();
                 push(3, false, NO_CLIP, &body);
             }
-            for cmd in flow {
-                let has_clip_and_clip = |clip: Option<Rect>| match clip {
-                    Some(c) => (true, page(c)),
-                    None => (false, NO_CLIP),
+            let mut pinned_start = 0;
+            // The flow, in page coordinates (the scroll of this draw is added back to every y), then the pinned commands in
+            // place. A pinned shadow is drawn by the shadow pass, and a pinned image by the image pass, so neither has records.
+            for (is_pinned, part) in [(false, flow), (true, pinned)] {
+                if is_pinned {
+                    pinned_start = emitted.get();
+                }
+                let offset = if is_pinned { 0 } else { scroll };
+                let page = move |r: Rect| Rect { y: r.y + offset, ..r };
+                let rect = |r: Rect| {
+                    let r = page(r);
+                    [r.x as u32, r.y as u32, r.w as u32, r.h as u32]
                 };
-                match cmd.kind {
+                for (i, cmd) in part.iter().enumerate() {
+                    if is_pinned && (pinned_shadows.binary_search(&(flow.len() + i)).is_ok() || cmd.kind == 2) {
+                        continue;
+                    }
+                    let has_clip_and_clip = |clip: Option<Rect>| match clip {
+                        Some(c) => (true, page(c)),
+                        None => (false, NO_CLIP),
+                    };
+                    match cmd.kind {
                     0 => {
                         let b = unsafe { cmd.payload.box_cmd };
                         let clip = (b.has_clip != 0).then_some(b.clip);
@@ -860,9 +894,10 @@ impl Canvas {
                         push(2, has, c, &body);
                     }
                     _ => {}
+                    }
                 }
             }
-            (words, quads, images, atlas)
+            (words, quads, images, atlas, pinned_start)
         };
         if words != self.gpu.words || quads != self.gpu.quads || images != self.gpu.images {
             self.gpu_gen = self.gpu_gen.wrapping_add(1);
@@ -874,6 +909,7 @@ impl Canvas {
             images,
             atlas: Some(atlas),
             text_mode,
+            pinned_start,
         };
         &self.gpu
     }
@@ -4282,6 +4318,56 @@ mod tests {
         assert_eq!(count(&hidden), 0);
     }
 
+    /// Probe: opening a Modal with a popping dialog inside, frame by frame.
+    #[test]
+    fn probe_modal_open_layouts() {
+        let xml = r##"<Canvas>
+<Animation name="pop" duration="0.28s" easing="ease-out" fill="both"><Keyframe at="from" opacity="0" scale="0.85"/><Keyframe at="to" opacity="1" scale="1"/></Animation>
+<Stack width="300" height="200"><Modal id="dlg" background="#00000066"><Stack id="card" width="200" height="100" background="#fff" animation="pop"><Text>Discard?</Text></Stack></Modal></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c.root.find_mut("dlg").unwrap().style.visible = true;
+        let mut t = 0.0;
+        for frame in 0..40 {
+            t += 1.0 / 60.0;
+            c.set_time(t);
+            let before = c.layouts;
+            let causes_before = c.layout_causes;
+            c.draw();
+            if c.layouts != before {
+                let delta: Vec<u64> = c.layout_causes.iter().zip(causes_before.iter()).map(|(a, b)| a - b).collect();
+                eprintln!("PROBE modal frame {frame}: causes {:?}", delta);
+            }
+        }
+        eprintln!("PROBE modal total layouts={} causes={:?}", c.layouts, c.layout_causes);
+    }
+
+    /// Probe: a dialog pop-in (opacity and scale from zero) and the layouts it costs.
+    #[test]
+    fn probe_pop_in_layouts() {
+        let xml = r##"<Canvas>
+<Animation name="pop" duration="0.3s" easing="ease-out"><Keyframe at="from" opacity="0" scale="0.9"/><Keyframe at="to" opacity="1" scale="1"/></Animation>
+<Stack width="300" height="200"><Stack id="dlg" width="200" height="100" background="#fff" animation="pop"><Text>Discard?</Text></Stack></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let first = c.layouts;
+        let mut t = 0.0;
+        for _ in 0..30 {
+            t += 1.0 / 60.0;
+            c.set_time(t);
+            c.draw();
+        }
+        eprintln!("PROBE pop-in: layouts={} causes={:?}", c.layouts - first, c.layout_causes);
+    }
+
     /// Colour changes to boxes and to plain text are patched, not laid out again.
     #[test]
     fn colour_changes_need_no_layout() {
@@ -5265,10 +5351,29 @@ mod gpu_record_tests {
     }
 
     #[test]
-    fn a_pinned_part_is_not_in_the_records() {
+    fn pinned_records_come_last_and_start_at_pinned_start() {
         let mut c = gpu_canvas(r##"<Canvas><Stack id="pin" position="fixed" dock="top left" width="50" height="50" background="#0000ff"/><Text>hello</Text></Canvas>"##);
-        let kinds: Vec<u32> = c.gpu_records().words.chunks(GPU_RECORD).map(|r| r[0]).collect();
-        assert_eq!(kinds, vec![3, 1], "only the background and the flow text");
+        let g = c.gpu_records();
+        let kinds: Vec<u32> = g.words.chunks(GPU_RECORD).map(|r| r[0]).collect();
+        assert_eq!(kinds, vec![3, 1, 0], "the canvas background and flow text, then the pinned box");
+        assert_eq!(g.pinned_start, 2, "the pinned records start after the two flow ones");
+    }
+
+    #[test]
+    fn a_scroll_moves_the_flow_records_and_not_the_pinned_ones() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack width="300" height="400" background="#ff0000"><Text>hello</Text></Stack><Stack id="pin" position="fixed" dock="top left" width="50" height="50" background="#0000ff"/></Canvas>"##);
+        let before = c.gpu_records();
+        let pinned_start = before.pinned_start;
+        let pinned_before: Vec<u32> = before.words[pinned_start * GPU_RECORD..].to_vec();
+        assert!(!pinned_before.is_empty(), "the pinned box is in the records");
+        let generation = c.gpu_generation();
+        c.scroll_y = 120.0;
+        c.draw();
+        assert_eq!(c.gpu_scroll(), 120, "the scroll took");
+        let after = c.gpu_records();
+        assert_eq!(after.pinned_start, pinned_start);
+        assert_eq!(after.words[pinned_start * GPU_RECORD..], pinned_before[..], "a scroll leaves the pinned records alone");
+        assert_eq!(c.gpu_generation(), generation, "and keeps the generation");
     }
 
     #[test]
