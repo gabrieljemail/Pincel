@@ -3,7 +3,7 @@
 use crate::draw_cmd::{text_px, DrawCmd, Rect};
 use crate::element::Image;
 use crate::font::{glyph_box_origin, glyph_origin, FontKey, Fonts, LcdGlyph};
-use crate::style::{Color, Gradient, ImageFilter, TextShadow};
+use crate::style::{BoxShadow, Color, Gradient, ImageFilter, TextShadow};
 
 /// RGBA8 pixels, 4 bytes each, rows tightly packed with row 0 at the top.
 /// Colors are premultiplied by alpha, so an opaque canvas background gives opaque pixels.
@@ -113,6 +113,14 @@ impl Texture {
                         self.draw_box(rect, *background, *border, *border_color, *radii, gradient.as_ref(), clip);
                     }
                 }
+                DrawCmd::Shadow { rect, shadow, radii, clip } => {
+                    let rect = Rect { y: rect.y + dy, ..*rect };
+                    let reach = i32::from(shadow.spread).abs() + i32::from(shadow.blur) + shadow.offset_y.abs();
+                    if !off_screen(rect.y - reach, rect.h + 2 * reach) {
+                        let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
+                        self.draw_shadow(rect, *shadow, *radii, clip);
+                    }
+                }
                 DrawCmd::Text { x, y, text, font, font_size, scale, color, clip, shadow } => {
                     let y = y + dy;
                     let px = text_px(*font_size, *scale);
@@ -129,6 +137,73 @@ impl Texture {
                         let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
                         self.draw_image(rect, image, *radii, *opacity, *filter, clip);
                     }
+                }
+            }
+        }
+    }
+
+    /// A soft shadow behind `rect` (see [`DrawCmd::Shadow`]). Each pixel is set once: its coverage is the Gaussian of its
+    /// signed distance to the shadow's rounded shape, so there are no stacked layers to fill again. Pixels past the
+    /// shape's edge fade out over `blur` pixels, as a Gaussian blur of the edge would.
+    fn draw_shadow(&mut self, rect: Rect, shadow: BoxShadow, radii: [i32; 4], clip: Option<Rect>) {
+        let spread = i32::from(shadow.spread);
+        let blur = i32::from(shadow.blur);
+        let shape = Rect {
+            x: rect.x + shadow.offset_x - spread,
+            y: rect.y + shadow.offset_y - spread,
+            w: rect.w + 2 * spread,
+            h: rect.h + 2 * spread,
+        };
+        if shape.w <= 0 || shape.h <= 0 || shadow.color.a <= 0.0 {
+            return;
+        }
+        let area = Rect { x: shape.x - blur, y: shape.y - blur, w: shape.w + 2 * blur, h: shape.h + 2 * blur };
+        let Some((x0, y0, x1, y1)) = self.clip(clip.map_or(area, |c| area.intersect(c))) else { return };
+
+        let (half_w, half_h) = (shape.w as f32 / 2.0, shape.h as f32 / 2.0);
+        let (cx, cy) = (shape.x as f32 + half_w, shape.y as f32 + half_h);
+        // Corner radii as [top-left, top-right, bottom-right, bottom-left], grown or shrunk by the spread.
+        let limit = half_w.min(half_h);
+        let radii = radii.map(|r| ((r + spread).max(0) as f32).min(limit));
+        let sigma = blur as f32 / 2.0;
+        let color = shadow.color;
+        // Coverage depends only on the distance to the edge, so it is tabulated once over the blur band (±3σ, where
+        // erfc has fallen to about 0.1%) and read by linear interpolation, instead of an erfc per pixel.
+        const STEPS: usize = 96;
+        let mut table = [0.0f32; STEPS + 1];
+        let band = 3.0 * sigma;
+        for (i, t) in table.iter_mut().enumerate() {
+            let d = -band + 2.0 * band * i as f32 / STEPS as f32;
+            *t = if sigma > 0.0 { 0.5 * crate::layout::erfc(d / (sigma * std::f32::consts::SQRT_2)) } else { 0.0 };
+        }
+        let coverage_at = |distance: f32| -> f32 {
+            if sigma <= 0.0 {
+                return if distance <= 0.0 { 1.0 } else { 0.0 };
+            }
+            let f = ((distance + band) / (2.0 * band)).clamp(0.0, 1.0) * STEPS as f32;
+            let i = (f as usize).min(STEPS - 1);
+            let t = f - i as f32;
+            table[i] + (table[i + 1] - table[i]) * t
+        };
+        for y in y0..y1 {
+            let py = y as f32 + 0.5 - cy;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5 - cx;
+                let corner = match (px >= 0.0, py >= 0.0) {
+                    (false, false) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                    (false, true) => 3,
+                };
+                let r = radii[corner];
+                let qx = px.abs() - (half_w - r);
+                let qy = py.abs() - (half_h - r);
+                let outside = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt();
+                let distance = outside + qx.max(qy).min(0.0) - r;
+                let coverage = coverage_at(distance);
+                if coverage > 0.002 {
+                    let at = (y as usize * self.width as usize + x as usize) * 4;
+                    blend_color(&mut self.data[at..at + 4], color, coverage.min(1.0));
                 }
             }
         }
@@ -421,6 +496,10 @@ pub fn cmd_bounds(cmd: &DrawCmd, dy: i32, fonts: &mut Fonts) -> Rect {
     let limit = |r: Rect, clip: &Option<Rect>| clip.map_or(r, |c| r.intersect(moved(c)));
     match cmd {
         DrawCmd::Box { rect, clip, .. } => limit(moved(*rect), clip),
+        DrawCmd::Shadow { rect, shadow, clip, .. } => {
+            let reach = i32::from(shadow.spread).abs() + i32::from(shadow.blur) + shadow.offset_y.abs();
+            limit(Rect { x: rect.x - reach, y: rect.y + dy - reach, w: rect.w + 2 * reach, h: rect.h + 2 * reach }, clip)
+        }
         DrawCmd::Image { rect, clip, .. } => limit(moved(*rect), clip),
         DrawCmd::Text { x, y, text, font, font_size, scale, clip, shadow, .. } => {
             let px = text_px(*font_size, *scale);
@@ -475,6 +554,41 @@ impl RoundRect {
         let distance = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
         (0.5 - distance).clamp(0.0, 1.0)
     }
+}
+
+/// The coverage of one pixel of a box, for the two colours it draws: the border colour and the background. This is the
+/// per-pixel rule `draw_box` follows at the corners, written out so the GPU box shader (`web/box.wgsl`) can follow it
+/// too: the border is painted first, at `border` coverage, and the background over it, at `background` coverage. A test
+/// checks it against `draw_box`. Gradients and clips are not in it: the caller applies the clip, and gradients aren't
+/// drawn on the GPU yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxCoverage {
+    pub border: f32,
+    pub background: f32,
+}
+
+/// See [`BoxCoverage`]. `(x, y)` is the pixel's centre in the same space as `rect`.
+pub fn box_coverage(rect: Rect, border: [i32; 4], radii: [i32; 4], x: f32, y: f32) -> BoxCoverage {
+    // The same clamping as `draw_box`: borders fit the box, radii fit half its smaller side.
+    let [top, right, bottom, left] = border.map(|b| b.max(0));
+    let top = top.min(rect.h);
+    let bottom = bottom.min(rect.h - top);
+    let left = left.min(rect.w);
+    let right = right.min(rect.w - left);
+    let widest = top.max(right).max(bottom).max(left);
+    // The radii are fitted to the box before the inner radii are taken from them, as in `draw_box`.
+    let half = rect.w.min(rect.h) / 2;
+    let radii = radii.map(|r| r.clamp(0, half));
+    let outer = RoundRect::new(rect, radii);
+    let inner_rect = Rect { x: rect.x + left, y: rect.y + top, w: rect.w - left - right, h: rect.h - top - bottom };
+    let inside = if inner_rect.w > 0 && inner_rect.h > 0 {
+        RoundRect::new(inner_rect, radii.map(|r| (r - widest).max(0))).coverage(x, y)
+    } else {
+        0.0
+    };
+    let outside = outer.coverage(x, y);
+    let inside = inside.min(outside);
+    BoxCoverage { border: outside - inside, background: inside }
 }
 
 /// One texel as premultiplied `[r, g, b, a]`, each 0.0 to 255.0. Coordinates are clamped to the image.
@@ -625,6 +739,43 @@ mod tests {
         let mut t = white(1, 1);
         t.fill_rect(Rect { x: 0, y: 0, w: 1, h: 1 }, Color { r: 0, g: 0, b: 0, a: 0.5 });
         assert_eq!(pixel(&t, 0, 0), [128, 128, 128, 255]);
+    }
+
+    /// Draws a box, then checks every pixel of it against `box_coverage` composited over white, which is the rule the GPU
+    /// box shader follows. Uniform, asymmetric and per-corner cases.
+    #[test]
+    fn box_coverage_matches_what_draw_box_paints() {
+        let cases = [
+            (Rect { x: 4, y: 4, w: 32, h: 32 }, [0; 4], [10; 4]),
+            (Rect { x: 4, y: 4, w: 32, h: 32 }, [3; 4], [10; 4]),
+            (Rect { x: 3, y: 5, w: 34, h: 28 }, [2, 4, 6, 1], [8, 4, 12, 0]),
+            (Rect { x: 2, y: 2, w: 36, h: 30 }, [5, 1, 2, 7], [16, 3, 9, 20]),
+            (Rect { x: 4, y: 4, w: 9, h: 12 }, [1, 1, 1, 1], [40, 40, 40, 40]),
+        ];
+        for (rect, border, radii) in cases {
+            let mut t = white(40, 40);
+            run(&mut t, &[DrawCmd::Box { rect, background: RED, border, border_color: BLUE, radii, gradient: None, clip: None }]);
+            for y in 0..40 {
+                for x in 0..40 {
+                    let c = box_coverage(rect, border, radii, x as f32 + 0.5, y as f32 + 0.5);
+                    // Over white: the border colour first, then the background, as the CPU does.
+                    // Blue (0, 0, 255) over white, then red (255, 0, 0) over that.
+                    let after_border = [255.0 * (1.0 - c.border), 255.0 * (1.0 - c.border), 255.0];
+                    let expected = [
+                        255.0 * c.background + after_border[0] * (1.0 - c.background),
+                        after_border[1] * (1.0 - c.background),
+                        after_border[2] * (1.0 - c.background),
+                    ];
+                    let got = pixel(&t, x, y);
+                    for ch in 0..3 {
+                        assert!(
+                            (f32::from(got[ch]) - expected[ch]).abs() <= 2.0,
+                            "box {rect:?} border {border:?} radii {radii:?} at ({x},{y}) channel {ch}: draw_box {got:?}, reference {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn rounded(rect: Rect, radius: i32, border: i32) -> DrawCmd {
@@ -842,6 +993,56 @@ mod tests {
         let mut dst = [255, 255, 255, 255];
         blend_lcd(&mut dst, Color { r: 0, g: 0, b: 0, a: 1.0 }, [1.0, 0.5, 0.0]);
         assert_eq!(dst, [0, 128, 255, 255]);
+    }
+
+    #[test]
+    fn the_shadow_table_matches_the_exact_gaussian_edge() {
+        // The table is linear in between its steps; over the blur band it must stay within 1% of the exact erfc.
+        let sigma = 4.0f32;
+        let band = 3.0 * sigma;
+        let exact = |d: f32| 0.5 * crate::layout::erfc(d / (sigma * std::f32::consts::SQRT_2));
+        const STEPS: usize = 96;
+        let mut table = [0.0f32; STEPS + 1];
+        for (i, t) in table.iter_mut().enumerate() {
+            *t = exact(-band + 2.0 * band * i as f32 / STEPS as f32);
+        }
+        let mut worst = 0.0f32;
+        for k in 0..=400 {
+            let d = -band + 2.0 * band * k as f32 / 400.0;
+            let f = ((d + band) / (2.0 * band)).clamp(0.0, 1.0) * STEPS as f32;
+            let i = (f as usize).min(STEPS - 1);
+            let t = f - i as f32;
+            let approx = table[i] + (table[i + 1] - table[i]) * t;
+            worst = worst.max((approx - exact(d)).abs());
+        }
+        assert!(worst < 0.01, "worst table error {worst}");
+    }
+
+    #[test]
+    fn a_shadow_is_one_pass_with_a_gaussian_edge() {
+        // A black shadow with blur 12 over a 40x40 card at (20, 20), no offset: at the card's own edge it is half
+        // its opacity (the Gaussian's midpoint), well inside it is full, and far out it is gone.
+        let shadow = BoxShadow { offset_x: 0, offset_y: 0, blur: 12, spread: 0, color: Color { r: 0, g: 0, b: 0, a: 1.0 } };
+        let cmd = DrawCmd::Shadow { rect: Rect { x: 20, y: 20, w: 40, h: 40 }, shadow, radii: [0; 4], clip: None };
+        let mut t = white(100, 100);
+        run(&mut t, &[cmd]);
+
+        let inside = pixel(&t, 40, 40)[0];
+        let at_edge = pixel(&t, 19, 40)[0];
+        let far = pixel(&t, 2, 40)[0];
+        assert!(inside < 10, "the card's area is covered: {inside}");
+        assert!((110..=150).contains(&at_edge), "half the shadow at the edge (about 128): {at_edge}");
+        assert_eq!(far, 255, "nothing past the blur's reach");
+    }
+
+    #[test]
+    fn a_shadow_follows_its_rounded_corners() {
+        let shadow = BoxShadow { offset_x: 0, offset_y: 0, blur: 0, spread: 0, color: Color { r: 0, g: 0, b: 0, a: 1.0 } };
+        let cmd = DrawCmd::Shadow { rect: Rect { x: 0, y: 0, w: 40, h: 40 }, shadow, radii: [20; 4], clip: None };
+        let mut t = white(40, 40);
+        run(&mut t, &[cmd]);
+        assert_eq!(pixel(&t, 0, 0), WHITE, "the corner is cut away");
+        assert_eq!(pixel(&t, 20, 20)[0], 0, "the middle is filled");
     }
 
     fn ink_columns(t: &Texture) -> Vec<u32> {

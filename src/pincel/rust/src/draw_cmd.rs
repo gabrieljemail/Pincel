@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::element::Image;
 use crate::font::FontKey;
-use crate::style::{Color, Gradient, ImageFilter, TextShadow};
+use crate::style::{BoxShadow, Color, Gradient, ImageFilter, TextShadow};
 
 pub const DRAW_CMD_BOX: u32 = 0;
 pub const DRAW_CMD_TEXT: u32 = 1;
@@ -50,6 +50,14 @@ pub enum DrawCmd {
         /// Fills the box in place of `background` (which is ignored) when set.
         gradient: Option<Gradient>,
         /// If set, nothing is drawn outside this rect, such as the box of a scrolling container the element is in.
+        clip: Option<Rect>,
+    },
+    /// A soft shadow behind the box `rect`, with corner radii `radii`, drawn as one pass over its area (an analytic
+    /// Gaussian edge) instead of as stacked boxes. `shadow` carries the offset, blur, spread and colour; `clip` is as for `Box`.
+    Shadow {
+        rect: Rect,
+        shadow: BoxShadow,
+        radii: [i32; 4],
         clip: Option<Rect>,
     },
     /// One line of text. `(x, y)` is the top-left of the line's box, whose height is the font's line height.
@@ -290,6 +298,15 @@ impl DrawCmd {
                 *radii = radii.map(|r| scale_len(r, k));
                 clip_of(clip);
             }
+            DrawCmd::Shadow { rect, shadow, radii, clip } => {
+                *rect = about(*rect);
+                shadow.offset_x = scale_stroke(shadow.offset_x, k);
+                shadow.offset_y = scale_stroke(shadow.offset_y, k);
+                shadow.blur = scale_len(i32::from(shadow.blur), k).max(0) as u16;
+                shadow.spread = scale_len(i32::from(shadow.spread), k).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+                *radii = radii.map(|r| scale_len(r, k));
+                clip_of(clip);
+            }
             DrawCmd::Text { x, y, scale, clip, shadow, .. } => {
                 (*x, *y) = (edge(*x, cx), edge(*y, cy));
                 *scale *= k;
@@ -325,6 +342,18 @@ impl DrawCmd {
                 gradient: *gradient,
                 clip: clip(c),
             },
+            DrawCmd::Shadow { rect, shadow, radii, clip: c } => DrawCmd::Shadow {
+                rect: scale_rect(*rect, scale),
+                shadow: BoxShadow {
+                    offset_x: scale_stroke(shadow.offset_x, scale),
+                    offset_y: scale_stroke(shadow.offset_y, scale),
+                    blur: scale_len(i32::from(shadow.blur), scale).max(0) as u16,
+                    spread: scale_len(i32::from(shadow.spread), scale).clamp(i16::MIN.into(), i16::MAX.into()) as i16,
+                    color: shadow.color,
+                },
+                radii: radii.map(|r| scale_len(r, scale)),
+                clip: clip(c),
+            },
             DrawCmd::Text { x, y, text, font, font_size, scale: own, color, clip: c, shadow } => DrawCmd::Text {
                 x: scale_len(*x, scale),
                 y: scale_len(*y, scale),
@@ -358,7 +387,13 @@ fn clip_fields(clip: Option<Rect>, dy: i32) -> (u8, Rect) {
 
 impl DrawCmdFfi {
     pub fn from_command(command: &DrawCmd, dy: i32) -> DrawCmdFfi {
+        // A shadow is expanded into boxes by the canvas, which owns the list (see `Canvas::draw_command_frame`). If one
+        // gets here anyway, an empty box stands in for it, so nothing is drawn and nothing panics.
         let (kind, payload) = match command {
+            DrawCmd::Shadow { .. } => {
+                let empty = DrawCmd::Box { rect: Rect { x: 0, y: 0, w: 0, h: 0 }, background: Color::TRANSPARENT, border: [0; 4], border_color: Color::TRANSPARENT, radii: [0; 4], gradient: None, clip: None };
+                return DrawCmdFfi::from_command(&empty, dy);
+            }
             DrawCmd::Box { rect, background, border, border_color, radii, gradient, clip } => {
                 let (has_clip, clip) = clip_fields(*clip, dy);
                 let (has_gradient, from, to, angle) = gradient.map_or((0, Color::TRANSPARENT, Color::TRANSPARENT, 0.0), |g| (1, g.from, g.to, g.angle));

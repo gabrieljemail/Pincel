@@ -11,7 +11,7 @@ use crate::layout::{layout, outer_size, View};
 use crate::markup::{self, Diagnostic, LoadError, Page};
 use crate::raster::{cmd_bounds, Texture};
 use crate::registry;
-use crate::style::{Color, Cursor, Overflow, PointerEvents, Position, TextShadow, TextStyle};
+use crate::style::{BoxShadow, Color, Cursor, Overflow, PointerEvents, Position, TextShadow, TextStyle};
 
 /// The mouse buttons that are tracked, in the order of `press_targets`.
 const BUTTONS: [u8; 3] = [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE];
@@ -38,6 +38,8 @@ struct FixedKey {
     height: u32,
     fonts: u64,
     subpixel: bool,
+    shadow_pass: bool,
+    image_pass: bool,
 }
 
 /// Why a full layout ran: the first one, a new size or scale, an element animating its layout (position, size or a
@@ -52,6 +54,51 @@ struct TileKey {
     height: u32,
     background: Color,
     fonts: u64,
+    gpu: bool,
+}
+
+/// Words in one GPU record (see [`Canvas::gpu_records`]). The browser loader reads these offsets, so change them together:
+///
+/// | word | box (kind 0)            | text (kind 1)                  | image (kind 2)                   |
+/// |------|-------------------------|--------------------------------|----------------------------------|
+/// | 0    | 0                       | 1                              | 2                                |
+/// | 1    | has clip                | has clip                       | has clip                         |
+/// | 2-5  | clip x, y, w, h (i32)   | clip x, y, w, h (i32)          | clip x, y, w, h (i32)            |
+/// | 6-9  | rect x, y, w, h (i32)   | shadow glyph start, count, glyph start, count | rect x, y, w, h (i32) |
+/// | 10-13| background (f32 rgba)   | colour (f32 rgba)              | radii tl, tr, br, bl (u32)       |
+/// | 14-17| border colour (f32 rgba)| shadow colour (f32 rgba)       | opacity (f32), filter, image index |
+/// | 18-21| border top, right, bottom, left (u32) | -                | -                                |
+/// | 22-25| radii tl, tr, br, bl (u32) | -                           | -                                |
+///
+/// Kind 3 is the page's background, first when there is one: its colour is at words 10-13 and it draws nothing, since the
+/// loader clears the target to it. Rects, clips and glyph quads are in page coordinates: the target shows the page from
+/// [`Canvas::gpu_scroll`] down, so a scroll changes no record. A record with no clip has the clip [`NO_CLIP`].
+///
+/// Colours are straight (not premultiplied), 0 to 1, and each channel is `byte / 255` except alpha.
+pub const GPU_RECORD: usize = 32;
+/// The clip of a record with none: far bigger than any page, so it never clips and never depends on the scroll.
+const NO_CLIP: Rect = Rect { x: -1_000_000, y: -1_000_000, w: 2_000_000, h: 2_000_000 };
+/// Words in one glyph quad: x, y, w, h, the atlas x and y, the flags, and a spare.
+pub const GPU_QUAD: usize = 8;
+/// Words in one image: the pixels' address in wasm memory, their length, the id's two words, width and height.
+pub const GPU_IMAGE: usize = 6;
+
+/// The flat lists a GPU path draws from. See [`Canvas::gpu_records`].
+#[derive(Default)]
+pub struct GpuRecords {
+    /// `records` records of [`GPU_RECORD`] words, in paint order.
+    pub words: Vec<u32>,
+    /// The glyph quads of every text command (the records' glyph ranges index them), [`GPU_QUAD`] words each.
+    pub quads: Vec<u32>,
+    /// The images the records refer to, [`GPU_IMAGE`] words each.
+    pub images: Vec<u32>,
+    /// The glyph atlas the quads point into.
+    pub atlas: Option<DrawCmdFontAtlas>,
+    /// 0 for grayscale text, 1 for subpixel over an opaque background (three passes), 2 for subpixel averaged over a
+    /// translucent one.
+    pub text_mode: u32,
+    /// How many records there are.
+    pub records: usize,
 }
 
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
@@ -152,12 +199,32 @@ pub struct Canvas {
     tile_key: Option<TileKey>,
     /// The drawing commands the tiles were drawn from. A change to them drops only the tiles the changed commands reach.
     tile_cmds: Vec<DrawCmd>,
+    /// Which commands the tiles leave out, because the host draws them over the tiles (in-flow images, with the image pass
+    /// on). Computed with `tile_cmds`, and any change to it redraws the tiles it reaches.
+    tile_skip: Vec<bool>,
+    /// The in-flow images the host draws over the tiles, at the scroll of the last draw: 16 floats, 4 info values and
+    /// the pixels, like the pinned image pass.
+    content_floats: Vec<f32>,
+    content_info: Vec<u32>,
+    content_refs: Vec<std::sync::Arc<crate::element::Image>>,
     /// The pinned parts, drawn over the tiles on a transparent picture of their own. They don't scroll, so a scroll
     /// never draws them again; they are drawn again only when they or the canvas's size, fonts or subpixel setting change.
     fixed_tex: Texture,
     fixed_painted: Vec<DrawCmd>,
     fixed_key: Option<FixedKey>,
     fixed_gen: u64,
+    /// Whether the host draws the fixed shadows itself (see [`Canvas::shadow_pass_list`]), so they are left out of the
+    /// pinned picture.
+    shadow_pass: bool,
+    /// The shadow pass's list, rebuilt by [`Canvas::shadow_pass_list`].
+    shadow_floats: Vec<f32>,
+    /// Whether the host draws the pinned images itself (see `image_pass_list`).
+    image_pass: bool,
+    /// The image pass's list, rebuilt by `image_pass_list`: 16 floats an image, 4 info values an image, and the images
+    /// themselves, which keep their pixels alive until the next rebuild.
+    image_floats: Vec<f32>,
+    image_info: Vec<u32>,
+    image_refs: Vec<std::sync::Arc<crate::element::Image>>,
     /// The faded elements of the last layout, and the fraction of each command's alpha that its fades account for, so an
     /// opacity change can be applied without laying out again.
     fades: Vec<crate::layout::Fade>,
@@ -177,6 +244,17 @@ pub struct Canvas {
     /// When set, the host composites the tiles itself: `draw` then renders only the tiles on screen, and not the whole
     /// page. The texture is then not the picture; see [`Canvas::visible`].
     pub tiled: bool,
+    /// When set, a host with a GPU draws the page itself from [`Canvas::gpu_records`] instead of from tiles. Pages with
+    /// a gradient box are still drawn as tiles, since the GPU path doesn't draw gradients yet.
+    pub gpu_content: bool,
+    /// Whether the GPU path is in use for the last draw (see `gpu_content`).
+    gpu_active: bool,
+    /// Counts the changes to the GPU records (see [`Canvas::gpu_generation`]).
+    gpu_gen: u32,
+    /// How many of the command frame's commands are in the flow (the rest are pinned).
+    flow_count: usize,
+    /// The records of the last [`Canvas::gpu_records`].
+    gpu: GpuRecords,
     /// The tiles the viewport shows at the last draw (empty when tiling doesn't apply).
     visible: std::ops::Range<u32>,
     laid_out_width: u32,
@@ -263,10 +341,20 @@ impl Canvas {
             laid_out_revision: None,
             tile_key: None,
             tile_cmds: Vec::new(),
+            tile_skip: Vec::new(),
+            content_floats: Vec::new(),
+            content_info: Vec::new(),
+            content_refs: Vec::new(),
             fixed_tex: Texture { width: 0, height: 0, data: Vec::new(), scissor: None },
             fixed_painted: Vec::new(),
             fixed_key: None,
             fixed_gen: 0,
+            shadow_pass: false,
+            shadow_floats: Vec::new(),
+            image_pass: false,
+            image_floats: Vec::new(),
+            image_info: Vec::new(),
+            image_refs: Vec::new(),
             fades: Vec::new(),
             out_factors: Vec::new(),
             fixed_factors: Vec::new(),
@@ -277,6 +365,11 @@ impl Canvas {
             layout_causes: [0; 5],
             tile_gen: Vec::new(),
             tiled: false,
+            gpu_content: false,
+            gpu_active: false,
+            gpu_gen: 0,
+            flow_count: 0,
+            gpu: GpuRecords::default(),
             visible: 0..0,
             laid_out_width: 0,
             laid_out_height: 0,
@@ -597,13 +690,34 @@ impl Canvas {
     /// The command frame: commands, their glyph quads, and the atlas those quads point into. All borrowed data is
     /// valid until the next draw or command draw.
     pub fn draw_command_frame(&mut self) -> (&[DrawCmdFfi], &[DrawCmdGlyphQuad], DrawCmdFontAtlas) {
+        self.build_command_frame(true);
+        (&self.ffi_cmds, &self.ffi_glyphs, self.ffi_atlas)
+    }
+
+    /// Fills the command frame (see [`Canvas::draw_command_frame`]) without borrowing it.
+    /// `cull` drops the text outside the view. The GPU records are in page coordinates, so they are built without it.
+    fn build_command_frame(&mut self, cull: bool) {
         self.prepare_draw();
         let scroll = self.paint_scroll();
-        let view_height = self.height as i32;
+        let view_height = cull.then_some(self.height as i32);
         self.ffi_cmds.clear();
         self.ffi_glyphs.clear();
         let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
-        for (command, dy) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))) {
+        let flow_len = cmds.len();
+        let mut flow_end = None;
+        for (index, (command, dy)) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))).enumerate() {
+            if index == flow_len && flow_end.is_none() {
+                flow_end = Some(self.ffi_cmds.len());
+            }
+            // The C ABI draws boxes only, so a shadow goes out as its stack of boxes (see `layout::shadow_layers`).
+            if let DrawCmd::Shadow { rect, shadow, radii, clip } = command {
+                let rect = Rect { y: rect.y + dy, ..*rect };
+                let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
+                for layer in crate::layout::shadow_layers(shadow, rect, *radii, clip) {
+                    self.ffi_cmds.push(DrawCmdFfi::from_command(&layer, 0));
+                }
+                continue;
+            }
             let mut ffi = DrawCmdFfi::from_command(command, dy);
             if let DrawCmd::Text { x, y, text, font, font_size, scale, shadow, .. } = command {
                 let (shadow_start, shadow_count, glyph_start, glyph_count) = text_glyph_ranges(
@@ -625,8 +739,137 @@ impl Canvas {
             }
             self.ffi_cmds.push(ffi);
         }
+        self.flow_count = flow_end.unwrap_or(self.ffi_cmds.len());
         self.ffi_atlas = self.font_atlas_snapshot();
-        (&self.ffi_cmds, &self.ffi_glyphs, self.ffi_atlas)
+    }
+
+    /// The flat records a GPU draws the page from, for the last command frame (see [`Canvas::gpu_records`]).
+    pub fn gpu_store(&self) -> &GpuRecords {
+        &self.gpu
+    }
+
+    /// Rebuilds the GPU records from the command frame: the page's background, then each flow command that can be seen
+    /// (boxes, text, images), in paint order, at the scroll of the draw. Each record is [`GPU_RECORD`] words; the words
+    /// are `u32`, floats as their bits. The glyph quads and the images are in their own lists, and the records index them.
+    /// Pinned commands are not in it: the host draws those as it always does. Valid until the next call.
+    pub fn gpu_records(&mut self) -> &GpuRecords {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let viewport = Rect { x: 0, y: 0, w, h };
+        let text_mode = if !self.subpixel_text {
+            0
+        } else if self.background.a >= 1.0 {
+            1
+        } else {
+            2
+        };
+        let background = self.background;
+        let (words, quads, images, atlas) = {
+            self.build_command_frame(false);
+            let scroll = self.paint_scroll();
+            let (cmds, glyphs, atlas) = (&self.ffi_cmds[..], &self.ffi_glyphs[..], self.ffi_atlas);
+            let flow = &cmds[..self.flow_count.min(cmds.len())];
+            let mut words: Vec<u32> = Vec::new();
+            let mut images: Vec<u32> = Vec::new();
+            let mut quads: Vec<u32> = Vec::with_capacity(glyphs.len() * GPU_QUAD);
+            for q in glyphs {
+                quads.extend([q.x as u32, (q.y + scroll) as u32, q.w as u32, q.h as u32, q.atlas_x, q.atlas_y, q.flags, 0]);
+            }
+            let mut push = |kind: u32, has_clip: bool, clip: Rect, body: &[u32]| {
+                let mut r = [0u32; GPU_RECORD];
+                r[0] = kind;
+                r[1] = u32::from(has_clip);
+                r[2..6].copy_from_slice(&[clip.x as u32, clip.y as u32, clip.w as u32, clip.h as u32]);
+                r[6..6 + body.len()].copy_from_slice(body);
+                words.extend_from_slice(&r);
+            };
+            let color = |c: crate::style::Color| [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a].map(f32::to_bits);
+            // Page coordinates: the scroll of this draw is added back to every y.
+            let page = move |r: Rect| Rect { y: r.y + scroll, ..r };
+            let rect = |r: Rect| {
+                let r = page(r);
+                [r.x as u32, r.y as u32, r.w as u32, r.h as u32]
+            };
+            let seen = |bounds: Rect| bounds.w > 0 && bounds.h > 0;
+            // The page's background is the first record (kind 3): the loader clears the target to its colour.
+            if background.a > 0.0 {
+                let body: Vec<u32> = [viewport.x as u32, viewport.y as u32, viewport.w as u32, viewport.h as u32]
+                    .into_iter()
+                    .chain(color(background))
+                    .chain([0; 12])
+                    .collect();
+                push(3, false, NO_CLIP, &body);
+            }
+            for cmd in flow {
+                let has_clip_and_clip = |clip: Option<Rect>| match clip {
+                    Some(c) => (true, page(c)),
+                    None => (false, NO_CLIP),
+                };
+                match cmd.kind {
+                    0 => {
+                        let b = unsafe { cmd.payload.box_cmd };
+                        let clip = (b.has_clip != 0).then_some(b.clip);
+                        let bounds = clip.map_or(Rect { x: b.rect.x, y: b.rect.y, w: b.rect.w, h: b.rect.h }, |c| b.rect.intersect(c));
+                        if !seen(bounds) || b.has_gradient != 0 {
+                            continue;
+                        }
+                        let body: Vec<u32> = rect(b.rect)
+                            .into_iter()
+                            .chain(color(b.background))
+                            .chain(color(b.border_color))
+                            .chain(b.border.map(|v| v as u32))
+                            .chain(b.radii.map(|v| v as u32))
+                            .collect();
+                        let (has, c) = has_clip_and_clip(clip);
+                        push(0, has, c, &body);
+                    }
+                    1 => {
+                        let t = unsafe { cmd.payload.text_cmd };
+                        if t.glyph_count == 0 && t.shadow_glyph_count == 0 {
+                            continue;
+                        }
+                        let clip = (t.has_clip != 0).then_some(t.clip);
+                        let body: Vec<u32> = [t.shadow_glyph_start as u32, t.shadow_glyph_count as u32, t.glyph_start as u32, t.glyph_count as u32]
+                            .into_iter()
+                            .chain(color(t.color))
+                            .chain(color(t.shadow.color))
+                            .collect();
+                        let (has, c) = has_clip_and_clip(clip);
+                        push(1, has, c, &body);
+                    }
+                    2 => {
+                        let im = unsafe { cmd.payload.image_cmd };
+                        let clip = (im.has_clip != 0).then_some(im.clip);
+                        let bounds = clip.map_or(im.rect, |c| im.rect.intersect(c));
+                        if !seen(bounds) {
+                            continue;
+                        }
+                        let index = (images.len() / GPU_IMAGE) as u32;
+                        images.extend([im.image_data as usize as u32, im.image_len as u32, im.image_id as u32, (im.image_id >> 32) as u32, im.image_width, im.image_height]);
+                        let body: Vec<u32> = rect(im.rect)
+                            .into_iter()
+                            .chain(im.radii.map(|v| v as u32))
+                            .chain([im.opacity.to_bits(), u32::from(im.filter), index])
+                            .collect();
+                        let (has, c) = has_clip_and_clip(clip);
+                        push(2, has, c, &body);
+                    }
+                    _ => {}
+                }
+            }
+            (words, quads, images, atlas)
+        };
+        if words != self.gpu.words || quads != self.gpu.quads || images != self.gpu.images {
+            self.gpu_gen = self.gpu_gen.wrapping_add(1);
+        }
+        self.gpu = GpuRecords {
+            records: words.len() / GPU_RECORD,
+            words,
+            quads,
+            images,
+            atlas: Some(atlas),
+            text_mode,
+        };
+        &self.gpu
     }
 
     /// The atlas as the command frame sees it, and clears the dirty region it reports.
@@ -659,22 +902,29 @@ impl Canvas {
         // Drawn from whichever list the canvas draws from: at a scale other than 1 that is the physical one, and the
         // scroll and content are in physical pixels too.
         let cmds = if self.uses_scaled { &self.scaled_cmds } else { &self.cmds };
+        let gpu = self.gpu_content && !cmds.iter().any(|c| matches!(c, DrawCmd::Box { gradient: Some(_), .. }));
+        self.gpu_active = gpu;
         let basics_same = self.tile_key.as_ref().is_some_and(|k| {
-            k.width == self.width && k.height == self.height && k.background == self.background && k.fonts == crate::font::library_revision()
+            k.width == self.width && k.height == self.height && k.background == self.background && k.fonts == crate::font::library_revision() && k.gpu == gpu
         });
+        // The GPU path draws the in-flow images itself, so none are left to the host's image pass.
+        let skip_on = self.image_pass && !gpu;
         if !basics_same {
             self.tiles.clear();
             self.tile_gen.clear();
-            self.tile_key = Some(TileKey { width: self.width, height: self.height, background: self.background, fonts: crate::font::library_revision() });
+            self.tile_key = Some(TileKey { width: self.width, height: self.height, background: self.background, fonts: crate::font::library_revision(), gpu });
             self.tile_cmds.clone_from(cmds);
+            self.tile_skip = content_skip(cmds, skip_on, &mut self.fonts);
         } else if self.tile_cmds != *cmds {
+            let skip = content_skip(cmds, skip_on, &mut self.fonts);
             // A colour that fades, or a hover that changes a fill, changes a few commands, not the page. Only the tiles
             // those commands reach are drawn again; the rest are kept. A command that moved or was inserted changes
             // everything after it, which is what its old and new bounds cover too.
             let mut changed = Vec::new();
             for i in 0..cmds.len().max(self.tile_cmds.len()) {
                 let (now, before) = (cmds.get(i), self.tile_cmds.get(i));
-                if now == before {
+                // A command that starts or stops being drawn by the host changes its tiles too, even when it is the same.
+                if now == before && skip.get(i) == self.tile_skip.get(i) {
                     continue;
                 }
                 for cmd in now.into_iter().chain(before) {
@@ -690,6 +940,11 @@ impl Canvas {
                 }
             }
             self.tile_cmds.clone_from(cmds);
+            self.tile_skip = skip;
+        }
+        if gpu {
+            self.visible = 0..0;
+            return 0..0;
         }
         let content = if self.uses_scaled { (self.content_height as f32 * self.effective_scale()).ceil() as u32 } else { self.content_height.max(0) as u32 };
         let top = self.painted_scroll.max(0) as u32;
@@ -756,17 +1011,136 @@ impl Canvas {
             self.fixed_painted.clear();
             return None;
         }
-        let key = FixedKey { width: self.width, height: self.height, fonts: crate::font::library_revision(), subpixel: self.subpixel_text };
+        let key = FixedKey {
+            width: self.width,
+            height: self.height,
+            fonts: crate::font::library_revision(),
+            subpixel: self.subpixel_text,
+            shadow_pass: self.shadow_pass,
+            image_pass: self.image_pass,
+        };
         if self.fixed_key != Some(key) || self.fixed_painted != *fixed {
             self.fixed_tex.reset(self.width, self.height, Color { r: 0, g: 0, b: 0, a: 0.0 });
             self.fonts.subpixel = self.subpixel_text;
-            self.fixed_tex.execute(fixed, 0, &mut self.fonts);
+            if self.shadow_pass || self.image_pass {
+                // The shadows and the images the host draws itself are left out; the rest is the pinned picture.
+                let moved = if self.image_pass { movable_images(fixed, &mut self.fonts) } else { vec![false; fixed.len()] };
+                let kept: Vec<DrawCmd> = fixed
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, c)| !(self.shadow_pass && matches!(c, DrawCmd::Shadow { .. })) && !moved[*i])
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                self.fixed_tex.execute(&kept, 0, &mut self.fonts);
+            } else {
+                self.fixed_tex.execute(fixed, 0, &mut self.fonts);
+            }
             self.fixed_tex.scissor = None;
             self.fixed_painted.clone_from(fixed);
             self.fixed_key = Some(key);
             self.fixed_gen += 1;
         }
         Some(&self.fixed_tex)
+    }
+
+    /// Turns the shadow pass on or off. When on, the shadows of the pinned parts are not drawn into the pinned picture:
+    /// the host draws them from [`Canvas::shadow_pass_list`], between the tiles and the pinned picture.
+    pub fn set_shadow_pass(&mut self, on: bool) {
+        self.shadow_pass = on;
+    }
+
+    /// The shadows of the pinned parts, for a host to draw itself, 24 floats each: the area they can reach (`x y w h`),
+    /// the shape they are the blur of (`x y w h`), its corner radii `tl tr br bl` (already grown by the spread), the blur,
+    /// three unused floats, the colour as `r g b a` (every component 0 to 1), and the clip (`x y w h`, the area itself
+    /// when there is none). The layout is pinned in `src/pincel/cpp/include/Pincel/shadow_pass.h`. Empty unless the
+    /// shadow pass is on. Valid until the next call.
+    pub fn shadow_pass_list(&mut self) -> &[f32] {
+        self.shadow_floats.clear();
+        if self.shadow_pass {
+            let fixed = if self.uses_scaled { &self.scaled_fixed_cmds } else { &self.fixed_cmds };
+            for cmd in fixed {
+                if let DrawCmd::Shadow { rect, shadow, radii, clip } = cmd {
+                    push_shadow_floats(&mut self.shadow_floats, *rect, *shadow, *radii, *clip);
+                }
+            }
+        }
+        &self.shadow_floats
+    }
+
+    /// Turns the image pass on or off. When on, the pinned images that nothing else overlaps are not drawn into the
+    /// pinned picture: the host draws them from [`Canvas::image_pass_list`], between the tiles and the pinned picture.
+    /// Turns the GPU path on or off (see [`Canvas::gpu_content`]).
+    pub fn set_gpu_content(&mut self, on: bool) {
+        if self.gpu_content != on {
+            self.gpu_content = on;
+            self.tile_key = None;
+        }
+    }
+
+    /// Whether the last draw left the page to the GPU path (see [`Canvas::gpu_records`]).
+    pub fn gpu_active(&self) -> bool {
+        self.gpu_active
+    }
+
+    /// The page's scroll in physical pixels. The records are in page coordinates, so the target shows them moved up by this.
+    pub fn gpu_scroll(&self) -> i32 {
+        self.paint_scroll()
+    }
+
+    /// Counts the changes to the GPU records. It changes when the page's content does (a layout, or an animation), and not
+    /// when it only scrolls, so a host keeps its records and moves them by [`Canvas::gpu_scroll`].
+    pub fn gpu_generation(&self) -> u32 {
+        self.gpu_gen
+    }
+
+    pub fn set_image_pass(&mut self, on: bool) {
+        if self.image_pass != on {
+            self.image_pass = on;
+            self.tile_key = None; // The tiles leave out different commands now, so they are rendered again.
+        }
+    }
+
+    /// Rebuilds the image pass's list and returns how many images it has. Each image is 16 floats: its rect (`x y w h`),
+    /// its corner radii `tl tr br bl`, its opacity (0 to 1), its filter (0 smooth, 1 nearest), whether it has a clip (1
+    /// or 0), one unused float, and the clip (`x y w h`, the rect itself when there is none). Its pixels are read with
+    /// [`Canvas::image_pass_pixels`]. Valid until the next call.
+    /// A pinned image is moved only when no other pinned part overlaps it, so drawing it over the tiles and under the
+    /// pinned picture keeps the paint order; an image under another pinned part stays in the pinned picture.
+    pub fn image_pass_list(&mut self) -> usize {
+        self.image_floats.clear();
+        self.image_info.clear();
+        self.image_refs.clear();
+        if self.image_pass {
+            let fixed = if self.uses_scaled { &self.scaled_fixed_cmds } else { &self.fixed_cmds };
+            let moved = movable_images(fixed, &mut self.fonts);
+            for (cmd, _) in fixed.iter().zip(&moved).filter(|(_, m)| **m) {
+                let DrawCmd::Image { rect, image, radii, opacity, filter, clip } = cmd else { continue };
+                let c = clip.unwrap_or(*rect);
+                self.image_floats.extend([rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32]);
+                self.image_floats.extend(radii.map(|r| r as f32));
+                self.image_floats.extend([*opacity, *filter as u8 as f32, clip.is_some() as u8 as f32, 0.0]);
+                self.image_floats.extend([c.x as f32, c.y as f32, c.w as f32, c.h as f32]);
+                let id = image.id;
+                self.image_info.extend([id as u32, (id >> 32) as u32, image.width, image.height]);
+                self.image_refs.push(image.clone());
+            }
+        }
+        self.image_refs.len()
+    }
+
+    /// The image pass's list: 16 floats an image (see [`Canvas::image_pass_list`]).
+    pub fn image_pass_floats(&self) -> &[f32] {
+        &self.image_floats
+    }
+
+    /// The image pass's `[id lo, id hi, width, height]`, 4 values an image.
+    pub fn image_pass_info(&self) -> &[u32] {
+        &self.image_info
+    }
+
+    /// The pixels of image `index` in the image pass's list: straight-alpha RGBA8, row 0 at the top.
+    pub fn image_pass_pixels(&self, index: usize) -> Option<&[u8]> {
+        self.image_refs.get(index).map(|image| image.data.as_slice())
     }
 
     /// Changes every time the pinned picture is drawn again, so a host uploads it only then.
@@ -784,8 +1158,59 @@ impl Canvas {
         tile.reset(self.width, tile_h, self.background);
         self.fonts.subpixel = self.subpixel_text;
         let top = (index as i64 * i64::from(tile_h)).min(i64::from(i32::MAX)) as i32;
-        tile.execute(cmds, -top, &mut self.fonts);
+        // Runs of the commands the tile keeps, in paint order; a skipped command is drawn by the host instead.
+        let mut start = 0;
+        for (i, _) in cmds.iter().enumerate() {
+            if self.tile_skip.get(i).copied().unwrap_or(false) {
+                tile.execute(&cmds[start..i], -top, &mut self.fonts);
+                start = i + 1;
+            }
+        }
+        tile.execute(&cmds[start..], -top, &mut self.fonts);
         tile
+    }
+
+    /// Rebuilds the list of in-flow images the host draws over the tiles, at the scroll of the last draw: 16 floats an
+    /// image, as the pinned image pass has them (see [`Canvas::image_pass_list`]), with the rect's y moved up by the scroll.
+    /// Its pixels are read with [`Canvas::content_image_pixels`]. Valid until the next call.
+    pub fn content_image_list(&mut self) -> usize {
+        self.content_floats.clear();
+        self.content_info.clear();
+        self.content_refs.clear();
+        if self.image_pass {
+            let cmds = if self.uses_scaled { &self.scaled_cmds } else { &self.cmds };
+            let scroll = self.painted_scroll as f32;
+            for (i, cmd) in cmds.iter().enumerate() {
+                if !self.tile_skip.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let DrawCmd::Image { rect, image, radii, opacity, filter, clip } = cmd else { continue };
+                let c = clip.unwrap_or(*rect);
+                self.content_floats.extend([rect.x as f32, rect.y as f32 - scroll, rect.w as f32, rect.h as f32]);
+                self.content_floats.extend(radii.map(|r| r as f32));
+                self.content_floats.extend([*opacity, *filter as u8 as f32, clip.is_some() as u8 as f32, 0.0]);
+                self.content_floats.extend([c.x as f32, c.y as f32 - scroll, c.w as f32, c.h as f32]);
+                let id = image.id;
+                self.content_info.extend([id as u32, (id >> 32) as u32, image.width, image.height]);
+                self.content_refs.push(image.clone());
+            }
+        }
+        self.content_refs.len()
+    }
+
+    /// The in-flow image list's floats: 16 an image (see [`Canvas::content_image_list`]).
+    pub fn content_image_floats(&self) -> &[f32] {
+        &self.content_floats
+    }
+
+    /// The in-flow image list's `[id lo, id hi, width, height]`, 4 values an image.
+    pub fn content_image_info(&self) -> &[u32] {
+        &self.content_info
+    }
+
+    /// The pixels of in-flow image `index`: straight-alpha RGBA8, row 0 at the top.
+    pub fn content_image_pixels(&self, index: usize) -> Option<&[u8]> {
+        self.content_refs.get(index).map(|image| image.data.as_slice())
     }
 
     /// Draws as [`Canvas::draw`] does, and says whether the picture changed.
@@ -801,7 +1226,7 @@ impl Canvas {
         if self.tiled {
             self.painted_scroll = scroll;
             self.visible = self.visible_tiles();
-            if !self.visible.is_empty() {
+            if !self.visible.is_empty() || self.gpu_active {
                 // The texture is not the picture now, so the next full draw starts from nothing. Its memory goes back too:
                 // a tiled page never shows it.
                 self.paints = 0;
@@ -1146,6 +1571,12 @@ impl Canvas {
         true
     }
 
+    /// Forgets the presses that began on elements, so the release that follows doesn't click what it lands on. A host
+    /// uses this when a touch turns into a drag: the finger's release is then a cancel, not a click.
+    pub fn cancel_press(&mut self) {
+        self.press_targets = [None; 3];
+    }
+
     /// Makes the elements' rects match `scroll_y`, which they do by moving the ones from the last layout.
     fn apply_scroll(&mut self) {
         let target = self.scroll_y.round() as i32;
@@ -1235,13 +1666,13 @@ fn text_glyph_ranges(
     font: FontKey,
     px: f32,
     shadow: Option<TextShadow>,
-    view_height: i32,
+    view_height: Option<i32>,
 ) -> (usize, usize, usize, usize) {
     let metrics = fonts.line_metrics_px(font, px);
     let reach = shadow.map_or(0, |s| s.offset_y.abs());
     let top = y - reach;
     let height = metrics.height + 2 * reach;
-    if top >= view_height || top + height <= 0 {
+    if view_height.is_some_and(|view_height| top >= view_height || top + height <= 0) {
         return (0, 0, 0, 0);
     }
 
@@ -1427,19 +1858,36 @@ fn glide_elements(el: &mut Element, dt: f32, duration: f32) -> bool {
 
 /// The deepest element under the point, or `None`. Later siblings are drawn on top, so they are checked first.
 fn hit_test(el: &Element, x: f32, y: f32) -> Option<u32> {
+    // Pinned elements paint over everything else, so they are looked at first, wherever they are in the tree.
+    pinned_hit(el, x, y).or_else(|| hit_test_in(el, x, y, false))
+}
+
+/// The pinned elements' hit, searched through the whole tree: a fixed element is tried with the rules of `hit_test_in`.
+fn pinned_hit(el: &Element, x: f32, y: f32) -> Option<u32> {
     if !el.style.visible {
         return None;
     }
-    // What is cut off by a clipping element can't be reached through it.
-    if el.style.overflow != Overflow::Visible && !el.rect.contains(x, y) {
+    if el.style.position == Position::Fixed {
+        return hit_test_in(el, x, y, false);
+    }
+    el.children.iter().rev().find_map(|child| pinned_hit(child, x, y))
+}
+
+/// `hit_test`, with `clipped` set when a clipping ancestor has cut the point off. Such a subtree can't be reached, except
+/// through a fixed element: those are not clipped by their ancestors (as in CSS), and they don't move with the scroll,
+/// so a fixed button inside a clipping box that has scrolled away is still tapped.
+fn hit_test_in(el: &Element, x: f32, y: f32, clipped: bool) -> Option<u32> {
+    if !el.style.visible {
         return None;
     }
+    let clipped = clipped && el.style.position != Position::Fixed;
+    let below = clipped || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y));
     // Children are looked at even when the point isn't in this element: one that is placed can be outside it.
     el.children
         .iter()
         .rev()
-        .find_map(|child| hit_test(child, x, y))
-        .or_else(|| (el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
+        .find_map(|child| hit_test_in(child, x, y, below))
+        .or_else(|| (!clipped && el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
 }
 
 /// The cursor an element shows: its own, or an I-beam for an Input, or what it is inside's.
@@ -1449,15 +1897,34 @@ fn own_cursor(el: &Element, inherited: Cursor) -> Cursor {
 
 /// The cursor of the deepest element under the point (found the way `hit_test` does), or `None` if there is none.
 fn cursor_at(el: &Element, x: f32, y: f32, inherited: Cursor) -> Option<Cursor> {
-    if !el.style.visible || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y)) {
+    cursor_pinned(el, x, y, inherited).or_else(|| cursor_at_in(el, x, y, inherited, false))
+}
+
+/// `pinned_hit` for the cursor: the cursor a fixed element shows, with what it inherits from the elements above it.
+fn cursor_pinned(el: &Element, x: f32, y: f32, inherited: Cursor) -> Option<Cursor> {
+    if !el.style.visible {
         return None;
     }
+    if el.style.position == Position::Fixed {
+        return cursor_at_in(el, x, y, inherited, false);
+    }
+    let own = own_cursor(el, inherited);
+    el.children.iter().rev().find_map(|child| cursor_pinned(child, x, y, own))
+}
+
+/// `cursor_at`, with the clipping rule of `hit_test_in`.
+fn cursor_at_in(el: &Element, x: f32, y: f32, inherited: Cursor, clipped: bool) -> Option<Cursor> {
+    if !el.style.visible {
+        return None;
+    }
+    let clipped = clipped && el.style.position != Position::Fixed;
+    let below = clipped || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y));
     let own = own_cursor(el, inherited);
     el.children
         .iter()
         .rev()
-        .find_map(|child| cursor_at(child, x, y, own))
-        .or_else(|| (el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(own))
+        .find_map(|child| cursor_at_in(child, x, y, own, below))
+        .or_else(|| (!clipped && el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(own))
 }
 
 /// The cursor of the element with this id, or `None` if it isn't in the tree.
@@ -1471,14 +1938,32 @@ fn cursor_of(el: &Element, uid: u32, inherited: Cursor) -> Option<Cursor> {
 
 /// The deepest element under the point that takes keyboard input, or `None`.
 fn hit_focusable(el: &Element, x: f32, y: f32) -> Option<u32> {
-    if !el.style.visible || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y)) {
+    focusable_pinned(el, x, y).or_else(|| hit_focusable_in(el, x, y, false))
+}
+
+/// `pinned_hit` for focus: a fixed element that takes keyboard input under the point, found first.
+fn focusable_pinned(el: &Element, x: f32, y: f32) -> Option<u32> {
+    if !el.style.visible {
         return None;
     }
+    if el.style.position == Position::Fixed {
+        return hit_focusable_in(el, x, y, false);
+    }
+    el.children.iter().rev().find_map(|child| focusable_pinned(child, x, y))
+}
+
+/// `hit_focusable`, with the clipping rule of `hit_test_in`.
+fn hit_focusable_in(el: &Element, x: f32, y: f32, clipped: bool) -> Option<u32> {
+    if !el.style.visible {
+        return None;
+    }
+    let clipped = clipped && el.style.position != Position::Fixed;
+    let below = clipped || (el.style.overflow != Overflow::Visible && !el.rect.contains(x, y));
     el.children
         .iter()
         .rev()
-        .find_map(|child| hit_focusable(child, x, y))
-        .or_else(|| (el.kind.takes_focus() && el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
+        .find_map(|child| hit_focusable_in(child, x, y, below))
+        .or_else(|| (!clipped && el.kind.takes_focus() && el.style.pointer_events == PointerEvents::Auto && el.rect.contains(x, y)).then_some(el.uid))
 }
 
 /// Carries out `request_focus` and `request_blur` calls made since the last draw. Returns the element that was
@@ -3711,6 +4196,88 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_shadow_moves_to_the_shadow_pass_and_leaves_the_pinned_picture() {
+        // A pinned panel with a shadow: with the shadow pass on, the host gets the shadow in its list and the pinned
+        // picture has none of it, so the two draw it once between them.
+        let xml = r##"<Canvas><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff" boxShadow="0 4 12 0 #000000"/></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        assert!(c.shadow_pass_list().is_empty(), "off by default");
+        let with_shadow = c.fixed_layer().expect("the panel has a layer").data.clone();
+
+        c.set_shadow_pass(true);
+        let list = c.shadow_pass_list().to_vec();
+        assert_eq!(list.len(), 24, "one shadow, 24 floats");
+        assert!(list[3] > 0.0 && list[7] > 0.0, "the area is a real rect: {list:?}");
+        let without = c.fixed_layer().expect("the panel still has a layer").data.clone();
+        assert_ne!(with_shadow, without, "the pinned picture no longer has the shadow");
+    }
+
+    #[test]
+    fn shadow_record_layout_is_pinned() {
+        // The record layout the C++ header documents (src/pincel/cpp/include/Pincel/shadow_pass.h): 24 floats, with the
+        // blur at 12, the colour at 16..20 (0 to 1) and the clip at 20..24. A parked change here is a breaking one.
+        let xml = r##"<Canvas><Stack id="pin" position="fixed" dock="bottom right" width="120" height="60" margin="0 10 10 0" background="#ffffff" boxShadow="0 4 12 0 #000000"/></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c.set_shadow_pass(true);
+        let r = c.shadow_pass_list().to_vec();
+        assert_eq!(r.len(), 24);
+        let (area, shape, clip) = (&r[0..4], &r[4..8], &r[20..24]);
+        assert_eq!(&shape[2..4], &[120.0, 60.0], "the shape is the box");
+        assert_eq!(area, &[shape[0] - 12.0, shape[1] - 12.0, 144.0, 84.0], "the area is the shape grown by the blur");
+        assert_eq!(clip, area, "no clip: the area is the clip");
+        assert_eq!(&r[8..12], &[0.0, 0.0, 0.0, 0.0], "square corners");
+        assert_eq!(r[12], 12.0, "blur at 12");
+        assert_eq!(&r[13..16], &[0.0, 0.0, 0.0], "unused floats are zero");
+        assert_eq!(&r[16..20], &[0.0, 0.0, 0.0, 1.0], "colour in 0 to 1, alpha included");
+    }
+
+    #[test]
+    fn a_fixed_button_stays_tappable_when_a_clipping_parent_has_scrolled_away() {
+        // The page scrolls 50 px and the clipping box that holds the fixed panel moves up with it. The panel is pinned,
+        // so its point is still on it: the tap has to reach the panel, not the filler under the box.
+        let xml = r##"<Canvas><Stack id="content" overflow="hidden" width="300" height="100"><Stack id="pin" position="fixed" dock="top left" width="300" height="100" background="#ffffff"/></Stack><Stack width="300" height="800"/></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 300;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let pin = c.root.children[0].children[0].uid;
+        assert_eq!(hit_test(&c.root, 10.0, 80.0), Some(pin), "at the top");
+        c.scroll_y = 50.0;
+        c.draw();
+        assert_eq!(c.root.children[0].rect.y, -50, "the clipping box moved up");
+        assert_eq!(hit_test(&c.root, 10.0, 80.0), Some(pin), "still tappable after the scroll");
+        assert_eq!(hit_focusable(&c.root, 10.0, 80.0), None, "a panel with no field isn't focusable");
+    }
+
+    #[test]
+    fn a_plain_child_of_a_scrolled_clipping_box_is_not_reached_through_it() {
+        // The clip still hides what isn't fixed: a plain child of the scrolled box is not tapped at the filler's point.
+        let xml = r##"<Canvas><Stack id="content" overflow="hidden" width="300" height="100"><Stack id="plain" width="300" height="100" background="#ffffff"/></Stack><Stack width="300" height="800"/></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 300;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c.scroll_y = 50.0;
+        c.draw();
+        let filler = c.root.children[1].uid;
+        assert_eq!(hit_test(&c.root, 10.0, 80.0), Some(filler), "the clipped child is not reached");
+    }
+
+    #[test]
     fn a_pinned_element_fades_by_patching_too() {
         // A pinned element with a pinned child, inside a normal one: the fades of pinned commands have to land in the
         // right list. No animation runs here, so only the fades change.
@@ -4002,3 +4569,454 @@ mod tests {
 
 }
 
+
+/// Packs one shadow for the host's shadow pass (see [`Canvas::shadow_pass_list`]). Its geometry is what
+/// `raster::Texture::draw_shadow` computes, so the two draw the same shadow.
+/// Which pinned commands the image pass draws itself: the images that no other pinned part overlaps. A pinned shadow
+/// painted before an image is fine, because the shadow pass is drawn before the images; any other overlap keeps the
+/// image in the pinned picture, which is drawn after them.
+/// Which commands the tiles leave out, because the host draws them over the tiles: an in-flow image, when no command after
+/// it in paint order overlaps it, so drawing it over the tiles keeps the paint order. All false when the image pass is off.
+fn content_skip(cmds: &[DrawCmd], on: bool, fonts: &mut Fonts) -> Vec<bool> {
+    let mut skip = vec![false; cmds.len()];
+    if !on {
+        return skip;
+    }
+    let bounds: Vec<Rect> = cmds.iter().map(|c| cmd_bounds(c, 0, fonts)).collect();
+    for (i, cmd) in cmds.iter().enumerate() {
+        if !matches!(cmd, DrawCmd::Image { .. }) {
+            continue;
+        }
+        skip[i] = bounds[i + 1..].iter().all(|later| {
+            let r = bounds[i].intersect(*later);
+            r.w <= 0 || r.h <= 0
+        });
+    }
+    skip
+}
+
+fn movable_images(fixed: &[DrawCmd], fonts: &mut Fonts) -> Vec<bool> {
+    let bounds: Vec<Rect> = fixed.iter().map(|c| cmd_bounds(c, 0, fonts)).collect();
+    let overlaps = |a: Rect, b: Rect| {
+        let r = a.intersect(b);
+        r.w > 0 && r.h > 0
+    };
+    fixed
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            matches!(cmd, DrawCmd::Image { .. })
+                && (0..fixed.len()).all(|j| j == i || !overlaps(bounds[i], bounds[j]) || (j < i && matches!(fixed[j], DrawCmd::Shadow { .. })))
+        })
+        .collect()
+}
+
+fn push_shadow_floats(out: &mut Vec<f32>, rect: Rect, shadow: BoxShadow, radii: [i32; 4], clip: Option<Rect>) {
+    let spread = i32::from(shadow.spread);
+    let blur = i32::from(shadow.blur);
+    let shape = Rect {
+        x: rect.x + shadow.offset_x - spread,
+        y: rect.y + shadow.offset_y - spread,
+        w: rect.w + 2 * spread,
+        h: rect.h + 2 * spread,
+    };
+    if shape.w <= 0 || shape.h <= 0 || !shadow.is_visible() {
+        return;
+    }
+    let area = Rect { x: shape.x - blur, y: shape.y - blur, w: shape.w + 2 * blur, h: shape.h + 2 * blur };
+    let limit = shape.w.min(shape.h) as f32 / 2.0;
+    let r = radii.map(|r| ((r + spread).max(0) as f32).min(limit));
+    let clip = clip.unwrap_or(area);
+    let c = shadow.color;
+    let rect_floats = |r: Rect| [r.x as f32, r.y as f32, r.w as f32, r.h as f32];
+    out.extend(rect_floats(area));
+    out.extend(rect_floats(shape));
+    out.extend(r);
+    out.extend([blur as f32, 0.0, 0.0, 0.0]);
+    out.extend([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a]);
+    out.extend(rect_floats(clip));
+}
+
+#[cfg(test)]
+mod image_pass_tests {
+    use super::*;
+    use crate::element::{clear_registered_images, register_image, Image};
+
+    fn logo() -> Image {
+        // 4×4 straight-alpha pixels, id 77 (so the id split into lo and hi words is checked too).
+        Image { width: 4, height: 4, data: vec![255; 4 * 4 * 4], id: (3u64 << 32) | 77 }
+    }
+
+    fn canvas(xml: &str) -> Canvas {
+        clear_registered_images();
+        register_image("logo", logo());
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c
+    }
+
+    const LOGO_ALONE: &str = r##"<Canvas><Stack id="pin" position="fixed" dock="bottom right" width="64" height="64" margin="0 10 10 0"><Image id="logo" src="logo" width="64" height="64"/></Stack></Canvas>"##;
+
+    #[test]
+    fn a_pinned_image_nothing_overlaps_moves_to_the_image_pass() {
+        let mut c = canvas(LOGO_ALONE);
+        let with_image = c.fixed_layer().expect("the picture").data.clone();
+        assert_eq!(c.image_pass_list(), 0, "off by default");
+        c.set_image_pass(true);
+        assert_eq!(c.image_pass_list(), 1, "one image moves");
+        let without = c.fixed_layer().expect("the picture is still there").data.clone();
+        assert_ne!(with_image, without, "the pinned picture lost the image");
+        assert_eq!(c.image_pass_pixels(0).expect("its pixels").len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn the_image_pass_record_is_16_floats_and_the_info_is_the_id_and_size() {
+        // rect, radii, opacity, filter, has-clip, unused, clip; info is id lo, id hi, width, height.
+        let mut c = canvas(LOGO_ALONE);
+        c.set_image_pass(true);
+        assert_eq!(c.image_pass_list(), 1);
+        let f = c.image_pass_floats().to_vec();
+        assert_eq!(f.len(), 16);
+        assert_eq!(&f[2..4], &[64.0, 64.0], "the rect is the image's size");
+        assert_eq!(f[4..8], [0.0; 4], "square corners");
+        assert_eq!(f[8], 1.0, "opacity is 1");
+        assert_eq!(f[9], 0.0, "smooth is filter 0");
+        assert_eq!(f[10], 0.0, "no clip");
+        assert_eq!(f[12..16], f[0..4], "the clip is the rect when there is none");
+        assert_eq!(c.image_pass_info(), &[77, 3, 4, 4]);
+    }
+
+    #[test]
+    fn a_pinned_image_under_another_pinned_part_stays_in_the_pinned_picture() {
+        // A pinned box painted after the image covers part of it: the image has to stay in the pinned picture, or the box
+        // would be drawn under it.
+        let xml = r##"<Canvas><Stack id="pin" position="fixed" dock="bottom right" width="64" height="64" margin="0 10 10 0"><Image id="logo" src="logo" width="64" height="64"/><Stack id="cover" position="fixed" dock="bottom right" width="32" height="32" margin="0 10 10 0" background="#ffffff"/></Stack></Canvas>"##;
+        let mut c = canvas(xml);
+        c.set_image_pass(true);
+        assert_eq!(c.image_pass_list(), 0, "overlapped, so not moved");
+    }
+}
+
+#[cfg(test)]
+mod scrolled_tap_tests {
+    use super::*;
+    use crate::input::BUTTON_LEFT;
+    use crate::testing::{move_mouse, press, release};
+
+    // A page that scrolls: a 300 px spacer, then a 100 px button, then filler to make the page taller than the canvas.
+    const PAGE: &str = r##"<Canvas><Stack width="300" height="300"/><Stack id="btn" width="300" height="100" background="#ff0000"/><Stack width="300" height="800"/></Canvas>"##;
+
+    fn canvas_at(scroll: f32) -> Canvas {
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 300;
+        c.load_xml(PAGE, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c.scroll_y = scroll;
+        c.draw();
+        c
+    }
+
+    #[test]
+    fn a_tap_on_a_scrolled_button_clicks_it() {
+        let mut c = canvas_at(100.0);
+        let btn = c.root.find("btn").unwrap().uid;
+        let btn_y = c.root.find("btn").unwrap().rect.y as f32;
+        move_mouse(&mut c, 150.0, btn_y + 50.0);
+        press(&mut c, BUTTON_LEFT);
+        release(&mut c, BUTTON_LEFT);
+        let clicked = c.root.find("btn").unwrap().interaction.clicked;
+        assert!(clicked, "tap at scroll 100 did not click button uid {btn}");
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_a_button_does_not_click_it() {
+        // The finger lands on the button, then moves up 20 px. The web layer cancels the press when the drag begins and
+        // scrolls the content with the finger, so the button stays under it. The release must not click it.
+        let mut c = canvas_at(100.0);
+        let btn_y = c.root.find("btn").unwrap().rect.y as f32;
+        move_mouse(&mut c, 150.0, btn_y + 50.0);
+        press(&mut c, BUTTON_LEFT);
+        // The drag's first move: the press is cancelled, the content follows the finger, and the button is released.
+        c.cancel_press();
+        c.input.set_mouse(150.0, btn_y + 30.0, 0, 0.0, -20.0 / 48.0);
+        c.draw();
+        let clicked = c.root.find("btn").unwrap().interaction.clicked;
+        assert!(!clicked, "a drag that started on the button clicked it");
+    }
+}
+
+#[cfg(test)]
+mod in_flow_image_tests {
+    use super::*;
+    use crate::element::{clear_registered_images, register_image, Image};
+
+    fn red() -> Image {
+        Image { width: 4, height: 4, data: [255u8, 0, 0, 255].repeat(16), id: 91 }
+    }
+
+    fn tiled(xml: &str, scroll: f32) -> Canvas {
+        clear_registered_images();
+        register_image("red", red());
+        let mut c = Canvas::new();
+        c.width = 411;
+        c.height = 914;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.tiled = true;
+        c.set_image_pass(true);
+        c.set_time(0.0);
+        c.draw();
+        c.scroll_y = scroll;
+        c.draw();
+        c
+    }
+
+    // A spacer, then the image at y 300, then filler so the page scrolls.
+    const IMAGE_IN_FLOW: &str = r##"<Canvas><Stack width="300" height="300"/><Image id="pic" src="red" width="64" height="64"/><Stack width="300" height="800"/></Canvas>"##;
+
+    fn red_at(c: &Canvas, index: u32, x: usize, y: usize) -> bool {
+        let t = c.tile(index).expect("the tile is rendered");
+        let o = (y * t.width as usize + x) * 4;
+        t.data[o] > 200 && t.data[o + 1] < 40 && t.data[o + 3] > 200
+    }
+
+    #[test]
+    fn an_in_flow_image_nothing_overlaps_is_left_out_of_the_tile_and_listed_for_the_host() {
+        let mut c = tiled(IMAGE_IN_FLOW, 0.0);
+        let image_y = c.root.find("pic").expect("the image").rect.y;
+        assert_eq!(c.content_image_list(), 1, "one image moves to the host");
+        assert_eq!(c.content_image_floats()[1], image_y as f32, "at scroll 0 it is where it is laid out");
+        let tile = (image_y / TILE_HEIGHT as i32) as u32;
+        let row = (image_y % TILE_HEIGHT as i32) as usize + 32;
+        assert!(!red_at(&c, tile, 32, row), "the tile does not paint the image");
+    }
+
+    #[test]
+    fn the_host_list_moves_with_the_scroll_and_the_tile_stays_put() {
+        let mut c = tiled(IMAGE_IN_FLOW, 40.0);
+        let image_y = c.root.find("pic").expect("the image").rect.y;
+        assert_eq!(c.content_image_list(), 1);
+        assert_eq!(c.content_image_floats()[1], image_y as f32, "where the scrolled layout has it, 40 px higher than at 0");
+        assert_eq!(c.content_image_info(), &[91, 0, 4, 4], "the id, and the size of its pixels");
+        assert_eq!(c.content_image_pixels(0).expect("pixels").len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn an_image_under_a_later_box_stays_in_the_tile_so_the_paint_order_holds() {
+        let xml = r##"<Canvas><Stack width="300" height="300"/><Stack width="300" height="64"><Image id="pic" src="red" width="64" height="64"/><Stack id="over" dock="top left" width="64" height="64" background="#0000ff"/></Stack><Stack width="300" height="800"/></Canvas>"##;
+        let mut c = tiled(xml, 0.0);
+        let image_y = c.root.find("pic").expect("the image").rect.y;
+        assert_eq!(c.content_image_list(), 0, "a later box covers it, so it stays in the tile");
+        let tile = (image_y / TILE_HEIGHT as i32) as u32;
+        let row = (image_y % TILE_HEIGHT as i32) as usize + 32;
+        assert!(!red_at(&c, tile, 32, row), "the box is drawn over it, not the image");
+    }
+}
+
+#[cfg(test)]
+mod glyph_replay_tests {
+    use super::*;
+
+    /// One glyph sample over a pixel, as the CPU blends it (`blend_color`): the premultiplied colour with the coverage
+    /// as its alpha, over what is there.
+    fn over_cpu(dst: &mut [u8], color: Color, coverage: f32) {
+        let a = color.a.clamp(0.0, 1.0) * coverage.clamp(0.0, 1.0);
+        if a > 0.0 {
+            let src = [(f32::from(color.r) * a).round(), (f32::from(color.g) * a).round(), (f32::from(color.b) * a).round(), (a * 255.0).round()];
+            let inv = 1.0 - a;
+            for ch in 0..4 {
+                dst[ch] = if inv == 0.0 { src[ch] as u8 } else { (src[ch] + f32::from(dst[ch]) * inv).round().min(255.0) as u8 };
+            }
+        }
+    }
+
+    /// One subpixel sample: per-channel coverage over an opaque pixel, averaged over a translucent one, as `blend_lcd`.
+    fn over_lcd(dst: &mut [u8], color: Color, coverage: [f32; 3]) {
+        if dst[3] != 255 {
+            over_cpu(dst, color, coverage.iter().sum::<f32>() / 3.0);
+            return;
+        }
+        let alpha = color.a.clamp(0.0, 1.0);
+        for (ch, src) in [color.r, color.g, color.b].into_iter().enumerate() {
+            let a = alpha * coverage[ch].clamp(0.0, 1.0);
+            dst[ch] = (f32::from(src) * a + f32::from(dst[ch]) * (1.0 - a)).round().min(255.0) as u8;
+        }
+    }
+
+    /// Draws a page of text with the canvas, then draws the same text from what the engine exports for a GPU (the glyph
+    /// quads, the atlas, each command's colour and clip), with the CPU's blending rule per sample. The two must agree,
+    /// which is the contract a GPU text pass relies on.
+    fn replay_matches(xml: &str, subpixel: bool) {
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 120;
+        c.background = Color { r: 255, g: 255, b: 255, a: 1.0 };
+        c.subpixel_text = subpixel;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+
+        let (w, h) = (c.width as i32, c.height as i32);
+        let mut expected = vec![255u8; (w * h * 4) as usize];
+        let mut text_cmds = 0;
+        {
+            let (cmds, glyphs, atlas) = c.draw_command_frame();
+            let atlas_data = unsafe { std::slice::from_raw_parts(atlas.data, (atlas.width * atlas.height) as usize) };
+            for cmd in cmds.iter().filter(|cmd| cmd.kind == 1) {
+                let t = unsafe { cmd.payload.text_cmd };
+                text_cmds += 1;
+                let area = if t.has_clip != 0 { t.clip.intersect(Rect { x: 0, y: 0, w, h }) } else { Rect { x: 0, y: 0, w, h } };
+                let mut draw = |range: std::ops::Range<usize>, color: Color| {
+                    for q in &glyphs[range] {
+                        let lcd = q.flags & DRAW_GLYPH_SUBPIXEL != 0;
+                        for row in 0..q.h {
+                            for col in 0..q.w {
+                                let (px, py) = (q.x + col, q.y + row);
+                                if px < area.x || py < area.y || px >= area.x + area.w || py >= area.y + area.h {
+                                    continue;
+                                }
+                                let at = |i: usize| atlas_data[i];
+                                let base = (q.atlas_y as usize + row as usize) * atlas.width as usize;
+                                let o = ((py * w + px) * 4) as usize;
+                                let dst = &mut expected[o..o + 4];
+                                if lcd {
+                                    let i = base + q.atlas_x as usize + col as usize * 3;
+                                    let cov = [at(i), at(i + 1), at(i + 2)].map(|v| f32::from(v) / 255.0);
+                                    if cov != [0.0; 3] {
+                                        over_lcd(dst, color, cov);
+                                    }
+                                } else {
+                                    let cov = at(base + q.atlas_x as usize + col as usize);
+                                    if cov != 0 {
+                                        over_cpu(dst, color, f32::from(cov) / 255.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                if t.has_shadow != 0 {
+                    let shadow = Color { a: t.shadow.color.a * t.color.a, ..t.shadow.color };
+                    draw(t.shadow_glyph_start..t.shadow_glyph_start + t.shadow_glyph_count, shadow);
+                }
+                draw(t.glyph_start..t.glyph_start + t.glyph_count, t.color);
+            }
+        }
+        assert!(text_cmds > 0, "the page has text");
+        let got = c.draw().data.clone();
+        for (i, (g, e)) in got.chunks(4).zip(expected.chunks(4)).enumerate() {
+            for ch in 0..4 {
+                assert!(
+                    (i32::from(g[ch]) - i32::from(e[ch])).abs() <= 1,
+                    "pixel ({}, {}) channel {ch}: canvas {g:?}, replay {e:?} (subpixel {subpixel})",
+                    i as i32 % w,
+                    i as i32 / w
+                );
+            }
+        }
+    }
+
+    const TEXT: &str = r##"<Canvas><Text id="a">Hello, Pincel 123</Text><Text id="b" fontSize="11">small text</Text></Canvas>"##;
+
+    #[test]
+    fn grayscale_glyph_quads_reproduce_the_canvas() {
+        replay_matches(TEXT, false);
+    }
+
+    #[test]
+    fn subpixel_glyph_quads_reproduce_the_canvas_over_an_opaque_page() {
+        replay_matches(TEXT, true);
+    }
+
+    #[test]
+    fn clipped_text_is_cut_at_its_clip() {
+        // The text runs past the 60 px clip, so the replay must cut it there as the canvas does.
+        let xml = r##"<Canvas><Stack overflow="hidden" width="60" height="40"><Text>a long line of text that goes past the clip</Text></Stack></Canvas>"##;
+        replay_matches(xml, false);
+        replay_matches(xml, true);
+    }
+}
+
+#[cfg(test)]
+mod gpu_record_tests {
+    use super::*;
+
+    fn gpu_canvas(xml: &str) -> Canvas {
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.background = Color { r: 255, g: 255, b: 255, a: 1.0 };
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.tiled = true;
+        c.gpu_content = true;
+        c.set_time(0.0);
+        c.draw();
+        c
+    }
+
+    #[test]
+    fn the_gpu_path_lists_the_background_then_the_flow_in_paint_order() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack width="300" height="60" background="#ff0000"/><Text>hello</Text></Canvas>"##);
+        assert!(c.gpu_active(), "no gradient, so the GPU path applies");
+        assert!(c.visible().is_empty(), "no CPU tiles are rendered for it");
+        let g = c.gpu_records();
+        let kinds: Vec<u32> = g.words.chunks(GPU_RECORD).map(|r| r[0]).collect();
+        assert_eq!(kinds, vec![3, 0, 1], "background, the red box, the text");
+        assert_eq!(g.words.len(), g.records * GPU_RECORD);
+        // The background covers the viewport, as an opaque white box.
+        let bg = &g.words[..GPU_RECORD];
+        assert_eq!(&bg[6..10], &[0, 0, 300, 200]);
+        assert_eq!(f32::from_bits(bg[10 + 3]), 1.0);
+        // The text's glyph ranges index the quads, and it has some.
+        let text = &g.words[2 * GPU_RECORD..3 * GPU_RECORD];
+        assert!(text[9] > 0, "the text has glyph quads");
+        assert_eq!(g.quads.len() % GPU_QUAD, 0);
+        assert_eq!(g.text_mode, 0, "grayscale by default");
+    }
+
+    #[test]
+    fn subpixel_over_an_opaque_background_asks_for_three_channel_passes() {
+        let mut c = gpu_canvas(r##"<Canvas><Text>hello</Text></Canvas>"##);
+        c.subpixel_text = true;
+        c.draw();
+        assert_eq!(c.gpu_records().text_mode, 1);
+    }
+
+    #[test]
+    fn a_pinned_part_is_not_in_the_records() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack id="pin" position="fixed" dock="top left" width="50" height="50" background="#0000ff"/><Text>hello</Text></Canvas>"##);
+        let kinds: Vec<u32> = c.gpu_records().words.chunks(GPU_RECORD).map(|r| r[0]).collect();
+        assert_eq!(kinds, vec![3, 1], "only the background and the flow text");
+    }
+
+    #[test]
+    fn scrolling_changes_no_record_and_keeps_the_generation() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack width="300" height="400" background="#ff0000"><Text>hello</Text></Stack></Canvas>"##);
+        let before = c.gpu_records().words.clone();
+        let generation = c.gpu_generation();
+        assert_eq!(c.gpu_scroll(), 0);
+        c.scroll_y = 50.0;
+        c.draw();
+        assert_eq!(c.gpu_scroll(), 50, "the page is scrolled, so the target shows it from 50 down");
+        let g = c.gpu_records();
+        assert_eq!(g.words, before, "the records are in page coordinates, so the scroll changes none of them");
+        assert_eq!(c.gpu_generation(), generation, "a scroll is not a change to the records");
+    }
+
+    #[test]
+    fn a_layout_change_is_a_new_generation() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack width="300" height="60" background="#ff0000"/></Canvas>"##);
+        c.gpu_records();
+        let first = c.gpu_generation();
+        c.gpu_records();
+        assert_eq!(c.gpu_generation(), first, "building again with nothing changed is not a change");
+        c.load_xml(r##"<Canvas><Stack width="300" height="60" background="#00ff00"/></Canvas>"##, Path::new(".")).unwrap();
+        c.draw();
+        c.gpu_records();
+        assert_ne!(c.gpu_generation(), first, "a different page is a new generation");
+    }
+}

@@ -39,5 +39,3 @@ Desktop.ini
 # Golden-image test failures
 **/tests/golden/_failed/
 
-# Built WebAssembly (scripts/build_web.ps1 makes it)
-web/pincel.wasm

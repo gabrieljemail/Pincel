@@ -139,6 +139,7 @@ pub extern "C" fn pincel_web_mouse(x: f32, y: f32, buttons: u8) {
     with(
         |w| {
             w.mouse = (x, y);
+            w.canvas.input.note_buttons(buttons);
             w.buttons = buttons;
         },
         (),
@@ -188,6 +189,12 @@ pub extern "C" fn pincel_web_text(code_point: u32) {
 #[no_mangle]
 pub extern "C" fn pincel_web_modifiers(modifiers: u8) {
     with(|w| w.modifiers = modifiers, ());
+}
+
+/// Forgets the presses that began on elements: a touch that became a drag releases without clicking.
+#[no_mangle]
+pub extern "C" fn pincel_web_cancel_press() {
+    with(|w| w.canvas.cancel_press(), ());
 }
 
 /// Runs one frame at `seconds` (a clock that only goes forward): input, animations, layout and drawing. Returns flags:
@@ -469,6 +476,177 @@ pub unsafe extern "C" fn pincel_web_set_variant(name: *const u8, name_len: usize
 #[no_mangle]
 pub extern "C" fn pincel_web_set_tiled(tiled: bool) {
     with(|w| w.canvas.tiled = tiled, ());
+}
+
+/// Whether the host draws the pinned shadows itself (from `pincel_web_shadow_ptr`), so they are left out of the pinned
+/// picture. A tiled host turns this on.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_shadow_pass(on: bool) {
+    with(|w| w.canvas.set_shadow_pass(on), ());
+}
+
+/// The shadow pass's list, 24 floats a shadow (see `Canvas::shadow_pass_list`). Valid until the next call.
+#[no_mangle]
+pub extern "C" fn pincel_web_shadow_ptr() -> *const f32 {
+    with(|w| w.canvas.shadow_pass_list().as_ptr(), std::ptr::null())
+}
+
+/// How many shadows are in the shadow pass's list.
+#[no_mangle]
+pub extern "C" fn pincel_web_shadow_count() -> u32 {
+    with(|w| (w.canvas.shadow_pass_list().len() / 24) as u32, 0)
+}
+
+/// Whether the host draws the pinned images itself (from the image pass's list), so they are left out of the pinned picture.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_image_pass(on: bool) {
+    with(|w| w.canvas.set_image_pass(on), ());
+}
+
+/// Rebuilds the image pass's list and returns how many images it has. The pointers below are valid until the next call.
+#[no_mangle]
+pub extern "C" fn pincel_web_image_build() -> u32 {
+    with(|w| w.canvas.image_pass_list() as u32, 0)
+}
+
+/// The image pass's floats, 16 an image (see `Canvas::image_pass_list`).
+#[no_mangle]
+pub extern "C" fn pincel_web_image_floats_ptr() -> *const f32 {
+    with(|w| w.canvas.image_pass_floats().as_ptr(), std::ptr::null())
+}
+
+/// The image pass's `[id lo, id hi, width, height]`, 4 values an image.
+#[no_mangle]
+pub extern "C" fn pincel_web_image_info_ptr() -> *const u32 {
+    with(|w| w.canvas.image_pass_info().as_ptr(), std::ptr::null())
+}
+
+/// The pixels of image `index` in the image pass's list (straight-alpha RGBA8), or null past the end.
+#[no_mangle]
+pub extern "C" fn pincel_web_image_pixels_ptr(index: u32) -> *const u8 {
+    with(|w| w.canvas.image_pass_pixels(index as usize).map_or(std::ptr::null(), |p| p.as_ptr()), std::ptr::null())
+}
+
+/// The number of bytes of the pixels of image `index`.
+#[no_mangle]
+pub extern "C" fn pincel_web_image_pixels_len(index: u32) -> u32 {
+    with(|w| w.canvas.image_pass_pixels(index as usize).map_or(0, |p| p.len() as u32), 0)
+}
+
+/// Rebuilds the in-flow images the host draws over the tiles (at the scroll of the last frame) and returns how many.
+/// Their pointers are valid until the next call.
+#[no_mangle]
+pub extern "C" fn pincel_web_content_image_build() -> u32 {
+    with(|w| w.canvas.content_image_list() as u32, 0)
+}
+
+/// The in-flow images' floats, 16 an image (see `Canvas::content_image_list`).
+#[no_mangle]
+pub extern "C" fn pincel_web_content_image_floats_ptr() -> *const f32 {
+    with(|w| w.canvas.content_image_floats().as_ptr(), std::ptr::null())
+}
+
+/// The in-flow images' `[id lo, id hi, width, height]`, 4 values an image.
+#[no_mangle]
+pub extern "C" fn pincel_web_content_image_info_ptr() -> *const u32 {
+    with(|w| w.canvas.content_image_info().as_ptr(), std::ptr::null())
+}
+
+/// The pixels of in-flow image `index` (straight-alpha RGBA8), or null past the end.
+#[no_mangle]
+pub extern "C" fn pincel_web_content_image_pixels_ptr(index: u32) -> *const u8 {
+    with(|w| w.canvas.content_image_pixels(index as usize).map_or(std::ptr::null(), |p| p.as_ptr()), std::ptr::null())
+}
+
+/// The number of bytes of the pixels of in-flow image `index`.
+#[no_mangle]
+pub extern "C" fn pincel_web_content_image_pixels_len(index: u32) -> u32 {
+    with(|w| w.canvas.content_image_pixels(index as usize).map_or(0, |p| p.len() as u32), 0)
+}
+
+/// Turns the GPU path on or off (see `Canvas::gpu_content`). A host with a GPU turns it on before the first frame.
+#[no_mangle]
+pub extern "C" fn pincel_web_set_gpu_content(on: bool) {
+    with(|w| w.canvas.set_gpu_content(on), ());
+}
+
+/// Whether the last frame was left to the GPU path (the host then draws `pincel_web_gpu_build`'s records).
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_active() -> bool {
+    with(|w| w.canvas.gpu_active(), false)
+}
+
+/// Rebuilds the GPU records from the last frame and returns how many there are. The pointers below are valid until the
+/// next call. The layouts are in `canvas.rs` (`GPU_RECORD`, `GPU_QUAD`, `GPU_IMAGE`).
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_build() -> u32 {
+    with(|w| w.canvas.gpu_records().records as u32, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_words_ptr() -> *const u32 {
+    with(|w| w.canvas.gpu_store().words.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_quads_ptr() -> *const u32 {
+    with(|w| w.canvas.gpu_store().quads.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_images_ptr() -> *const u32 {
+    with(|w| w.canvas.gpu_store().images.as_ptr(), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_image_count() -> u32 {
+    with(|w| (w.canvas.gpu_store().images.len() / crate::canvas::GPU_IMAGE) as u32, 0)
+}
+
+/// 0 for grayscale text, 1 for subpixel over an opaque background, 2 for subpixel averaged over a translucent one.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_text_mode() -> u32 {
+    with(|w| w.canvas.gpu_store().text_mode, 0)
+}
+
+/// The page's scroll in physical pixels: the records are in page coordinates, so the target shows them moved up by this.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_scroll() -> i32 {
+    with(|w| w.canvas.gpu_scroll(), 0)
+}
+
+/// Counts the changes to the GPU records. A host redraws its copy of them only when this changes.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_generation() -> u32 {
+    with(|w| w.canvas.gpu_generation(), 0)
+}
+
+/// The glyph atlas the quads point into: its pixels (one byte each), its width and height in bytes, and its version.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_atlas_ptr() -> *const u8 {
+    with(|w| w.canvas.gpu_store().atlas.map_or(std::ptr::null(), |a| a.data), std::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_atlas_width() -> u32 {
+    with(|w| w.canvas.gpu_store().atlas.map_or(0, |a| a.width), 0)
+}
+
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_atlas_height() -> u32 {
+    with(|w| w.canvas.gpu_store().atlas.map_or(0, |a| a.height), 0)
+}
+
+/// The atlas's version: it changes when the glyphs in it do, so the host re-uploads it. Wraps after 2^32 changes.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_atlas_version() -> u32 {
+    with(|w| w.canvas.gpu_store().atlas.map_or(0, |a| a.version as u32), 0)
+}
+
+/// How many glyph quads the records point into (each `GPU_QUAD` words, at `pincel_web_gpu_quads_ptr`).
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_quad_count() -> u32 {
+    with(|w| (w.canvas.gpu_store().quads.len() / crate::canvas::GPU_QUAD) as u32, 0)
 }
 
 /// The first tile the viewport shows at the last frame, and the tile after the last one.
