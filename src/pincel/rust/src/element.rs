@@ -225,8 +225,47 @@ pub enum Widget {
     Modal(ModalState),
 }
 
+/// A host type for an element type the layouts can name, like `class List : Stack` in C++. It is a `#[repr(transparent)]` wrapper
+/// around the [`Element`] the loader builds for it, which lets it have the base's methods and its own:
+///
+/// ```ignore
+/// #[repr(transparent)]
+/// pub struct List(Element);
+///
+/// impl std::ops::Deref for List {
+///     type Target = Element;
+///     fn deref(&self) -> &Element { &self.0 }
+/// }
+///
+/// // SAFETY: `List` is `repr(transparent)` over exactly one `Element`.
+/// unsafe impl ElementType for List {
+///     const NAME: &'static str = "List";
+///     const BASE: &'static str = "Stack";
+/// }
+///
+/// // Register it with the loader, which reloads the layout, then use it on an element built as one:
+/// canvas.register_type::<List>()?;
+/// let list: &List = canvas.root.find("orders").unwrap().as_type::<List>().unwrap();
+/// ```
+///
+/// `NAME` is the tag written in XML and `BASE` the built-in it extends. Rust has no class inheritance, so `Deref` plays that part.
+///
+/// # Safety
+///
+/// The implementing type must be `#[repr(transparent)]` over exactly one `Element` and nothing else. [`Element::as_type`] casts a
+/// reference to it, which is only sound with that layout.
+pub unsafe trait ElementType: Sized {
+    /// The tag written in layouts, such as `"List"`.
+    const NAME: &'static str;
+    /// The built-in element it extends, such as `"Stack"`.
+    const BASE: &'static str;
+}
+
 /// A node in the element tree.
 pub struct Element {
+    /// The host type this element was built as, if any (see [`ElementType`]). Set by the loader for a name registered by the host
+    /// or defined with `<Element>`: `Some("List")` for a `<List>`.
+    pub type_name: Option<String>,
     pub id: String,
     pub classes: String,
     pub style: Style,
@@ -717,6 +756,7 @@ impl Element {
 
     pub fn new(kind: ElementKind) -> Element {
         Element {
+            type_name: None,
             id: String::new(),
             classes: String::new(),
             style: Style::default(),
@@ -1235,6 +1275,31 @@ impl Element {
 
     pub fn stack(orientation: Orientation) -> Element {
         Element::new(ElementKind::Stack(orientation))
+    }
+
+    /// The name of the type this element was built as, such as `"List"`, or `None` for a plain element.
+    pub fn type_name(&self) -> Option<&str> {
+        self.type_name.as_deref()
+    }
+
+    /// This element as the host type `T`, if it was built as `T`. A `<List>` is a `Stack`, so it can be used as one: see
+    /// [`ElementType`].
+    pub fn as_type<T: ElementType>(&self) -> Option<&T> {
+        if self.type_name.as_deref() != Some(T::NAME) {
+            return None;
+        }
+        // SAFETY: `T` is `#[repr(transparent)]` over exactly one `Element` (the trait's contract), so the two have the same layout, and
+        // this element was built as `T`.
+        Some(unsafe { &*(self as *const Element as *const T) })
+    }
+
+    /// [`Element::as_type`], mutably.
+    pub fn as_type_mut<T: ElementType>(&mut self) -> Option<&mut T> {
+        if self.type_name.as_deref() != Some(T::NAME) {
+            return None;
+        }
+        // SAFETY: as for `as_type`.
+        Some(unsafe { &mut *(self as *mut Element as *mut T) })
     }
 
     pub fn text(text: impl Into<String>) -> Element {

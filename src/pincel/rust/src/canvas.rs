@@ -498,6 +498,20 @@ impl Canvas {
         &self.options.vars
     }
 
+    /// Registers the element type `T` (see [`crate::element::ElementType`]) so layouts can use its tag, and loads the layout again.
+    /// If it can't load with it, nothing changes and the mistakes come back.
+    pub fn register_type<T: crate::element::ElementType>(&mut self) -> Result<(), LoadError> {
+        let before = self.options.types.insert(T::NAME.to_string(), T::BASE.to_string());
+        let result = self.reload();
+        if result.is_err() {
+            match before {
+                Some(old) => self.options.types.insert(T::NAME.to_string(), old),
+                None => self.options.types.remove(T::NAME),
+            };
+        }
+        result
+    }
+
     /// Picks which `<Variant>` of every stylesheet is used (`None` for each stylesheet's own `default`), and loads again. Changes
     /// nothing if the layout can't load with it.
     pub fn set_variant(&mut self, variant: Option<&str>) -> Result<(), LoadError> {

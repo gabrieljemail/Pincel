@@ -332,6 +332,58 @@ of them.
   variant the same way.
 - Images and backgrounds in a theme are variables holding a path or a color, used as `src="$logo"` and `background="$surface"`.
 
+### Element types
+
+A theme can name a new element for one that exists. `<Element name="List" extends="Stack">` makes `<List>` a stack: it takes the
+Stack's children and attributes, and the attributes written on the definition are its defaults. The element's own attributes, written
+where it is used, override them (a `classes` written at the use replaces the definition's `classes`):
+
+```xml
+<Theme>
+    <Element name="List" extends="Stack" gap="4" classes="list"/>
+    <Element name="ListItem" extends="Row" classes="list-item"/>
+    <Element name="Panel" extends="List" padding="12"/>
+</Theme>
+<List>
+    <ListItem><Text>First</Text></ListItem>
+</List>
+```
+
+- `extends` names a built-in element or another type, and types chain (`Panel` above is a List is a Stack). A chain that loops is an error.
+- A type's defaults are checked like any attributes, so a bad one is reported where the type is used.
+- A type cannot take the name of an element (`<Element name="Stack">` is an error), and `<Element>` belongs in a `<Theme>`.
+- A tag that is neither a built-in element nor a type is still an error: `<Foo/>` says `unknown element <Foo>`.
+
+### Element types in the host
+
+A host type is the Rust version of `class List : Stack { ... }`. Rust has no inheritance, so the type is a `#[repr(transparent)]`
+wrapper around the element, and `Deref` gives it the base's methods:
+
+```rust
+use pincel_core::element::{Element, ElementType};
+
+#[repr(transparent)]
+pub struct List(Element);
+
+impl std::ops::Deref for List {
+    type Target = Element;
+    fn deref(&self) -> &Element { &self.0 }
+}
+
+// SAFETY: `List` is `#[repr(transparent)]` over exactly one `Element`.
+unsafe impl ElementType for List {
+    const NAME: &'static str = "List";  // the tag in layouts: <List>
+    const BASE: &'static str = "Stack"; // what it is built as
+}
+
+canvas.register_type::<List>()?;                              // the layout is loaded again with <List> valid
+let list: &List = canvas.root.find("orders").unwrap().as_type::<List>().unwrap();
+```
+
+`<List>` then works in any layout, and the element it builds is a `Stack` with `type_name() == Some("List")`. `as_type` and
+`as_type_mut` return `None` for any other element. A host type can't take the name of an element, and an unknown tag stays an error.
+Layouts can also define types with `<Element>` (above); a host type and a layout's `<Element>` can't share a name.
+
 ### Variables from the host
 
 A program can give a layout values instead of editing its text. `$score` anywhere in an attribute follows:

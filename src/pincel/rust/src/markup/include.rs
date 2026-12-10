@@ -26,6 +26,17 @@ pub struct LoadOptions {
     pub vars: BTreeMap<String, String>,
     /// The `<Variant>` of every stylesheet that doesn't pick one itself.
     pub variant: Option<String>,
+    /// Element types the host registered: each name (such as `"List"`, see [`crate::element::ElementType`]) and the built-in it
+    /// extends (`"Stack"`). A layout can use them without defining them.
+    pub types: BTreeMap<String, String>,
+}
+
+impl LoadOptions {
+    /// Adds the element type `T`, so `<T::NAME>` is a valid tag that builds a `T::BASE`.
+    pub fn with_type<T: crate::element::ElementType>(mut self) -> Self {
+        self.types.insert(T::NAME.to_string(), T::BASE.to_string());
+        self
+    }
 }
 
 thread_local! {
