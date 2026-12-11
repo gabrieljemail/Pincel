@@ -118,8 +118,8 @@ fn main() {
     let _ = writeln!(page, "\t\t<Text id=\"hook-log\" classes=\"small\" compact:visible=\"false\">hooks: none yet</Text>");
     let _ = writeln!(page, "\t\t<Button classes=\"btn tonal\" on:click=\"emit(toggle-theme)\"><Text>Light / dark</Text></Button>");
     let _ = writeln!(page, "\t</Row>");
-    let _ = writeln!(page, "\t<Row weight=\"1\">");
-    let _ = writeln!(page, "\t\t<Stack classes=\"drawer\" height=\"fill\" overflow=\"scroll\" compact:width=\"130\">");
+    let _ = writeln!(page, "\t<Row weight=\"1\" orientation=\"horizontal\" compact:orientation=\"vertical\">");
+    let _ = writeln!(page, "\t\t<Stack classes=\"drawer\" height=\"fill\" overflow=\"scroll\" compact:width=\"400\" compact:height=\"176\" compact:cornerRadius=\"0\">");
     let _ = writeln!(page, "\t\t\t<Text classes=\"subheader\">Components</Text>");
     for (i, group) in groups.iter().enumerate() {
         let name = &group.attr("name").unwrap().value;
@@ -131,7 +131,7 @@ fn main() {
         let _ = writeln!(page, "\t\t\t</Row>");
     }
     let _ = writeln!(page, "\t\t</Stack>");
-    let _ = writeln!(page, "\t\t<Stack weight=\"1\" height=\"100%\" overflow=\"scroll\" padding=\"24 32\" compact:padding=\"16\">");
+    let _ = writeln!(page, "\t\t<Stack weight=\"1\" height=\"100%\" compact:height=\"0\" overflow=\"scroll\" padding=\"24 32\" compact:padding=\"16\">");
     for group in &groups {
         let _ = writeln!(page, "\t\t\t<Include src=\"showcase/{}.xml\"/>", slug(&group.attr("name").unwrap().value));
     }

@@ -99,6 +99,9 @@ pub struct GpuRecords {
     pub text_mode: u32,
     /// How many records there are.
     pub records: usize,
+    /// The first record of the pinned commands (boxes and text): they are drawn after the page's, without its scroll.
+    /// Pinned images and shadows are drawn by the host (see `drawPinned`), so they have no records.
+    pub pinned_start: usize,
 }
 
 /// A set of elements that should be drawn to the screen, and the texture they are drawn into.
@@ -228,6 +231,10 @@ pub struct Canvas {
     /// The faded elements of the last layout, and the fraction of each command's alpha that its fades account for, so an
     /// opacity change can be applied without laying out again.
     fades: Vec<crate::layout::Fade>,
+    /// The elements that move by themselves, with where their commands were drawn (see `Shift`).
+    shifts: Vec<crate::layout::Shift>,
+    /// The plain text elements, with the colour their text was drawn in (see `Paint`).
+    text_paints: Vec<crate::layout::Paint>,
     out_factors: Vec<f32>,
     fixed_factors: Vec<f32>,
     /// The main box of each element that drew one at the last layout.
@@ -253,6 +260,10 @@ pub struct Canvas {
     gpu_gen: u32,
     /// How many of the command frame's commands are in the flow (the rest are pinned).
     flow_count: usize,
+    /// How many glyph quads belong to flow commands (the pinned ones come after, and do not scroll).
+    flow_glyphs: usize,
+    /// The command-frame indices of the box layers that pinned shadows were expanded into (drawn by the shadow pass).
+    pinned_shadow_layers: Vec<usize>,
     /// The records of the last [`Canvas::gpu_records`].
     gpu: GpuRecords,
     /// The tiles the viewport shows at the last draw (empty when tiling doesn't apply).
@@ -356,6 +367,8 @@ impl Canvas {
             image_info: Vec::new(),
             image_refs: Vec::new(),
             fades: Vec::new(),
+            shifts: Vec::new(),
+            text_paints: Vec::new(),
             out_factors: Vec::new(),
             fixed_factors: Vec::new(),
             boxes: Vec::new(),
@@ -369,6 +382,8 @@ impl Canvas {
             gpu_active: false,
             gpu_gen: 0,
             flow_count: 0,
+            flow_glyphs: 0,
+            pinned_shadow_layers: Vec::new(),
             gpu: GpuRecords::default(),
             visible: 0..0,
             laid_out_width: 0,
@@ -481,6 +496,20 @@ impl Canvas {
     /// The values the host gave for variables.
     pub fn variables(&self) -> &std::collections::BTreeMap<String, String> {
         &self.options.vars
+    }
+
+    /// Registers the element type `T` (see [`crate::element::ElementType`]) so layouts can use its tag, and loads the layout again.
+    /// If it can't load with it, nothing changes and the mistakes come back.
+    pub fn register_type<T: crate::element::ElementType>(&mut self) -> Result<(), LoadError> {
+        let before = self.options.types.insert(T::NAME.to_string(), T::BASE.to_string());
+        let result = self.reload();
+        if result.is_err() {
+            match before {
+                Some(old) => self.options.types.insert(T::NAME.to_string(), old),
+                None => self.options.types.remove(T::NAME),
+            };
+        }
+        result
     }
 
     /// Picks which `<Variant>` of every stylesheet is used (`None` for each stylesheet's own `default`), and loads again. Changes
@@ -702,18 +731,23 @@ impl Canvas {
         let view_height = cull.then_some(self.height as i32);
         self.ffi_cmds.clear();
         self.ffi_glyphs.clear();
+        self.pinned_shadow_layers.clear();
         let (cmds, fixed_cmds) = if self.uses_scaled { (&self.scaled_cmds, &self.scaled_fixed_cmds) } else { (&self.cmds, &self.fixed_cmds) };
         let flow_len = cmds.len();
         let mut flow_end = None;
         for (index, (command, dy)) in cmds.iter().map(|cmd| (cmd, -scroll)).chain(fixed_cmds.iter().map(|cmd| (cmd, 0))).enumerate() {
             if index == flow_len && flow_end.is_none() {
                 flow_end = Some(self.ffi_cmds.len());
+                self.flow_glyphs = self.ffi_glyphs.len();
             }
             // The C ABI draws boxes only, so a shadow goes out as its stack of boxes (see `layout::shadow_layers`).
             if let DrawCmd::Shadow { rect, shadow, radii, clip } = command {
                 let rect = Rect { y: rect.y + dy, ..*rect };
                 let clip = clip.map(|c| Rect { y: c.y + dy, ..c });
                 for layer in crate::layout::shadow_layers(shadow, rect, *radii, clip) {
+                    if index >= flow_len {
+                        self.pinned_shadow_layers.push(self.ffi_cmds.len());
+                    }
                     self.ffi_cmds.push(DrawCmdFfi::from_command(&layer, 0));
                 }
                 continue;
@@ -740,6 +774,9 @@ impl Canvas {
             self.ffi_cmds.push(ffi);
         }
         self.flow_count = flow_end.unwrap_or(self.ffi_cmds.len());
+        if flow_end.is_none() {
+            self.flow_glyphs = self.ffi_glyphs.len();
+        }
         self.ffi_atlas = self.font_atlas_snapshot();
     }
 
@@ -763,17 +800,23 @@ impl Canvas {
             2
         };
         let background = self.background;
-        let (words, quads, images, atlas) = {
+        let (words, quads, images, atlas, pinned_start) = {
             self.build_command_frame(false);
             let scroll = self.paint_scroll();
             let (cmds, glyphs, atlas) = (&self.ffi_cmds[..], &self.ffi_glyphs[..], self.ffi_atlas);
             let flow = &cmds[..self.flow_count.min(cmds.len())];
+            let pinned = &cmds[flow.len()..];
+            let flow_glyphs = self.flow_glyphs;
+            let pinned_shadows = &self.pinned_shadow_layers;
             let mut words: Vec<u32> = Vec::new();
             let mut images: Vec<u32> = Vec::new();
             let mut quads: Vec<u32> = Vec::with_capacity(glyphs.len() * GPU_QUAD);
-            for q in glyphs {
-                quads.extend([q.x as u32, (q.y + scroll) as u32, q.w as u32, q.h as u32, q.atlas_x, q.atlas_y, q.flags, 0]);
+            // Flow glyphs are in page coordinates; pinned ones are in place (they do not scroll).
+            for (i, q) in glyphs.iter().enumerate() {
+                let y = if i < flow_glyphs { q.y + scroll } else { q.y };
+                quads.extend([q.x as u32, y as u32, q.w as u32, q.h as u32, q.atlas_x, q.atlas_y, q.flags, 0]);
             }
+            let emitted = std::cell::Cell::new(0usize);
             let mut push = |kind: u32, has_clip: bool, clip: Rect, body: &[u32]| {
                 let mut r = [0u32; GPU_RECORD];
                 r[0] = kind;
@@ -781,14 +824,9 @@ impl Canvas {
                 r[2..6].copy_from_slice(&[clip.x as u32, clip.y as u32, clip.w as u32, clip.h as u32]);
                 r[6..6 + body.len()].copy_from_slice(body);
                 words.extend_from_slice(&r);
+                emitted.set(emitted.get() + 1);
             };
             let color = |c: crate::style::Color| [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a].map(f32::to_bits);
-            // Page coordinates: the scroll of this draw is added back to every y.
-            let page = move |r: Rect| Rect { y: r.y + scroll, ..r };
-            let rect = |r: Rect| {
-                let r = page(r);
-                [r.x as u32, r.y as u32, r.w as u32, r.h as u32]
-            };
             let seen = |bounds: Rect| bounds.w > 0 && bounds.h > 0;
             // The page's background is the first record (kind 3): the loader clears the target to its colour.
             if background.a > 0.0 {
@@ -799,12 +837,28 @@ impl Canvas {
                     .collect();
                 push(3, false, NO_CLIP, &body);
             }
-            for cmd in flow {
-                let has_clip_and_clip = |clip: Option<Rect>| match clip {
-                    Some(c) => (true, page(c)),
-                    None => (false, NO_CLIP),
+            let mut pinned_start = 0;
+            // The flow, in page coordinates (the scroll of this draw is added back to every y), then the pinned commands in
+            // place. A pinned shadow is drawn by the shadow pass, and a pinned image by the image pass, so neither has records.
+            for (is_pinned, part) in [(false, flow), (true, pinned)] {
+                if is_pinned {
+                    pinned_start = emitted.get();
+                }
+                let offset = if is_pinned { 0 } else { scroll };
+                let page = move |r: Rect| Rect { y: r.y + offset, ..r };
+                let rect = |r: Rect| {
+                    let r = page(r);
+                    [r.x as u32, r.y as u32, r.w as u32, r.h as u32]
                 };
-                match cmd.kind {
+                for (i, cmd) in part.iter().enumerate() {
+                    if is_pinned && (pinned_shadows.binary_search(&(flow.len() + i)).is_ok() || cmd.kind == 2) {
+                        continue;
+                    }
+                    let has_clip_and_clip = |clip: Option<Rect>| match clip {
+                        Some(c) => (true, page(c)),
+                        None => (false, NO_CLIP),
+                    };
+                    match cmd.kind {
                     0 => {
                         let b = unsafe { cmd.payload.box_cmd };
                         let clip = (b.has_clip != 0).then_some(b.clip);
@@ -854,9 +908,10 @@ impl Canvas {
                         push(2, has, c, &body);
                     }
                     _ => {}
+                    }
                 }
             }
-            (words, quads, images, atlas)
+            (words, quads, images, atlas, pinned_start)
         };
         if words != self.gpu.words || quads != self.gpu.quads || images != self.gpu.images {
             self.gpu_gen = self.gpu_gen.wrapping_add(1);
@@ -868,6 +923,7 @@ impl Canvas {
             images,
             atlas: Some(atlas),
             text_mode,
+            pinned_start,
         };
         &self.gpu
     }
@@ -1377,7 +1433,7 @@ impl Canvas {
     /// wasn't faded or drew no box at the last layout, a fade that was zero (it has no alpha left to scale), or a box that would
     /// stop being drawn.
     fn patch(&mut self, changes: &Changes) -> bool {
-        if changes.opacity.is_empty() && changes.colours.is_empty() && changes.scales.is_empty() {
+        if changes.opacity.is_empty() && changes.colours.is_empty() && changes.scales.is_empty() && changes.shifts.is_empty() && changes.paints.is_empty() {
             return true;
         }
         // Checks first, so a patch that can't be done changes nothing.
@@ -1422,6 +1478,60 @@ impl Canvas {
             }
             scales.push((index, if (k - 1.0).abs() > 1e-3 { k } else { 1.0 }));
         }
+        // A move is patched into the commands its element drew. Not one inside a scaled element: that scale is patched by
+        // putting back what it drew, which would undo the move, so such a move takes a layout.
+        let overlaps = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| a.start < b.end && b.start < a.end;
+        let mut moves = Vec::new();
+        for &(uid, x, y) in &changes.shifts {
+            let mut matches = self.shifts.iter().enumerate().filter(|(_, s)| s.uid == uid);
+            let Some((index, shift)) = matches.next() else { return false };
+            if matches.next().is_some() {
+                return false;
+            }
+            let scaled_inside = self.transforms.iter().flat_map(|t| t.parts.iter()).any(|p| {
+                let mine = if p.fixed { &shift.fixed } else { &shift.out };
+                mine.iter().any(|r| overlaps(r, &p.range))
+            });
+            if scaled_inside {
+                return false;
+            }
+            let (dx, dy) = (x - shift.applied.0, y - shift.applied.1);
+            if (dx, dy) != (0, 0) {
+                moves.push((index, dx, dy, (x, y)));
+            }
+        }
+        // A colour is patched into the commands a plain text element drew, in the colour it drew them in, and not into any
+        // other command (a decoration, say): those make a layout necessary.
+        let mut paint_moves = Vec::new();
+        for &(uid, color) in &changes.paints {
+            let mut matches = self.text_paints.iter().enumerate().filter(|(_, p)| p.uid == uid);
+            let Some((index, record)) = matches.next() else { return false };
+            if matches.next().is_some() {
+                return false;
+            }
+            let same = |c: &Color| c.r == record.applied.r && c.g == record.applied.g && c.b == record.applied.b;
+            // Text in the colour it was drawn in, or the element's own box (its background is not its text's colour).
+            let plain_text = |list: &[DrawCmd], ranges: &[std::ops::Range<usize>], fixed: bool| {
+                ranges.iter().all(|r| {
+                    r.clone().all(|i| match &list[i] {
+                        DrawCmd::Text { color, .. } => same(color),
+                        DrawCmd::Box { .. } => self.boxes.iter().any(|b| b.uid == uid && b.index == i && b.fixed == fixed),
+                        _ => false,
+                    })
+                })
+            };
+            if !plain_text(&self.cmds, &record.out, false) || !plain_text(&self.fixed_cmds, &record.fixed, true) {
+                return false;
+            }
+            let scaled_inside = self.transforms.iter().flat_map(|t| t.parts.iter()).any(|p| {
+                let mine = if p.fixed { &record.fixed } else { &record.out };
+                mine.iter().any(|r| r.start < p.range.end && p.range.start < r.end)
+            });
+            if scaled_inside {
+                return false;
+            }
+            paint_moves.push((index, color));
+        }
         let out = fade_factors(self.cmds.len(), &self.fades, &opacity, false);
         let fixed = fade_factors(self.fixed_cmds.len(), &self.fades, &opacity, true);
         let stuck = |old: &[f32], new: &[f32]| old.iter().zip(new).any(|(o, n)| *o < 1e-3 && o != n);
@@ -1455,6 +1565,62 @@ impl Canvas {
         }
         self.out_factors = out;
         self.fixed_factors = fixed;
+        // Moves: each element's commands and rectangles shift by the change in its offset, and the scaled copies follow.
+        for (index, dx, dy, to) in moves {
+            let (out_ranges, fixed_ranges, outer) = {
+                let s = &self.shifts[index];
+                (s.out.clone(), s.fixed.clone(), s.outer_clip)
+            };
+            for range in out_ranges {
+                for i in range {
+                    self.cmds[i].moved(dx, dy, outer);
+                    if uses_scaled {
+                        self.scaled_cmds[i] = self.cmds[i].scaled(scale);
+                    }
+                }
+            }
+            for range in fixed_ranges {
+                for i in range {
+                    self.fixed_cmds[i].moved(dx, dy, outer);
+                    if uses_scaled {
+                        self.scaled_fixed_cmds[i] = self.fixed_cmds[i].scaled(scale);
+                    }
+                }
+            }
+            let uid = self.shifts[index].uid;
+            if let Some(el) = self.root.find_uid_mut(uid) {
+                crate::layout::move_rects(el, dx, dy);
+            }
+            self.shifts[index].applied = to;
+        }
+        // Colours: the text takes the new colour at the fade it is now at, and its scaled copy follows.
+        for (index, color) in paint_moves {
+            let (out_ranges, fixed_ranges) = {
+                let p = &self.text_paints[index];
+                (p.out.clone(), p.fixed.clone())
+            };
+            for range in out_ranges {
+                for i in range {
+                    if let DrawCmd::Text { color: c, .. } = &mut self.cmds[i] {
+                        *c = Color { r: color.r, g: color.g, b: color.b, a: color.a * self.out_factors[i] };
+                    }
+                    if uses_scaled {
+                        self.scaled_cmds[i] = self.cmds[i].scaled(scale);
+                    }
+                }
+            }
+            for range in fixed_ranges {
+                for i in range {
+                    if let DrawCmd::Text { color: c, .. } = &mut self.fixed_cmds[i] {
+                        *c = Color { r: color.r, g: color.g, b: color.b, a: color.a * self.fixed_factors[i] };
+                    }
+                    if uses_scaled {
+                        self.scaled_fixed_cmds[i] = self.fixed_cmds[i].scaled(scale);
+                    }
+                }
+            }
+            self.text_paints[index].applied = color;
+        }
         // Boxes take their new colour at the fade they are now at, and their scaled copy follows.
         for (&(_, background, border), record) in changes.colours.iter().zip(&boxes) {
             let (list, scaled, factors) = if record.fixed {
@@ -1543,6 +1709,8 @@ impl Canvas {
         let fades = std::mem::take(&mut view.fades);
         self.boxes = std::mem::take(&mut view.boxes);
         self.transforms = std::mem::take(&mut view.transforms);
+        self.shifts = std::mem::take(&mut view.shifts);
+        self.text_paints = std::mem::take(&mut view.paints);
         crate::layout::mark_nested(&mut self.transforms);
         exit_layout_styles(&mut self.root);
         let opacity: Vec<f32> = fades.iter().map(|f| f.opacity).collect();
@@ -1753,13 +1921,30 @@ pub(crate) struct Changes {
     opacity: Vec<(u32, f32)>,
     colours: Vec<(u32, Color, Color)>,
     scales: Vec<(u32, f32)>,
+    /// Elements that moved, with their new offset in whole pixels.
+    shifts: Vec<(u32, i32, i32)>,
+    /// Elements whose own text colour changed, with the new colour.
+    paints: Vec<(u32, Color)>,
 }
 
 /// Returns whether anything changed, whether anything is still moving, and whether something besides opacity and box
 /// colours changed. The changes that can be patched are added to `changes`.
 fn advance_colors(el: &mut Element, now: f64, inherited: &TextStyle, shown_above: bool, changes: &mut Changes) -> (bool, bool, bool) {
     let (before_opacity, before_background, before_border, before_scale) = (el.opacity(), el.background(), el.border_color(), el.scale());
+    let before_translate = el.translate();
+    let before_foreground = el.own_foreground();
     let (mut changed, mut moving, mut other) = el.advance(now, inherited, shown_above);
+    let after_translate = el.translate();
+    if el.own_foreground() != before_foreground {
+        match el.own_foreground() {
+            Some(color) => changes.paints.push((el.uid, color)),
+            // Without its own colour, text takes its parent's, which only a layout can resolve.
+            None => other = true,
+        }
+    }
+    if after_translate.0.round() != before_translate.0.round() || after_translate.1.round() != before_translate.1.round() {
+        changes.shifts.push((el.uid, after_translate.0.round() as i32, after_translate.1.round() as i32));
+    }
     if el.opacity() != before_opacity {
         changes.opacity.push((el.uid, el.opacity()));
     }
@@ -4097,6 +4282,199 @@ mod tests {
         }
     }
 
+    /// Patched colours and moves, inside a faded parent, must match a full layout at every moment.
+    #[test]
+    fn patched_colours_match_a_full_layout_inside_a_fade() {
+        let xml = r##"<Canvas>
+<Animation name="pulse" duration="1s" iterations="infinite"><Keyframe at="from" foreground="#ff0000"/><Keyframe at="to" foreground="#0000ff"/></Animation>
+<Animation name="glide" duration="1.4s" easing="ease-in-out" iterations="infinite"><Keyframe at="from" translateX="0"/><Keyframe at="to" translateX="120"/></Animation>
+<Stack width="300" height="200" gap="8">
+<Stack opacity="0.5" gap="4"><Text animation="pulse">pulsing</Text><Stack width="40" height="10" background="#222" transition="0.3s ease-out" id="bar"/></Stack>
+<Stack width="160" height="10" background="#eee"><Stack width="30" height="10" background="#c00" animation="glide"/></Stack>
+</Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let mut t = 0.0;
+        for step in 0..150 {
+            t += 1.0 / 60.0;
+            if step == 40 {
+                c.root.find_mut("bar").unwrap().style.background = Color { r: 0, g: 200, b: 0, a: 1.0 };
+            }
+            c.set_time(t);
+            c.draw();
+            let patched = c.commands().to_vec();
+            dirty::invalidate();
+            c.draw();
+            assert_eq!(c.commands(), patched.as_slice(), "at {t:.3}s the patched commands differ from a full layout");
+        }
+    }
+
+    /// A hidden element and everything in it draws nothing.
+    #[test]
+    fn a_hidden_subtree_draws_nothing() {
+        let kids: String = (0..200).map(|i| format!("<Text>row {i}</Text>")).collect();
+        let shown = format!(r##"<Canvas><Stack width="300" height="400">{kids}</Stack></Canvas>"##);
+        let hidden = format!(r##"<Canvas><Stack width="300" height="400"><Stack visible="false" width="300" height="400">{kids}</Stack></Stack></Canvas>"##);
+        let count = |xml: &str| {
+            let mut c = Canvas::new();
+            c.width = 300;
+            c.height = 400;
+            c.load_xml(xml, Path::new(".")).unwrap();
+            c.set_time(0.0);
+            c.draw();
+            c.commands().len()
+        };
+        assert!(count(&shown) > 0);
+        assert_eq!(count(&hidden), 0);
+    }
+
+    /// Probe: opening a Modal with a popping dialog inside, frame by frame.
+    #[test]
+    fn probe_modal_open_layouts() {
+        let xml = r##"<Canvas>
+<Animation name="pop" duration="0.28s" easing="ease-out" fill="both"><Keyframe at="from" opacity="0" scale="0.85"/><Keyframe at="to" opacity="1" scale="1"/></Animation>
+<Stack width="300" height="200"><Modal id="dlg" background="#00000066"><Stack id="card" width="200" height="100" background="#fff" animation="pop"><Text>Discard?</Text></Stack></Modal></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        c.root.find_mut("dlg").unwrap().style.visible = true;
+        let mut t = 0.0;
+        for frame in 0..40 {
+            t += 1.0 / 60.0;
+            c.set_time(t);
+            let before = c.layouts;
+            let causes_before = c.layout_causes;
+            c.draw();
+            if c.layouts != before {
+                let delta: Vec<u64> = c.layout_causes.iter().zip(causes_before.iter()).map(|(a, b)| a - b).collect();
+                eprintln!("PROBE modal frame {frame}: causes {:?}", delta);
+            }
+        }
+        eprintln!("PROBE modal total layouts={} causes={:?}", c.layouts, c.layout_causes);
+    }
+
+    /// Probe: a dialog pop-in (opacity and scale from zero) and the layouts it costs.
+    #[test]
+    fn probe_pop_in_layouts() {
+        let xml = r##"<Canvas>
+<Animation name="pop" duration="0.3s" easing="ease-out"><Keyframe at="from" opacity="0" scale="0.9"/><Keyframe at="to" opacity="1" scale="1"/></Animation>
+<Stack width="300" height="200"><Stack id="dlg" width="200" height="100" background="#fff" animation="pop"><Text>Discard?</Text></Stack></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let first = c.layouts;
+        let mut t = 0.0;
+        for _ in 0..30 {
+            t += 1.0 / 60.0;
+            c.set_time(t);
+            c.draw();
+        }
+        eprintln!("PROBE pop-in: layouts={} causes={:?}", c.layouts - first, c.layout_causes);
+    }
+
+    /// Colour changes to boxes and to plain text are patched, not laid out again.
+    #[test]
+    fn colour_changes_need_no_layout() {
+        let cases = [
+            ("box background keyframe", r##"<Canvas><Animation name="c" duration="1s" iterations="infinite"><Keyframe at="from" background="#ff0000"/><Keyframe at="to" background="#0000ff"/></Animation><Stack width="100" height="40" background="#222" animation="c"/></Canvas>"##),
+            ("text colour keyframe", r##"<Canvas><Animation name="c" duration="1s" iterations="infinite"><Keyframe at="from" foreground="#ff0000"/><Keyframe at="to" foreground="#0000ff"/></Animation><Text animation="c">hello</Text></Canvas>"##),
+            ("box background transition", r##"<Canvas><Stack id="b" width="100" height="40" background="#222" transition="0.5s ease-out"/></Canvas>"##),
+            ("text colour transition", r##"<Canvas><Text id="t" transition="0.5s ease-out" foreground="#222">hello</Text></Canvas>"##),
+        ];
+        for (name, xml) in cases {
+            let mut c = Canvas::new();
+            c.width = 300;
+            c.height = 200;
+            c.load_xml(xml, Path::new(".")).unwrap();
+            c.set_time(0.0);
+            c.draw();
+            if name.contains("transition") {
+                let (id, value) = if name.starts_with("box") { ("b", "#ff0000") } else { ("t", "#ff0000") };
+                let _ = value;
+                c.root.find_mut(id).unwrap().style.background = Color { r: 255, g: 0, b: 0, a: 1.0 };
+                c.root.find_mut(id).unwrap().style.foreground = Some(Color { r: 255, g: 0, b: 0, a: 1.0 });
+            }
+            let first = c.layouts;
+            let mut t = 0.0;
+            for _ in 0..60 {
+                t += 1.0 / 60.0;
+                c.set_time(t);
+                c.draw();
+            }
+            // A transition starts with one layout; a keyframe loop needs none.
+            let allowed = if name.contains("transition") { 1 } else { 0 };
+            assert!(c.layouts - first <= allowed, "{name}: {} layouts", c.layouts - first);
+        }
+    }
+
+    /// A move patched into the commands must match what a full layout draws at the same moment.
+    #[test]
+    fn a_patched_move_matches_a_full_layout() {
+        let xml = r##"<Canvas>
+<Animation name="slide" duration="1.4s" easing="ease-in-out" iterations="infinite">
+<Keyframe at="from" translateX="-60"/><Keyframe at="to" translateX="260"/></Animation>
+<Stack width="300" height="200" gap="8">
+<Stack height="4" width="260" background="#222" overflow="hidden"><Stack height="4" width="60" background="#4488ff" animation="slide"/></Stack>
+<Text>hello</Text><Stack width="40" height="10" background="#ff0000" transition="0.2s ease-out" translateX="0"/></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let mut t = 0.0;
+        let mut checked = 0;
+        for _ in 0..120 {
+            t += 1.0 / 60.0;
+            c.set_time(t);
+            c.draw();
+            let patched = c.commands().to_vec();
+            dirty::invalidate();
+            c.draw();
+            assert_eq!(c.commands(), patched.as_slice(), "at {t:.3}s the patched commands differ from a full layout");
+            checked += 1;
+        }
+        assert!(checked > 100);
+    }
+
+    /// An indeterminate progress bar (a translateX keyframe loop) needs no layout of the page. (a translateX keyframe loop) causes over
+    /// simulated seconds. Expected: zero after the first layout, since translate is paint-only.
+    #[test]
+    fn an_indeterminate_bar_needs_no_layout() {
+        let xml = r##"<Canvas>
+<Animation name="luna-indeterminate" duration="1.4s" easing="ease-in-out" iterations="infinite">
+<Keyframe at="from" translateX="-60"/><Keyframe at="to" translateX="260"/></Animation>
+<Stack width="300" height="200" gap="8">
+<Stack height="4" width="260" background="#222" overflow="hidden"><Stack height="4" width="60" background="#4488ff" animation="luna-indeterminate"/></Stack>
+<Text>hello</Text></Stack></Canvas>"##;
+        let mut c = Canvas::new();
+        c.width = 300;
+        c.height = 200;
+        c.load_xml(xml, Path::new(".")).unwrap();
+        c.set_time(0.0);
+        c.draw();
+        let first = c.layouts;
+        let mut t = 0.0;
+        for _ in 0..180 {
+            t += 1.0 / 60.0;
+            c.set_time(t);
+            
+            c.draw();
+        }
+        assert_eq!(c.layouts, first, "an indeterminate bar moves by its offset alone, so it needs no layout");
+        assert!(c.is_animating());
+    }
+
     #[test]
     fn each_full_layout_is_counted_under_its_cause() {
         let xml = r##"<Canvas><Stack id="body" background="#202020" width="300" height="200"><Stack id="card" background="#3366ff" width="80" height="40"/></Stack></Canvas>"##;
@@ -4987,10 +5365,29 @@ mod gpu_record_tests {
     }
 
     #[test]
-    fn a_pinned_part_is_not_in_the_records() {
+    fn pinned_records_come_last_and_start_at_pinned_start() {
         let mut c = gpu_canvas(r##"<Canvas><Stack id="pin" position="fixed" dock="top left" width="50" height="50" background="#0000ff"/><Text>hello</Text></Canvas>"##);
-        let kinds: Vec<u32> = c.gpu_records().words.chunks(GPU_RECORD).map(|r| r[0]).collect();
-        assert_eq!(kinds, vec![3, 1], "only the background and the flow text");
+        let g = c.gpu_records();
+        let kinds: Vec<u32> = g.words.chunks(GPU_RECORD).map(|r| r[0]).collect();
+        assert_eq!(kinds, vec![3, 1, 0], "the canvas background and flow text, then the pinned box");
+        assert_eq!(g.pinned_start, 2, "the pinned records start after the two flow ones");
+    }
+
+    #[test]
+    fn a_scroll_moves_the_flow_records_and_not_the_pinned_ones() {
+        let mut c = gpu_canvas(r##"<Canvas><Stack width="300" height="400" background="#ff0000"><Text>hello</Text></Stack><Stack id="pin" position="fixed" dock="top left" width="50" height="50" background="#0000ff"/></Canvas>"##);
+        let before = c.gpu_records();
+        let pinned_start = before.pinned_start;
+        let pinned_before: Vec<u32> = before.words[pinned_start * GPU_RECORD..].to_vec();
+        assert!(!pinned_before.is_empty(), "the pinned box is in the records");
+        let generation = c.gpu_generation();
+        c.scroll_y = 120.0;
+        c.draw();
+        assert_eq!(c.gpu_scroll(), 120, "the scroll took");
+        let after = c.gpu_records();
+        assert_eq!(after.pinned_start, pinned_start);
+        assert_eq!(after.words[pinned_start * GPU_RECORD..], pinned_before[..], "a scroll leaves the pinned records alone");
+        assert_eq!(c.gpu_generation(), generation, "and keeps the generation");
     }
 
     #[test]

@@ -323,6 +323,30 @@ impl DrawCmd {
         }
     }
 
+    /// This command moved by `(dx, dy)`, which is how an element's `translate` is drawn. A clip is moved too, unless it
+    /// is `outer_clip`, the one the element is inside, which does not move. Shadows keep their offsets: those are relative.
+    pub fn moved(&mut self, dx: i32, dy: i32, outer_clip: Option<Rect>) {
+        let shift = |r: Rect| Rect { x: r.x + dx, y: r.y + dy, ..r };
+        let clip_of = |clip: &mut Option<Rect>| {
+            if let Some(c) = clip {
+                if Some(*c) != outer_clip {
+                    *c = shift(*c);
+                }
+            }
+        };
+        match self {
+            DrawCmd::Box { rect, clip, .. } | DrawCmd::Shadow { rect, clip, .. } | DrawCmd::Image { rect, clip, .. } => {
+                *rect = shift(*rect);
+                clip_of(clip);
+            }
+            DrawCmd::Text { x, y, clip, .. } => {
+                *x += dx;
+                *y += dy;
+                clip_of(clip);
+            }
+        }
+    }
+
     /// This command in physical pixels, for a display `scale` (physical pixels per logical pixel). Layout works in
     /// logical pixels, so scaling is the last step before drawing: nothing about a tree's layout depends on the
     /// scale except how many pixels one unit is.

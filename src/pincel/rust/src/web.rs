@@ -609,6 +609,12 @@ pub extern "C" fn pincel_web_gpu_text_mode() -> u32 {
     with(|w| w.canvas.gpu_store().text_mode, 0)
 }
 
+/// The index of the first pinned record. Records before it scroll with the page; the ones from it on stay fixed.
+#[no_mangle]
+pub extern "C" fn pincel_web_gpu_pinned_start() -> u32 {
+    with(|w| w.canvas.gpu_store().pinned_start as u32, 0)
+}
+
 /// The page's scroll in physical pixels: the records are in page coordinates, so the target shows them moved up by this.
 #[no_mangle]
 pub extern "C" fn pincel_web_gpu_scroll() -> i32 {

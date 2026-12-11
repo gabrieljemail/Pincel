@@ -27,6 +27,10 @@ pub struct View<'a> {
     pub(crate) boxes: Vec<BoxRecord>,
     /// The elements that were scaled when laid out, with what they drew before the scale (see `Transform`).
     pub(crate) transforms: Vec<Transform>,
+    /// The elements that move by themselves, with where their commands were drawn (see `Shift`).
+    pub(crate) shifts: Vec<Shift>,
+    /// The plain text elements, with the colour their text was drawn in (see `Paint`).
+    pub(crate) paints: Vec<Paint>,
     /// The visible canvas, from (0, 0).
     pub viewport: Rect,
     /// Draw commands for `Fixed` elements, which the canvas draws after (over) everything else.
@@ -62,6 +66,38 @@ pub(crate) struct Transform {
     /// The element's rectangle and those of everything in it, in order, before the scale.
     pub rects: Vec<Rect>,
     pub nested: bool,
+}
+
+/// An element that moves by itself (a keyframe animation, or a transition), with the offset its commands were drawn at.
+/// A change of offset moves those commands and rectangles without a layout (see `Canvas::patch`).
+#[derive(Clone, Debug)]
+pub(crate) struct Shift {
+    pub uid: u32,
+    /// The offset, rounded to pixels, that the commands were drawn with.
+    pub applied: (i32, i32),
+    /// The ranges of the scrolling commands it covers, and of the fixed ones.
+    pub out: Vec<std::ops::Range<usize>>,
+    pub fixed: Vec<std::ops::Range<usize>>,
+    /// The clip the element is inside, which moving it must not move.
+    pub outer_clip: Option<Rect>,
+}
+
+/// A plain text element with no children, whose text was drawn in `applied`. A change of its colour recolours those
+/// commands without a layout (see `Canvas::patch`).
+#[derive(Clone, Debug)]
+pub(crate) struct Paint {
+    pub uid: u32,
+    pub applied: Color,
+    pub out: Vec<std::ops::Range<usize>>,
+    pub fixed: Vec<std::ops::Range<usize>>,
+}
+
+/// Moves the rectangles of `el` and everything in it by `(dx, dy)`.
+pub(crate) fn move_rects(el: &mut Element, dx: i32, dy: i32) {
+    el.rect = Rect { x: el.rect.x + dx, y: el.rect.y + dy, ..el.rect };
+    for child in &mut el.children {
+        move_rects(child, dx, dy);
+    }
 }
 
 /// Every rectangle in the tree under `el`, in order, starting with `el`'s own.
@@ -117,7 +153,7 @@ pub(crate) struct Fade {
 
 impl<'a> View<'a> {
     pub fn new(viewport: Rect, fixed: &'a mut Vec<DrawCmd>) -> View<'a> {
-        View { viewport, fixed, uses_viewport: false, in_fixed: false, clip: None, fades: Vec::new(), boxes: Vec::new(), transforms: Vec::new() }
+        View { viewport, fixed, uses_viewport: false, in_fixed: false, clip: None, fades: Vec::new(), boxes: Vec::new(), transforms: Vec::new(), shifts: Vec::new(), paints: Vec::new() }
     }
 }
 
@@ -1112,6 +1148,27 @@ fn layout_fit(el: &mut Element, x: i32, y: i32, avail_w: i32, fit: Fit, inherite
         fade(&mut out[out_start..], opacity);
         fade(&mut view.fixed[fixed_start..], opacity);
         view.fades.push(Fade { uid: el.uid, opacity, out: vec![out_start..out.len()], fixed: vec![fixed_start..view.fixed.len()] });
+    }
+
+    // Plain text is recorded, so a change of its colour can recolour what it drew (see `Paint`).
+    if matches!(el.kind, ElementKind::Text(_)) && el.children.is_empty() && matches!(el.widget, Widget::None) {
+        view.paints.push(Paint {
+            uid: el.uid,
+            applied: text_style.foreground,
+            out: vec![out_start..out.len()],
+            fixed: vec![fixed_start..view.fixed.len()],
+        });
+    }
+
+    // An element that moves by itself is recorded, so a change of its offset can move what it drew (see `Shift`).
+    if el.animation.is_some() || el.style.transition.duration > 0.0 {
+        view.shifts.push(Shift {
+            uid: el.uid,
+            applied: (shift_x.round() as i32, shift_y.round() as i32),
+            out: vec![out_start..out.len()],
+            fixed: vec![fixed_start..view.fixed.len()],
+            outer_clip: outer_clip_for_scale,
+        });
     }
 
     // And as big as it is scaled to be, about its center, with the boxes the mouse finds following it.

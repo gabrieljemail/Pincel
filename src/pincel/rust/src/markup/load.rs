@@ -82,7 +82,21 @@ struct Defs {
     animations: HashMap<String, Arc<Keyframes>>,
     tag_rules: HashMap<String, Vec<Setting>>,
     class_rules: HashMap<String, Vec<ClassRule>>,
+    /// The element types: from the theme's `<Element>`s and the host's registered ones. Each builds its base element with its
+    /// own attributes, and the element it builds is named after it.
+    element_types: HashMap<String, TypeDef>,
 }
+
+/// An element type: its name as written, the element it extends (a built-in tag or another type), and the attributes it sets by default.
+#[derive(Clone)]
+struct TypeDef {
+    name: String,
+    base: String,
+    attrs: Vec<Attr>,
+}
+
+/// How deep `extends` may chain. Past this, the types are taken to loop.
+const MAX_EXTENDS: usize = 8;
 
 struct Ctx<'a> {
     defs: &'a Defs,
@@ -196,6 +210,15 @@ pub fn load_with(source: &str, base_dir: &Path, file: Option<&str>, options: &Lo
     }
     let expansion = include::expand(&mut root, base_dir, options, &mut diags);
     let mut defs = Defs { overrides: options.vars.clone(), ..Defs::default() };
+    // The host's types: named as the host wrote them, and built as their base.
+    for (name, base) in &options.types {
+        let key = value::word(name);
+        if element_for(&key).is_some() || is_definition(&key) || key == "canvas" || key == "element" {
+            diags.push(Diagnostic { line: 1, column: 1, message: format!("the host's element type `{name}` is already an element") });
+            continue;
+        }
+        defs.element_types.insert(key, TypeDef { name: name.clone(), base: value::word(base), attrs: Vec::new() });
+    }
     let is_canvas = value::word(&root.name) == "canvas";
     if is_canvas {
         collect_definitions(&root, &mut defs, &mut diags);
@@ -330,6 +353,50 @@ fn settings_of(x: &XmlElement, skip: &[&str], vars: &HashMap<String, String>, di
         .collect()
 }
 
+/// `<Element name="List" extends="Stack" classes="list" ...>`: a new element name for the element it extends, which takes the
+/// attributes written here by default. The element's own attributes, written where it is used, override them.
+fn collect_element_type(rule: &XmlElement, defs: &mut Defs, diags: &mut Vec<Diagnostic>) {
+    let one_word = |a: Option<&Attr>| a.map(|a| value::word(a.value.trim())).filter(|w| !w.is_empty() && !a.unwrap().value.contains(char::is_whitespace));
+    let Some(name) = one_word(rule.attr("name")) else {
+        diags.push(Diagnostic { line: rule.pos.line, column: rule.pos.column, message: "<Element> needs a `name` (one word, such as List)".to_string() });
+        return;
+    };
+    let Some(base) = one_word(rule.attr("extends")) else {
+        diags.push(Diagnostic { line: rule.pos.line, column: rule.pos.column, message: format!("<Element name=\"{name}\"> needs an `extends` (the element it is, such as Stack)") });
+        return;
+    };
+    if element_for(&name).is_some() || is_definition(&name) || name == "canvas" || name == "span" || name == "option" || name == "element" {
+        diags.push(Diagnostic { line: rule.pos.line, column: rule.pos.column, message: format!("`{}` is already an element", rule.attr("name").unwrap().value) });
+        return;
+    }
+    if defs.element_types.contains_key(&name) {
+        diags.push(Diagnostic { line: rule.pos.line, column: rule.pos.column, message: format!("element `{name}` is defined twice") });
+        return;
+    }
+    let attrs: Vec<Attr> = rule.attrs.iter().filter(|a| a.name != "name" && a.name != "extends").cloned().collect();
+    let display = rule.attr("name").unwrap().value.trim().to_string();
+    defs.element_types.insert(name, TypeDef { name: display, base, attrs });
+}
+
+/// The built-in element a tag builds, and the attributes its type sets along the way (the base's first). `None` when the tag is not
+/// a type; an error when the chain of `extends` ends at something that is not an element, or loops.
+fn resolve_element_type(defs: &Defs, tag: &str, depth: usize) -> Result<Option<(String, Vec<Attr>)>, String> {
+    let Some(ty) = defs.element_types.get(tag) else {
+        return Ok(None);
+    };
+    if depth >= MAX_EXTENDS {
+        return Err(format!("<{tag}> extends itself: the element types loop"));
+    }
+    let (base, mut attrs) = if element_for(&ty.base).is_some() {
+        (ty.base.clone(), Vec::new())
+    } else {
+        resolve_element_type(defs, &ty.base, depth + 1)?
+            .ok_or_else(|| format!("<{tag}> extends <{}>, which isn't an element ({KNOWN_TAGS}, or another <Element>)", ty.base))?
+    };
+    attrs.extend(ty.attrs.iter().cloned());
+    Ok(Some((base, attrs)))
+}
+
 fn collect_theme(theme: &XmlElement, defs: &mut Defs, diags: &mut Vec<Diagnostic>) {
     for node in &theme.children {
         match node {
@@ -341,6 +408,10 @@ fn collect_theme(theme: &XmlElement, defs: &mut Defs, diags: &mut Vec<Diagnostic
                 let tag = value::word(&rule.name);
                 if matches!(tag.as_str(), "var" | "animation") {
                     continue; // Handled with the rest of the definitions.
+                }
+                if tag == "element" {
+                    collect_element_type(rule, defs, diags);
+                    continue;
                 }
                 if !rule.children.iter().all(|n| matches!(n, Node::Text(t, _) if t.trim().is_empty())) {
                     diags.push(Diagnostic { line: rule.pos.line, column: rule.pos.column, message: format!("<{}> in a <Theme> is a style, so it can't contain anything (write it self-closing)", rule.name) });
@@ -722,12 +793,26 @@ fn visit_for_loop(children: &[(Element, Pos)], index: &HashMap<&str, usize>, i: 
 }
 
 fn build_element(cx: &mut Ctx, x: &XmlElement) -> Option<Element> {
-    let tag = value::word(&x.name);
+    let written = value::word(&x.name);
     let defs = cx.defs;
+    // An element type builds its base element. Its attributes come first, so the element's own override them.
+    let (tag, typed) = match resolve_element_type(defs, &written, 0) {
+        Ok(Some((base, mut attrs))) => {
+            attrs.extend(x.attrs.iter().cloned());
+            (base, Some(XmlElement { name: x.name.clone(), attrs, children: Vec::new(), pos: x.pos }))
+        }
+        Ok(None) => (written.clone(), None),
+        Err(message) => {
+            cx.error(x.pos, message);
+            return None;
+        }
+    };
+    let attributes_of = typed.as_ref().unwrap_or(x);
     if tag == "option" && !cx.in_select {
         cx.error(x.pos, "<Option> only goes inside <Select>");
         return None;
     }
+    let type_name = defs.element_types.get(&written).map(|t| t.name.clone());
     let Some((mut el, kinds)) = element_for(&tag) else {
         let message = if is_definition(&tag) {
             format!("<{}> belongs directly inside <Canvas>", x.name)
@@ -735,16 +820,19 @@ fn build_element(cx: &mut Ctx, x: &XmlElement) -> Option<Element> {
             "<Span> only goes inside <RichText>".to_string()
         } else if tag == "canvas" {
             "<Canvas> can only be the root of the file".to_string()
+        } else if tag == "element" {
+            "<Element> belongs inside a <Theme>".to_string()
         } else {
             format!("unknown element <{}> (the elements are {KNOWN_TAGS})", x.name)
         };
         cx.error(x.pos, message);
         return None;
     };
+    el.type_name = type_name;
 
     let preserve = {
         let mut build = Build::new(&mut el, kinds, cx.base_dir, &defs.animations);
-        apply_attributes(cx, &mut build, x, &tag);
+        apply_attributes(cx, &mut build, attributes_of, &tag);
         build.preserve_whitespace
     };
 
@@ -1043,6 +1131,108 @@ mod tests {
         assert!(found[1].starts_with("2:22 ") && found[1].contains("unknown attribute `nope`"));
         assert!(found[2].starts_with("3:3 ") && found[2].contains("unknown element <Bogus>"));
         assert!(found[3].starts_with("5:10 ") && found[3].contains("between 0 and 1"));
+    }
+
+    #[test]
+    fn an_element_type_extends_a_built_in_element() {
+        // A List is a Stack, so it takes the Stack's children and the attributes its definition sets.
+        assert!(load(r#"<Canvas><Theme><Element name="List" extends="Stack" gap="4"/></Theme><List padding="8"><Text>a</Text><Text>b</Text></List></Canvas>"#, Path::new("."), None).is_ok());
+    }
+
+    #[test]
+    fn element_types_chain_and_their_defaults_are_checked() {
+        let xml = r#"<Canvas><Theme><Element name="List" extends="Stack"/><Element name="Panel" extends="List" padding="x"/></Theme><Panel/></Canvas>"#;
+        let found = errors(xml);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("`padding`"), "{}", found[0]);
+        assert!(load(r#"<Canvas><Theme><Element name="List" extends="Stack"/><Element name="Panel" extends="List"/></Theme><Panel><Text>a</Text></Panel></Canvas>"#, Path::new("."), None).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_tag_is_still_an_error() {
+        let found = errors(r#"<Canvas><Theme><Element name="List" extends="Stack"/></Theme><Foo/></Canvas>"#);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("unknown element <Foo>"), "{}", found[0]);
+    }
+
+    #[test]
+    fn an_element_type_must_extend_an_element_and_not_loop() {
+        let found = errors(r#"<Canvas><Theme><Element name="X" extends="Nope"/></Theme><X/></Canvas>"#);
+        assert!(found.iter().any(|m| m.contains("extends <nope>, which isn't an element")), "{found:#?}");
+        let found = errors(r#"<Canvas><Theme><Element name="A" extends="B"/><Element name="B" extends="A"/></Theme><A/></Canvas>"#);
+        assert!(found.iter().any(|m| m.contains("loop")), "{found:#?}");
+    }
+
+    #[test]
+    fn an_element_type_cannot_shadow_an_element_or_sit_outside_a_theme() {
+        let found = errors(r#"<Canvas><Theme><Element name="Stack" extends="Row"/></Theme></Canvas>"#);
+        assert!(found.iter().any(|m| m.contains("already an element")), "{found:#?}");
+        let found = errors(r#"<Canvas><Element name="List" extends="Stack"/></Canvas>"#);
+        assert!(found.iter().any(|m| m.contains("<Element> belongs inside a <Theme>")), "{found:#?}");
+    }
+
+    /// A host type as a Rust program would write it: a wrapper that has its base's methods through `Deref`.
+    #[repr(transparent)]
+    struct TestList(crate::element::Element);
+
+    impl std::ops::Deref for TestList {
+        type Target = crate::element::Element;
+        fn deref(&self) -> &crate::element::Element {
+            &self.0
+        }
+    }
+
+    unsafe impl crate::element::ElementType for TestList {
+        const NAME: &'static str = "TestList";
+        const BASE: &'static str = "Stack";
+    }
+
+    #[test]
+    fn a_host_type_is_a_tag_and_names_its_element() {
+        let opts = LoadOptions::default().with_type::<TestList>();
+        let page = load_with(r#"<Canvas><TestList gap="4"><Text>a</Text></TestList><Text>plain</Text></Canvas>"#, Path::new("."), None, &opts)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let list = &page.root.children[0];
+        assert_eq!(list.type_name(), Some("TestList"));
+        assert!(matches!(list.kind, crate::element::ElementKind::Stack(_)), "a TestList is a Stack");
+        assert_eq!(list.children.len(), 1);
+        let typed: &TestList = list.as_type::<TestList>().expect("it is a TestList");
+        assert_eq!(typed.children.len(), 1, "the base's methods, through Deref");
+        let plain = &page.root.children[1];
+        assert_eq!(plain.type_name(), None);
+        assert!(plain.as_type::<TestList>().is_none());
+    }
+
+    #[test]
+    fn a_host_type_still_leaves_unknown_tags_as_errors() {
+        let opts = LoadOptions::default().with_type::<TestList>();
+        let found: Vec<String> = load_with(r#"<Canvas><Bogus/></Canvas>"#, Path::new("."), Some("t.xml"), &opts)
+            .err()
+            .expect("it should have failed")
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect();
+        assert!(found.iter().any(|m| m.contains("unknown element <Bogus>")), "{found:#?}");
+    }
+
+    #[test]
+    fn a_host_type_cannot_take_the_name_of_an_element() {
+        #[repr(transparent)]
+        struct Shadow(crate::element::Element);
+        unsafe impl crate::element::ElementType for Shadow {
+            const NAME: &'static str = "Stack";
+            const BASE: &'static str = "Row";
+        }
+        let opts = LoadOptions::default().with_type::<Shadow>();
+        let found: Vec<String> = load_with(r#"<Canvas><Text>x</Text></Canvas>"#, Path::new("."), Some("t.xml"), &opts)
+            .err()
+            .expect("it should have failed")
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect();
+        assert!(found.iter().any(|m| m.contains("already an element")), "{found:#?}");
     }
 
     #[test]
