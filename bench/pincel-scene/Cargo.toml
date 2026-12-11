@@ -1,0 +1,11 @@
+[package]
+name = "pincel-scene"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pincel_core = { path = "../../src/pincel/rust", default-features = false }
+
+[profile.release]
+opt-level = 3
